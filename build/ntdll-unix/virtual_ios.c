@@ -37906,10 +37906,15 @@ static unsigned int get_memory_image_info( HANDLE process, LPCVOID addr, MEMORY_
  * it and compare with 0x14c3c3000.
  *
  * Kept to the image window and to 24 lines so a full boot stays readable.
+ * A large RegionSize also qualifies, because the hint arithmetic adds the region
+ * size: if the structure feeding it is not the image at all, an image-window-only
+ * filter would print nothing and the run would look inconclusive rather than
+ * answering the question.
  * Kill switch: MADEIRA_NO_TRACE_MBI=1.
  */
 #define IOS_TRACE_MBI_LO 0x140000000ull
 #define IOS_TRACE_MBI_HI 0x14c000000ull    /* image base + 192 MB of headroom */
+#define IOS_TRACE_MBI_BIG 0x1000000ull     /* 16 MB: the size class that matters */
 
 static void ios_trace_mbi( LPCVOID addr, const void *buffer, SIZE_T len )
 {
@@ -37925,7 +37930,8 @@ static void ios_trace_mbi( LPCVOID addr, const void *buffer, SIZE_T len )
     }
     if (!enabled || shown >= 24) return;
     if (!buffer || len < sizeof(*mbi)) return;
-    if (q < IOS_TRACE_MBI_LO || q >= IOS_TRACE_MBI_HI) return;
+    if (!((q >= IOS_TRACE_MBI_LO && q < IOS_TRACE_MBI_HI) ||
+          (unsigned long long)mbi->RegionSize >= IOS_TRACE_MBI_BIG)) return;
 
     shown++;
     dprintf( 2, "ml1210: MBI q=%#llx base=%p alloc=%p size=%#llx state=%#x prot=%#x type=%#x\n",

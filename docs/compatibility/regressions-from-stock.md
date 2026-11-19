@@ -102,6 +102,12 @@ survives.
 317 tests in `tests/host`; CI runs only an eleven-test subset of them. Running the whole
 directory gives **281 pass, 24 fail, 0 skipped**.
 
+Known flakiness: `check-hardware-input.py`, `check-hidpad.py` and
+`check-harmless-warnings.py` occasionally fail *inside* the full sweep and pass
+standalone (measured 2026-11-19: one sweep reported 278/27, the very next reported
+281/24 with no change in between). Re-run them individually before treating them as
+regressions.
+
 A note on how these numbers were first mis-measured, because it matters for trusting them:
 the first sweep classified a non-zero exit as "skipped" whenever the output contained
 `skip`, and a real assertion message — `FAIL: the export is written BEFORE
