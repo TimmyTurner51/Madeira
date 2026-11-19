@@ -5159,12 +5159,24 @@ measured earlier (6 `aesenc`, 13 `aeskeygenassist`, 0 `aesdec`) was already a hi
 that the container was not one of its users.
 
 The remaining unknown is the **key derivation**, not the cipher. The decoder reads
-four 16-byte pieces of the 0x40-byte header and reorders them, then runs two inits
-(`0x1454fb640`, `0x1454fb708`) before the transform. The raw header is not the key:
-`fh6-container-cipher.py` tries each half as key and the other as the 16-byte
-input block, at counters 0 and 0x18/0x40 offsets, and scores the result for a
-32-descriptor directory table. Every direct combination scores 0/32, which is the
-expected outcome when a KDF sits in between and is recorded so nobody repeats it.
+four 16-byte pieces of the 0x40-byte header and stores them **swapped** — `[rbp+0x140]`
+receives `hdr[0x20:0x40]` and `[rbp+0x160]` receives `hdr[0x00:0x20]` — then runs two
+inits: `0x1454fb640` whose source is a zeroed 0x5a0 scratch (so its key material is
+zero), and `0x1454fb708` whose source is `hdr[0x20:0x40]`. The ciphertext then begins
+at `hdr+0x40` with length `length-0x40`.
+
+`fh6-container-cipher.py` exhausts the obvious direct derivations and scores each
+against a 32-descriptor directory table. Every one scores **0/32**, on both
+containers:
+
+* key = either header half, and the swapped pair as key/nonce;
+* nonce = zeros, `hdr[0:8]`, `hdr[0x20:0x28]`, and the first 8 bytes at `0x18`,
+  `0x40`, `0x48` and `0x58` of the payload;
+* 64-bit and 96-bit counter widths, at six candidate ciphertext starts.
+
+What is left to reverse is the pair of vtable calls inside the inits and the cluster
+`0x14596e110` / `0x14596db80` / `0x14596dc10`, which reads as a keyed nonce
+derivation plus a MAC. Recorded as a negative result so the sweep is not repeated.
 
 ### What Salsa20 narrows the failure to
 

@@ -33,13 +33,35 @@ Why this matters more than "we identified a cipher":
     CPU-feature dispatch picked a different variant. Whatever stops the container
     from being decrypted on the phone is not the cipher.
 
-The key derivation is still open. The decoder at 0x1454fb85c reads four 16-byte
-pieces of the 0x40-byte header ([rbx], [rbx+0x10], [rbx+0x20], [rbx+0x30]),
-reorders them into [rbp+0x160], [rbp+0x170], [rbp+0x140], [rbp+0x150], and feeds
-two inits (0x1454fb640, 0x1454fb708). The header is therefore not the key
-directly -- this tool tries the obvious direct derivations and scores the output,
-so a future session can continue from a known-good Salsa20 instead of rewriting
-it.
+The key derivation is still open. What is known, and what has been ruled out:
+
+The decoder at 0x1454fb85c reads four 16-byte pieces of the 0x40-byte header
+([rbx], [rbx+0x10], [rbx+0x20], [rbx+0x30]) and stores them REORDERED:
+
+    [rbp+0x160] = hdr[0x00:0x10]      [rbp+0x170] = hdr[0x10:0x20]
+    [rbp+0x140] = hdr[0x20:0x30]      [rbp+0x150] = hdr[0x30:0x40]
+
+so [rbp+0x140] holds hdr[0x20:0x40] and [rbp+0x160] holds hdr[0x00:0x20] -- the
+two halves are swapped relative to the file. Then:
+
+    init #1  0x1454fb640(ctx, src=[rsp+0x40], 0)   src is a 0x5a0 zeroed scratch,
+                                                   so its key/nonce material is 0
+    init #2  0x1454fb708(ctx, src=[rbp+0x140], 0)  src = hdr[0x20:0x40] (32 bytes)
+
+and the ciphertext starts at hdr+0x40 with length-0x40 (0x54fb941/0x54fb945).
+
+Ruled out by exhaustive trial, both containers, scored 0/32 every time:
+
+  * key = hdr[0x00:0x20] or hdr[0x20:0x40] (and the swapped pair as key/nonce)
+  * nonce = zeros, hdr[0:8], hdr[0x20:0x28], and the first 8 bytes at 0x18, 0x40,
+    0x48 or 0x58 of the payload
+  * 64-bit and 96-bit counter widths, at ciphertext starts 0x00, 0x18, 0x40, 0x48,
+    0x50 and 0x58
+
+The remaining structure to reverse is the pair of vtable calls inside the inits and
+0x14596e110 / 0x14596db80 / 0x14596dc10, which looks like a keyed nonce
+derivation plus a MAC. This tool keeps the validated Salsa20 and the table scorer
+so that work can continue from a known-good primitive.
 
     python3 tools/fh6-container-cipher.py --self-test
     python3 tools/fh6-container-cipher.py <Fanatec.Devices.bin>
