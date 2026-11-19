@@ -14,8 +14,9 @@ the open and the first directory read it maps the file and calls a parser:
     image+0x53cbf1a  mov  edx, 0xffffff9d      ; -99
     image+0x53cbf23  call 0x1454f4818          ; throw
 
-So `-99` is this parse failing. If it fails, no directory is ever consulted and
-nothing is decrypted -- which looks exactly like "the directories are empty".
+So `-99` is this parse failing. If it fails the container object's header pointer
+stays NULL and every later `lookup` returns "absent", which looks exactly like
+"the directories are empty".
 
 What the parser validates (`image+0x1455103ac`):
 
@@ -26,15 +27,25 @@ What the parser validates (`image+0x1455103ac`):
     return false
 
   found:
-    length = (m - 8) - m[+8]        ; rdi at 0x5510459
-    offset = m[+8]                  ; r8  at 0x5510469
-    ... decode(obj, offset, length, out)
+    start  = (m - 8) - m[+8]      ; rdi at 0x5510459 -- an ADDRESS
+    length = m[+8]                ; r8  at 0x5510469
+    decode(obj, start, length, out)
 
-and the decoder at `0x1454fb85c` rejects a zero length outright (`test rdx,rdx;
-je fail`) and rejects `offset < 0x59`.
+The payload precedes the marker and is described by it. The decoder at
+`0x1454fb85c` dereferences its second argument (`movups xmm0, [rbx]` at
+0x54fb8e5), which is how we know that argument is a pointer and not a length;
+it then reduces the third argument by the 0x40 bytes of header it just read
+(`lea r8, [r14 - 0x40]` at 0x54fb941). So a container is
 
-This tool reproduces the scan exactly, over the last 0x2000 bytes, and reports
-what it finds. It does not guess at the decoder.
+    [ 0x40 keyed header ][ body ][ 0x28 marker/trailer ]
+
+and the body is `length - 0x40` bytes. The decoder rejects a NULL start and a
+length below 0x59.
+
+An earlier version of this tool had the two roles swapped and reported every
+real container as an empty payload. That inversion was a misreading: see the
+padding tests in tests/host/check-fh6-container-path.py, which pin the
+dereference that settles it.
 
     python3 tools/fh6-container-check.py <path-to-Fanatec.Devices.bin>
 """
@@ -44,6 +55,7 @@ import sys
 MASK = (1 << 64) - 1
 WINDOW = 0x2000
 CONST_SEEN = 0xFE273A55909090C4   # m[+0x10] in every container observed so far
+HEADER = 0x40
 
 
 def scan(path):
@@ -72,22 +84,28 @@ def scan(path):
         print("  parse: FAIL -> f1 throws -99, nothing ever decrypts")
         return
     m, i = hit
-    off = struct.unpack_from('<Q', d, m + 8)[0]
-    length = (m - 8) - off
+    length = struct.unpack_from('<Q', d, m + 8)[0]
+    ptr = (m - 8) - length
     print(f"  signature: found at {m:#x} (scanned back {i} bytes)")
     print(f"    m[-8]    = {struct.unpack_from('<Q', d, m - 8)[0]:#018x}   (the check)")
-    print(f"    m[0]     = {struct.unpack_from('<Q', d, m)[0]:#018x}   (per-build)")
-    print(f"    m[+8]    = {off:#018x}   (payload offset)")
+    print(f"    m[0]     = {struct.unpack_from('<Q', d, m)[0]:#018x}   (checksum input)")
+    print(f"    m[+8]    = {length:#018x}   (payload length)")
     print(f"    m[+0x10] = {struct.unpack_from('<Q', d, m + 0x10)[0]:#018x}   "
           f"{'(the build-independent constant)' if struct.unpack_from('<Q', d, m + 0x10)[0] == CONST_SEEN else ''}")
-    print(f"  payload: offset {off:,}  length {length:,}")
-    if length == 0:
-        print("  parse: DEGENERATE -- length is zero, and the decoder at 0x1454fb85c")
-        print("         rejects rdx == 0, so this also fails and throws -99")
-    elif off < 0x59:
-        print("  parse: FAIL -- offset below 0x59, which the decoder rejects")
-    elif off + length > n:
-        print("  parse: FAIL -- payload runs past the end of the file")
+    print(f"  payload: starts at {ptr:#x}  length {length:,}")
+    if ptr != 0:
+        print(f"           (note: non-zero start; the marker's length counts from offset 0)")
+    if ptr < 0 or ptr + length > n:
+        print("  parse: FAIL -- the payload does not lie inside the file")
+    elif length < 0x59:
+        print("  parse: FAIL -- length below 0x59, which the decoder rejects")
+    else:
+        body = length - HEADER
+        print(f"  header:  {HEADER} bytes at {ptr:#x}")
+        print(f"    {d[ptr:ptr + HEADER].hex(' ')}")
+        print(f"  body:    {body:,} bytes of ciphertext ({body / 1048576:.2f} MiB)")
+        print("  parse: OK -- non-NULL start, length >= 0x59; the decoder will run")
+        print(f"           it is keyed from obj[+0x5d0] and can still fail authentication")
 
 
 if __name__ == '__main__':

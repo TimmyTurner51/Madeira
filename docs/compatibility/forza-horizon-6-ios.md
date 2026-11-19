@@ -4801,23 +4801,45 @@ for (i = 0; i < 0x2000 && (size - i) > 0x28; i++, m--)
 return false;
 
 found:
-    length = (m - 8) - m[+8];
-    offset = m[+8];
-    decode(obj, offset, length, out);   /* 0x1454fb85c */
+    start  = (m - 8) - m[+8];           /* an ADDRESS, not an offset */
+    length = m[+8];
+    decode(obj, start, length, out);    /* 0x1454fb85c */
 ```
 
 and the decoder refuses two inputs outright:
 
 ```
-0x54fb894  test rdx, rdx        ; length == 0  -> fail
-0x54fb89d  cmp  r8, 0x59        ; offset < 0x59 -> fail
+0x54fb894  test rdx, rdx        ; start == NULL -> fail
+0x54fb89d  cmp  r8, 0x59        ; length < 0x59 -> fail
 ```
 
-The shape is coherent: `m[+8]` is a small offset to a 0x40-byte payload header,
-the payload runs forward from there to the marker, and `m[-8]` is a checksum over
-the marker's own fields. The marker's `m[+0x10]` is a **build-independent
-constant, `0xfe273a55909090c4`**, which is why the same relation works on every
-container regardless of build.
+The decoder's own use of those two registers is what settles which is which,
+because it **dereferences** the second one:
+
+```
+0x54fb88b  mov    rbx, rdx            ; rbx = the second argument
+0x54fb8e5  movups xmm0, [rbx]         ; ...and it is read from: a pointer
+0x54fb941  lea    r8, [r14 - 0x40]    ; the third argument, reduced: a length
+0x54fb945  lea    rdx, [rbx + 0x40]   ; body follows a 0x40-byte header
+```
+
+A length cannot be dereferenced, and a pointer is not reduced by a constant. So
+`rdx` is the payload pointer, `r8` is the payload length, and a container is
+
+```
+[ 0x40 keyed header ][ body ][ 0x28 marker ]
+```
+
+with `body = length - 0x40`. `m[-8]` is a checksum over the marker's own fields,
+and `m[+0x10]` is a **build-independent constant, `0xfe273a55909090c4`**, which is
+why the same relation works on any container regardless of build.
+
+An earlier revision of this document had these two roles swapped, concluded that
+every container encodes a zero-length payload, and built a whole causal chain on
+that. The swap is self-consistent — `(m-8) - m[+8]` is zero exactly when
+`m[+8] == m-8`, which is true in both files — so it survived review. The
+dereference at `0x54fb8e5` is the single observation it cannot survive, and it is
+now pinned by four assertions in `check-fh6-container-path.py`.
 
 ### What the two containers we have actually contain
 
@@ -4831,18 +4853,27 @@ Nov‑3 file and the device's Sep‑28 file:
 | distance from end | 120 bytes | 120 bytes |
 | `m[+0x10]` | `0xfe273a55909090c4` | `0xfe273a55909090c4` |
 | `m[0]` | `0x5b4f017370785d8b` | `0x113ad48adaef235b` |
-| `m[+8]` | `0xadc7ef` | `0xad6a4e` |
-| computed length | **0** | **0** |
+| `m[+8]` (length) | `0xadc7ef` = 11,380,719 | `0xad6a4e` = 11,364,942 |
+| payload start | **0** | **0** |
+| body (`length - 0x40`) | 11,380,655 | 11,364,878 |
 
-Exactly one marker exists per file — a whole-file scan confirms it — and it sits
-at a fixed 120 bytes from the end with a build-constant field. That is a designed
-sentinel, not a chance hit in ciphertext.
+Exactly one marker exists per file — a whole-file scan of all 2,519 files in the
+install confirms that `Fanatec.Devices.bin` is the *only* file carrying it, so the
+format is the protector's own and not generic game data — and it sits at a fixed
+120 bytes from the end with a build-constant field. That is a designed sentinel,
+not a chance hit in ciphertext.
 
-But `m[+8]` equals `m-8` **in both files**, so `length = 0`, and the decoder
-rejects a zero length. The files therefore encode an **empty payload**: a valid
-container shell with nothing in it.
+`m[+8]` equals `m-8` **in both files**, which is what made the swapped reading
+look plausible: under the wrong mapping the length came out as zero. Under the
+correct one the length is `m[+8]` = 11,380,719 and the payload starts at offset
+**0** of the file, i.e. the 64-byte header is at the very front and the body is
+essentially the whole 11 MiB.
 
-### The lead this produces
+So both containers are **full, well-formed AEAD blobs**, not empty shells. The
+parse gate accepts them: the pointer is non-NULL and the length is far past
+`0x59`. Nothing about the file on disk is degenerate.
+
+### Where this leaves the second path
 
 `f1` only builds its second candidate path if the *first* one fails to open:
 
@@ -4853,23 +4884,14 @@ container shell with nothing in it.
 ```
 
 `path2` is built into the `.bss` buffer at `image+0xab886c0`, which is **all zero
-in the file** — so that path only exists at runtime and has never been read. If
-`Fanatec.Devices.bin` is a decoy that opens successfully, `f1` commits to it, the
-parse yields an empty table, and the real container is never looked for.
+in the file** — so that path only exists at runtime and has never been read.
 
-That makes one experiment decisive and cheap, and it needs no new binary:
-
-> **Rename `Fanatec.Devices.bin` beside the device's `forzahorizon6.exe` and
-> relaunch.** If the empty-shell hypothesis is right, `f1` takes the "path1 open
-> failed" branch, builds `path2`, and the behaviour changes — either the game
-> gets further, or the log shows the second path. Both outcomes are informative;
-> neither requires instrumenting anything first.
-
-This is ordinary debugging of which file the game reads. It does not touch how the
-protector decides anything, so it stays well inside the scope boundary.
-
-If the rename changes nothing, the next step is the hook this map points at:
-`0x1455103ac`'s return value, and `lookup` at `0x5510334`, both logged once.
+With the corrected reading the container on disk is real and full, so `path1` is
+the authoritative container and `path2` is a fallback for a machine where the open
+fails, not a better candidate hiding behind a decoy. The "push a directory over
+`Fanatec.Devices.bin`" experiment that used to be next is therefore demoted to a
+low-value probe: it can still tell us which branch runs, but it is no longer
+expected to change the outcome.
 
 ### Correction: `0xea`-headed is a *lower bound* on the encrypted set
 
@@ -4909,42 +4931,50 @@ entropy is near 5, not 7.5+. Anything found inside a high-entropy body must be
 decrypted first or discarded. Two scans in this document were misled by this and
 one of them produced a false lead; both are corrected above.
 
-## The causal chain is now closed, and it ends in an empty container
+## The causal chain, corrected: the container is full and the gate should pass
 
 Every step below is evidence from the image bytes plus the container files, and
-each one is pinned by a test. This is the first end-to-end account of why the
-protected call faults that does not depend on any unverified assumption.
+each one is pinned by a test. This supersedes an earlier account in this document
+that concluded the container was an empty shell; that account was built on an
+inverted pair of arguments and is retracted above.
 
 **1. `f1` builds `<exe dir>\Fanatec.Devices.bin` and opens it.** Pinned in
 `check-fh6-container-path.py`.
 
 **2. It maps the file and calls the signature parse at `0x1455103ac`.** The parse
 scans back from `buf+size-0x20` for `m[-8] == ~((m[+8] * m[0]) ^ m[+0x10])`, then
-takes `offset = m[+8]`, `length = (m-8) - m[+8]`.
+takes `start = (m-8) - m[+8]` and `length = m[+8]`.
 
-**3. In both containers we hold, that parse finds exactly one marker and the
-computed length is zero.** 120 bytes from the end, `m[+8] == m-8`, in the local
-Nov‑3 file *and* the device's Sep‑28 file. `tools/fh6-container-check.py`
-reproduces this.
+**3. In both containers we hold, that parse finds exactly one marker, and it
+describes the whole file.** 120 bytes from the end, `m[+8]` = 11,380,719 local /
+11,364,942 device, payload start = 0 in both. `tools/fh6-container-check.py`
+reproduces this, and a synthetic-container self-test in the same tool shows it
+accepts non-empty payloads and rejects genuinely empty ones — so the verdict is
+not a bias.
 
-**4. Zero length means the decoder at `0x1454fb85c` fails, and the parse returns
-false — leaving `obj[+0x10]` NULL.**
+**4. The gate's two preconditions are therefore satisfied.** The start pointer is
+non-NULL and the length is far past `0x59`, so the decoder at `0x1454fb85c`
+*does* run. It reads the 0x40-byte header, keys its state from `obj[+0x5d0]`, and
+authenticates/decrypts the 11 MiB body.
+
+**5. The decoder can still fail, and that failure is the only way this gate can
+produce the observed symptom.** If `0x1454f9ca4` returns false, the parse stores
+NULL into `obj[+0x10]`:
 
 ```
 0x5510478  call decode
-0x551047d  mov  [rbx+0x10], rax    ; rax = 0
+0x551047d  mov  [rbx+0x10], rax    ; rax = 0 on failure
 0x5510481  test rax, rax
 0x5510484  jne  success
 0x5510486  ...zero obj+0x5e0..0x608...
 0x551049e  jmp  0x145510425        ; return false
 ```
 
-This is a refinement worth stating exactly: the header pointer is **NULL**, not a
-non-null table whose counts happen to be zero. So `lookup` fails at its very first
-real test — `test rdx, rdx; je fail` on `obj[+0x10]` — for *every* directory,
-before it ever looks at a count.
+and then `lookup` fails at its very first test for *every* directory — before it
+ever looks at a count. That is exactly the "dir 0 count is zero, nothing was
+decrypted" picture in the logs.
 
-**5. `f1` does not branch on that failure.** The `-99` path falls through:
+**6. `f1` does not branch on that failure.** The `-99` path falls through:
 
 ```
 0x53cbf16  test al, al
@@ -4954,28 +4984,42 @@ before it ever looks at a count.
 0x53cbf28  ...                ; <- BOTH paths converge here
 ```
 
-So the signature check is **advisory**: it can never change control flow, and its
-result is not what stops the decryption. That also explains why no `-99` appears in
-the device's 29,637-line log — whether and where it is recorded does not matter,
-because it changes nothing.
+So the gate is advisory in the sense that it cannot redirect control flow — but it
+is *not* inconsequential, because whether it succeeded decides whether `obj[+0x10]`
+holds a directory table at all. Whether the -99 is logged is irrelevant; the NULL
+is what matters.
 
-**6. With `obj[+0x10]` NULL, all five directory reads return false** (dirs 2, 4, 0,
+**7. If the decode fails, all five directory reads return false** (dirs 2, 4, 0,
 3, 1). Dir 2 never writes `KEY`, dir 0's failure skips its loop, and dir 3's walk
 never runs, so no region is `memcpy`'d or XOR'd.
 
-**7. The five protected bytes at `0x537099c` therefore remain `ea e9 6b e6 14`**,
-the first of which is an illegal instruction, and the thread dies with
-`0xc000001d`.
+**8. The five protected bytes at `0x537099c` then remain `ea e9 6b e6 14`**, and
+the thread dies with `0xc000001d`.
 
-This is fully consistent with the two runtime facts already on record — dir 0's
-count was zero, and the decrypted bytes were never written — and it subsumes them
-as consequences rather than coincidences.
+This is consistent with both runtime facts on record — dir 0's count was zero, and
+the decrypted bytes were never written — but it relocates the cause: not a
+degenerate container on disk, but a **failed authenticate/decrypt of a good one**.
+
+### Two supporting results
+
+**`KEY` is data-supplied, not a constant.** `0xfdfd7759bd295b75` appears nowhere
+in the image in any encoding or endianness, while `MULT`
+(`0xda942043da942043`) does — it is a literal at `0x53cb83f`. So the cipher key
+must come from data at runtime, and the only writer of the `KEY` cell
+(`image+0xab88550`) outside ciphertext is inside the `lookup(obj, 2)` success
+path. That is consistent with the container supplying it, and inconsistent with
+"the container is irrelevant".
+
+**The marker is unique to the container.** A scan of all 2,519 files in the
+install (300 MiB cap, three directory levels) finds the relation in exactly one
+file: `Fanatec.Devices.bin`. Combined with the build-independent `m[+0x10]`, this
+is the protector's own container format, deliberately named to look like a Fanatec
+peripheral descriptor.
 
 ### What the 11 MB of high-entropy data is, and what it is not
 
-A statistical check of the blob in front of the shell cannot tell ciphertext from
-good filler, and this is recorded as a genuine negative result rather than a
-finding:
+A statistical check of the body cannot tell ciphertext from good filler, and this
+is recorded as a genuine negative result rather than a finding:
 
 * no duplicate 16-byte blocks (0 in 11.4 MB; the random expectation is ~1e‑15)
 * byte histogram flat: all 256 values used, min 43,822, max 45,115 against an
@@ -4983,56 +5027,22 @@ finding:
 * no autocorrelation: byte match rate 0.0036–0.0043 at lags 1, 2, 4, 8, 16, 4096
   (random is 0.0039)
 
-So the blob is either real ciphertext or indistinguishable filler. Nothing here
-decides it, and no amount of further statistics will — which is precisely why the
-next test has to be behavioural.
+Under the corrected reading this is unremarkable: it is supposed to be ciphertext.
 
-### The one experiment that decides it, and how to run it without a rename
+### The next experiment
 
-`f1` only builds its second candidate path when the *first open* fails:
+The question is no longer "is the container real" but **"what makes
+`0x1454f9ca4` fail on the phone"**. Three cheap, ordered probes:
 
-```
-0x53cb60e  call obj.open(path1)    ; <exe dir>\Fanatec.Devices.bin
-0x53cb616  jne  0x1453cb6ca        ; opened -> path2 is never built
-```
+1. **Log the parse's return and `obj[+0x10]` at `0x53cbf16`.** One line answers
+   whether the container decrypted at all. This is ordinary instrumentation of our
+   own decode path.
+2. **Log `obj[+0x5d0]` at `0x54fb8b0`.** It is the only key material the decoder
+   is handed, and nothing in `f1` writes it, so its value on the phone says whether
+   the key is present, zero, or garbage.
+3. **Read `0x1454f9ca4`.** If it is a standard AEAD, its failure is a tag mismatch
+   and the input to suspect is the header or `obj[+0x5d0]`; if it is a bespoke
+   stream, the failure will be a length/format reject.
 
-`path2` is built into the `.bss` buffer at `image+0xab886c0`, which is all zero in
-the file — so it has never been read, and only a run can reveal it.
-
-**`iosdev` has `app-put` but no rename or delete, and `devicectl` exposes only
-`copy`.** So instead of renaming the file, *make the open fail*: push a
-**directory** named `Fanatec.Devices.bin` over it. `obj.open` on a directory
-cannot succeed, which is the same code path as a missing file.
-
-```
-# 1. keep a copy of the real file first
-~/bin/iosdev app-get "<game>/Fanatec.Devices.bin" /tmp/Fanatec.Devices.bin.orig
-# 2. push an empty directory of the same name
-mkdir -p /tmp/decoy/Fanatec.Devices.bin
-~/bin/iosdev app-put /tmp/decoy/Fanatec.Devices.bin "<game>/Fanatec.Devices.bin"
-# 3. relaunch and compare
-```
-
-Fallback if a directory copy is refused: push a **1-byte file**. That does not
-test `path2`, but it does exercise the neighbouring branch —
-
-```
-0x53cb6d1  call size
-0x53cb6d6  cmp  rax, 0x10
-0x53cb6da  jae  0x1453cb741      ; >= 0x10 -> proceed
-                                 ; else the failure exit at 0x53cd12c
-```
-
-— so it distinguishes "the open succeeded and `f1` proceeded" from "the open
-failed", which is still new information about which branch is running.
-
-Outcomes and what each means:
-
-| result | reading |
-|---|---|
-| behaviour changes, log shows a different path | `Fanatec.Devices.bin` is a decoy; the real container is `path2` and the fixture is what to chase |
-| identical `#UD`, no new path | the empty container is the only container; the parse/fixture is the wrong thread and the decryption decision lives elsewhere in `f1` |
-| a new `-99` or a different error appears | the parse *is* reached and reported — instrument `0x1455103ac`'s return next |
-
-This is a test of which file the game reads. It does not touch how the protector
-decides anything, so it stays inside the boundary.
+These are all diagnostics of our own code path. They do not attempt to convince
+the protector of anything, so they stay inside the boundary.

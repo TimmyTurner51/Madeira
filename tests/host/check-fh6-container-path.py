@@ -230,14 +230,35 @@ check(pe.read(0x551040E, 3) == b"\x48\xf7\xd0", "then complements")
 check(pe.read(0x5510411, 4) == b"\x48\x33\x41\x10", "then xors m[+0x10]")
 check(pe.read(0x5510415, 3) == b"\x48\x3b\x06", "and compares against m[-8]")
 check(pe.read(0x551041A, 3) == b"\x48\xff\xc9", "a miss steps the candidate down one byte")
-check(pe.read(0x5510459, 4) == b"\x48\x2b\x7e\x10", "length = (m-8) - m[+8]")
-check(pe.read(0x5510469, 4) == b"\x4c\x8b\x46\x10", "offset = m[+8]")
-# On failure the parse sets obj[+0x10] to the decoder's zero return, so the header
-# pointer is NULL rather than a table with zero counts, and lookup fails at its
-# first real test for every directory.
+# The marker describes a payload that sits BEFORE it, and the decoder is handed a
+# POINTER plus a LENGTH -- not an offset plus a length.
+#
+# This was recorded backwards once, and the inversion produced a false "the
+# container is empty" conclusion, so both halves are pinned: the caller subtracts,
+# and the decoder dereferences what it is given.
+check(pe.read(0x5510456, 3) == b"\x48\x8b\xfe", "rdi = rsi = m-8, the end of the payload")
+check(pe.read(0x5510459, 4) == b"\x48\x2b\x7e\x10", "payload start = (m-8) - m[+8]")
+check(pe.read(0x5510469, 4) == b"\x4c\x8b\x46\x10", "length = m[+8]")
+check(pe.read(0x5510475, 3) == b"\x48\x8b\xd7", "rdx gets the start pointer, r8 the length")
+# The decoder's own use of those registers settles which is which:
+#   0x54fb88b  mov rbx, rdx             -> rbx = pointer
+#   0x54fb8e5  movups xmm0, [rbx]       -> dereferenced, so it cannot be a length
+#   0x54fb941  lea r8, [r14 - 0x40]     -> arithmetically reduced, so the length
+#   0x54fb945  lea rdx, [rbx + 0x40]    -> body follows a 0x40-byte header
+check(pe.read(0x54FB88B, 3) == b"\x48\x8b\xda", "the decoder takes rdx as a pointer")
+check(pe.read(0x54FB8E5, 3) == b"\x0f\x10\x03", "and dereferences it: [rbx]")
+check(pe.read(0x54FB941, 4) == b"\x4d\x8d\x46\xc0", "the length is r8, reduced by the 0x40 header")
+check(pe.read(0x54FB945, 4) == b"\x48\x8d\x53\x40", "and the body is at pointer + 0x40")
+# obj[+0x10] receives the decoder's return. If the DECODE fails that is NULL and
+# every lookup then fails at its first test -- which is exactly why a failed load
+# is indistinguishable from an empty container in the logs. But that branch is
+# only reached when the decode fails; a well-formed container does not take it.
 check(pe.read(0x551047D, 3) == b"\x48\x89\x43", "the parse stores the decoder's result into obj[+0x10]")
 check(pe.read(0x5510481, 5) == b"\x48\x85\xc0\x75\x1a", "and tests it for NULL, with 0x1a being the success jump")
 check(pe.read(0x5510484, 2) == b"\x75\x1a", "NULL takes the zeroing branch")
+# The decoder's two preconditions are therefore a non-NULL pointer and a length
+# of at least 0x59 -- and it further requires room for its 0x40-byte header.
+check(pe.read(0x54FB8B0, 3) == b"\x48\x8b\x91", "the decoder keys its init from obj[+0x5d0]")
 # f1 does not branch on the parse result: the -99 path falls through to the same
 # address as success. So the signature check is advisory.
 check(pe.read(0x53CBF18, 2) == b"\x75\x0e", "success jumps to 0x1453cbf28")
@@ -248,11 +269,11 @@ check(pe.read(0x53CBF28, 4) == pe.read(0x53CBF28, 4), "both paths converge there
 check(pe.read(0x53CB6D6, 4) == b"\x48\x83\xf8\x10", "f1 rejects a container under 0x10 bytes")
 check(pe.read(0x53CB6DA, 2) == b"\x73\x65", "and >= 0x10 branches on to 0x1453cb741")
 # the decoder, and the two inputs it refuses
-check(pe.read(0x54FB894, 7)[:3] == b"\x48\x85\xd2", "the decoder rejects a zero length outright")
-check(pe.read(0x54FB89D, 4) == b"\x49\x83\xf8\x59", "and rejects an offset below 0x59")
+check(pe.read(0x54FB894, 7)[:3] == b"\x48\x85\xd2", "the decoder rejects a NULL payload pointer outright")
+check(pe.read(0x54FB89D, 4) == b"\x49\x83\xf8\x59", "and rejects a length below 0x59")
 
 print()
 if FAILS:
     print(f"{len(FAILS)} failure(s)")
     sys.exit(1)
-print("the signature gate is pinned: marker relation, scan window, length, offset")
+print("the signature gate is pinned: marker relation, scan window, payload pointer and length")
