@@ -37882,6 +37882,59 @@ static unsigned int get_memory_image_info( HANDLE process, LPCVOID addr, MEMORY_
  * (wine/dlls/ntdll/unwind.c), which keeps the same value. */
 #define MemoryWineIosSubfloorWindow ((MEMORY_INFORMATION_CLASS)1006)
 
+#ifdef WINE_IOS
+/**********************************************************************
+ * ml1210: print the MEMORY_BASIC_INFORMATION the guest gets for its own image.
+ *
+ * Why this exists. The protector's arena hunt starts at
+ *
+ *     (mbi.BaseAddress + 0x2000 + mbi.RegionSize) & mask
+ *
+ * and then retries with hint += 0x1001000 forever (0x53cb27e/0x53cb2a5 in the
+ * shipped exe; every byte is asserted by tests/host/check-fh6-arena-hunt.py).
+ * On stock x86-64 Wine that first request is granted at 0x14c3c3000, the image
+ * end. On iOS the hunt runs tens of thousands of times and the hints that show
+ * up in the log sit in the 0x6xxx/0x7xxx host region -- which is NOT what an
+ * image-derived start produces. Exactly one of these is true:
+ *
+ *   1. the MBI we return for the image differs from what Windows returns, so the
+ *      protector starts marching from the wrong place; or
+ *   2. the MBI is right, and our fixed-map path refuses a 16 MB + 64 KB RWX
+ *      request just past the image.
+ *
+ * This line separates them in a single run: compute base + 0x2000 + size from
+ * it and compare with 0x14c3c3000.
+ *
+ * Kept to the image window and to 24 lines so a full boot stays readable.
+ * Kill switch: MADEIRA_NO_TRACE_MBI=1.
+ */
+#define IOS_TRACE_MBI_LO 0x140000000ull
+#define IOS_TRACE_MBI_HI 0x14c000000ull    /* image base + 192 MB of headroom */
+
+static void ios_trace_mbi( LPCVOID addr, const void *buffer, SIZE_T len )
+{
+    static int enabled = -1;
+    static int shown;
+    const MEMORY_BASIC_INFORMATION *mbi = buffer;
+    unsigned long long q = (unsigned long long)(ULONG_PTR)addr;
+
+    if (enabled < 0)
+    {
+        const char *off = getenv( "MADEIRA_NO_TRACE_MBI" );
+        enabled = (off && *off && *off != '0') ? 0 : 1;
+    }
+    if (!enabled || shown >= 24) return;
+    if (!buffer || len < sizeof(*mbi)) return;
+    if (q < IOS_TRACE_MBI_LO || q >= IOS_TRACE_MBI_HI) return;
+
+    shown++;
+    dprintf( 2, "ml1210: MBI q=%#llx base=%p alloc=%p size=%#llx state=%#x prot=%#x type=%#x\n",
+             q, mbi->BaseAddress, mbi->AllocationBase,
+             (unsigned long long)mbi->RegionSize,
+             (unsigned)mbi->State, (unsigned)mbi->Protect, (unsigned)mbi->Type );
+}
+#endif
+
 /***********************************************************************
  *             NtQueryVirtualMemory   (NTDLL.@)
  *             ZwQueryVirtualMemory   (NTDLL.@)
@@ -37955,7 +38008,13 @@ NTSTATUS WINAPI NtQueryVirtualMemory( HANDLE process, LPCVOID addr,
     switch(info_class)
     {
         case MemoryBasicInformation:
-            return get_basic_memory_info( process, addr, buffer, len, res_len );
+        {
+            NTSTATUS mbi_status = get_basic_memory_info( process, addr, buffer, len, res_len );
+#ifdef WINE_IOS
+            if (!mbi_status) ios_trace_mbi( addr, buffer, len );
+#endif
+            return mbi_status;
+        }
 
         case MemoryWorkingSetExInformation:
             return get_working_set_ex( process, addr, buffer, len, res_len );

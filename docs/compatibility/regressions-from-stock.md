@@ -100,7 +100,7 @@ survives.
 ## Host-test triage (run on this Mac, 2026-11-18)
 
 317 tests in `tests/host`; CI runs only an eleven-test subset of them. Running the whole
-directory gives **280 pass, 24 fail, 0 skipped**.
+directory gives **281 pass, 24 fail, 0 skipped**.
 
 A note on how these numbers were first mis-measured, because it matters for trusting them:
 the first sweep classified a non-zero exit as "skipped" whenever the output contained

@@ -3121,3 +3121,28 @@ Log the two globals (`0xab885f0`, `0xab885f8`) — or equivalently the first `rc
 passed at `0x53cb290` — on the first entry to this loop, and compare with
 `0x14c3c3000`. That single value selects case 1 or case 2 above and costs one run.
 It is the cheapest decisive test left in the whole investigation.
+
+### ml1210 — the probe that answers it in one run
+
+Because the arena hint is `(mbi.BaseAddress + 0x2000 + mbi.RegionSize) & mask`,
+the deciding number is the `MEMORY_BASIC_INFORMATION` the guest is given for its
+own image. `NtQueryVirtualMemory` now prints it for any query inside the image
+window (`build/ntdll-unix/virtual_ios.c`, `ml1210`, capped at 24 lines):
+
+```
+ml1210: MBI q=0x140000000 base=... alloc=... size=... state=... prot=... type=...
+```
+
+Then compute `base + 0x2000 + size`, mask it, and compare with `0x14c3c3000`:
+
+- **matches `0x14c3c3000`** → the MBI is right and the first fixed map is being
+  refused: look at our fixed-map path for a 16 MB + 64 KB RWX request just past
+  the image (case 2);
+- **anything else** → the structure we return differs from Windows, the protector
+  starts marching from the wrong place, and `ml1101`'s rewritten `VirtualQuery`
+  answers are the first thing to inspect (case 1).
+
+Kill switch: `MADEIRA_NO_TRACE_MBI=1`. The probe is compiled into
+`app/Madeira/libntdll_unix.a` (verified by symbol and format string in
+`tests/host/check-fh6-mbi-probe.py`, so an edited-but-not-rebuilt source fails the
+suite instead of producing a misleadingly silent run).
