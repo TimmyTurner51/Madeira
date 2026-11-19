@@ -3398,3 +3398,126 @@ free host page above the image. So:
 
 The test also verifies that `0x14b3c0000` does not reach back into the image,
 which is the failure mode the original guard was written to prevent.
+
+## 2026-11-19 — reading the actual loop bytes: two hypotheses die, one sharpens
+
+Disassembling the arena hunt instead of inferring it from the logs settles three
+things at once.
+
+### 1. The first request is `0x14c3c3000`, not `0x14b3c2000`
+
+The loop adds the step **before** its first call:
+
+```
+1453cb253: movq  0x14ab885f0,%rbx        ; MBI.BaseAddress
+1453cb25a: addq  $0x2000,%rbx
+1453cb261: addq  0x14ab885f8,%rbx        ; + MBI.RegionSize
+1453cb268: andq  %rdi,%rbx               ; & page mask
+1453cb26b: cmpq  %r13,0x14ab88598        ; arena already allocated?
+1453cb272: jne   0x1453cb35f
+1453cb278: movl  $0x1001000,%r14d        ; step
+1453cb27e: addq  %r14,%rbx               ; <-- hint += step
+1453cb281: movl  $0x40,%r9d              ; PAGE_EXECUTE_READWRITE
+1453cb287: movl  $0x3000,%r8d            ; MEM_COMMIT|MEM_RESERVE
+1453cb28d: movq  %r14,%rdx
+1453cb290: movq  %rbx,%rcx
+1453cb293: callq 0x1454f64d4             ; VirtualAlloc
+1453cb298: movq  %rax,%rdi
+1453cb29b: movq  %rax,0x14ab88598        ; remember the arena
+1453cb2a5: je    0x1453cb27e             ; retry with another step
+```
+
+so `0x14b3c2000 + 0x1001000 = 0x14c3c3000`, which is **exactly the address the
+stock-Wine control run granted**. Everything earlier in this document that said
+the first request is `0x14b3c2000` is off by one iteration and is corrected here
+(the test now derives both values from the PE header and asserts the `+STEP`).
+
+### 2. The far-arena theory is falsified: the granted address cannot matter here
+
+After the grant, the arena is used only through a register:
+
+```
+1453cb2f5: movq  0x14ab88598,%rdi        ; rdi = arena base
+...
+1453cb327: movq  %rax,(%rdi,%rbx,8)      ; fill first 4 KB with PRNG output
+...
+1453cb345: leaq  (%rbx,%rdx),%rcx        ; rcx = arena + offset
+1453cb34c: callq 0x145eaa37c             ; transform one 4 KB block
+1453cb351: addq  %rdi,%rbx               ; offset += 0x1000
+1453cb354: cmpq  %r14,%rbx
+1453cb357: jb    0x1453cb33e             ; until 0x1001000
+```
+
+There is no `rel32` between the image and the arena — the base is loaded and
+`lea`-computed at run time. So placing the arena 480 GB away
+(`0x706f2d0000`) cannot break any reach, and **moving the arena next to the image
+will not by itself change the `#UD`**. The hypothesis that the far arena causes
+the undecrypted call is dead; do not spend another device run on it. (The 4 KB
+block loop above is arena initialisation, not image decryption — the image's
+ciphertext at `image+0x537099c` is not touched by it.)
+
+### 3. The sharpened question: who owns the space right after the image?
+
+Because the first request is `0x14c3c3000`, the alignment check never blocked
+progress: with a 16 MB step, **every fourth hint is host-page aligned anyway**, so
+Mach was consulted throughout and the walk still advanced. On stock Wine the very
+first request succeeded. On iOS the arena ended up at `0x706f2d0000`.
+
+So the space just above the image is not available on iOS — and the interesting
+part is *who* took it. Until now that was unanswerable, because the three
+refusals inside `map_fixed_area` (view tree, WoW window, thin arena) returned
+before the failure label and logged nothing at all. A refusal by our own
+reservation is indistinguishable in the log from a genuine `KERN_NO_SPACE`, and
+that difference decides whether this is a Madeira layout bug or a kernel limit.
+
+`ml1213` names them:
+
+```
+[fixed-map] refuse#1 view base=0x14c3c3000 size=0x1001000
+[fixed-map] refuse#2 thin-arena base=0x14d3c4000 size=0x1001000
+[fixed-map] #1 mach nospace base=0x14e3c5000 size=0x1001000 res=3
+```
+
+The next run therefore answers in three lines whether the hunt walks past our own
+mappings (layout bug, ours) or past genuinely unmappable host space (kernel).
+
+### What is still worth shipping, and what is not
+
+`ml1211` (pad instead of refuse) stays: it is real fidelity — Windows grants
+`0x14c3c3000`, we now grant a padded equivalent instead of refusing — and it puts
+the arena back beside the image, matching the reference. But it is **not** the fix
+for the boot failure, and the code comment says so explicitly so a future session
+does not repeat the overclaim this one had to retract twice.
+
+### The 4 KB loop after the grant is `memcpy`, not a decryptor
+
+Resolving the thunk the arena loop calls:
+
+```
+0x14639d490 -> VCRUNTIME140.dll  memcpy
+0x14639d488 -> VCRUNTIME140.dll  memmove
+0x14639d480 -> VCRUNTIME140.dll  memset
+```
+
+so the loop at `0x1453cb33e` is
+
+```c
+seed = prng();                       /* 4 KB of PRNG output at arena[0]     */
+for (off = 0x1000; off < 0x1001000; off += 0x1000)
+    memcpy(arena + off, arena, 0x1000);
+```
+
+The arena is filled with copies of one 4 KB PRNG block. It is scaffolding --
+initialisation/fingerprint space -- not a decryptor and not where the protected
+code's plaintext comes from. Three consequences, all of which retire a line of
+investigation:
+
+1. Nothing writes decrypted bytes into the arena, so "the arena got a different
+   address" cannot be what stops decryption.
+2. The arena's *contents* are a PRNG seed, so no key material derived from the
+   address is involved either.
+3. Combined with §2 above (the base is only ever used in registers), **arena
+   placement is fully exonerated**. `ml1211` remains a fidelity fix -- Windows
+   grants `0x14c3c3000`, we should not refuse a request Windows accepts -- but the
+   arena hunt is no longer the leading suspect, and it was the leading suspect for
+   several sessions. Demoted on evidence.
