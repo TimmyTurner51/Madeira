@@ -2556,3 +2556,42 @@ Note for the next reader: `init-exit flag=01` does **not** mean "a check rejecte
 `r15` is scratch in that function and `mov r15d,1` executes at `0x53cae99`, immediately
 after `call 0x535ae50`, long before any teardown. The byte only shows the constructor
 passed that point.
+
+### The arena is followed immediately by the fatal call, and no VEH can exist (2026-11-18)
+
+Two facts from the 22:44 run close off the "the decryptor declines the #UD" model for
+good, and point somewhere else.
+
+First, the binary cannot register a vectored handler under **any** name. Checked as raw
+byte strings in `forzahorizon6.exe`: `RtlAddVectoredExceptionHandler`,
+`AddVectoredExceptionHandler` (the kernel32/kernelbase alias), `RemoveVectored*` and
+`RtlInstallFunctionTableCallback` are all **absent**, as are
+`NtSetInformationThread`, `NtQueryInformationProcess` and `NtSetInformationProcess`.
+`SetUnhandledExceptionFilter`, `IsDebuggerPresent`, `OutputDebugString` and
+`CreateToolhelp32Snapshot` are present. So there is no registration API it could reach
+statically or by `GetProcAddress`, and a handler therefore cannot be installed *at all*
+in this process -- the `[veh-chain] EMPTY` line is not a failure to install, it is the
+only possible state.
+
+Second, ordering. The protector's initialiser walks 28,416 rejected hints (~1.07 GB of
+walk per logged batch, `KERN_NO_SPACE` each time) and then succeeds:
+
+```
+[valloc] base=0x70732e0000 size=0x1004000 type=0x3000 prot=0x40 tid=00f0 | req_hint=0x70732e3000
+ILL at pc=0x12bdb44e8   (L1 entry: host=0x12c338954 guest=0x14537099c)
+```
+
+The **very next** protected activity after the arena appears is a call into
+`image+0x537099c`, and `pWow64PrepareForException` reports the bytes there as
+`eae96be61448897c` -- still ciphertext. Nothing decrypted on the way in.
+
+Together: the protector allocates its arena, calls protected code, and never decrypted
+it. That is not an exception-handling bug in Wine, FEX or the KiUser path; those are
+being exercised correctly, on a fault that should never have been reachable. The
+decryption step between "arena allocated" and "first protected call" is what is missing,
+and it is a decision made inside the protector.
+
+The strongest remaining platform-fidelity suspect is the hint walk itself: on Windows
+that loop would succeed almost immediately, and here it rejects 28,416 consecutive
+hints before finding 16 MB. Whether the protector derives anything from where the arena
+lands is not yet known, but it is the one input that is wildly unlike Windows.
