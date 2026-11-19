@@ -3755,19 +3755,47 @@ So the chain that runs immediately before the call does **not** write plaintext 
 entry, and `0x537099c` is still the on-disk ciphertext when the call happens. Which is what
 the device log says.
 
+### It is the *second* initialiser, and the first is a CRT thunk
+
+The pointer to the stub is at `.rdata` rva `0x639e4c0`; the array really starts at
+`0x639e4b8` (the qword before it is `0`, the range terminator `_initterm` walks to):
+
+```
+entry[0]  rva 0x5a66204   ; sub rsp,0x28; call 0x5a669c0; call 0x415f50; jmp 0x5eaa33a
+entry[1]  rva 0x536d6b4   ; the protected-entry stub
+entry[2]  rva 0x92b770
+```
+
+`0x415f50` is `xor eax, eax; ret`. Entry [0] is CRT startup plumbing, not a decryptor.
+
+**So when the encrypted entry is called, exactly one static initialiser has run, and it is
+the C runtime's own.** No application initialiser had a chance to write the `0x5370000`
+page. That closes "read forward from `0x53cadac`": there is nothing forward of it, because
+it is the first application code of all.
+
 ### What this rules out, and what it leaves
 
-Ruled out: "the caller decided not to decrypt". There is no such decision in the caller —
-the call is unconditional, and its callee is the wrong kind of code. A protector of this
-shape must decrypt from somewhere *earlier* — an earlier static initialiser, the exe's
-entry point, or a TLS callback — not from the immediate call chain.
+Ruled out: "the caller decided not to decrypt", and "an earlier static initialiser decrypts
+first". The call is unconditional, its callee is the wrong kind of code, and it is the
+first application initialiser to run.
 
-That reframes the search: instead of reading forward from `0x53cadac`, enumerate every
-initialiser and TLS callback that runs before this stub, and find the one that is supposed
-to write to the `0x5370000` page. `0x53cadac` being called *from* this stub means the stub
-is not even the first thing to run.
+That leaves two shapes, both testable:
 
-This is still the same boundary as always: it is reading our own binary and our own loader
+1. **A DLL does it.** A statically imported DLL's `DllMain` runs before the exe's
+   initialisers, and an external loader decrypting an exe's `.text` in place is a known
+   design. It is the only way plaintext can appear before entry [1]. Test: log
+   `0x537099c` before and after each module's `DllMain`.
+2. **The bytes are not code at all.** `ea` is invalid in 64-bit mode, and the device faults
+   at `0x0d4400000`, not at the entry — a far jump to a bogus selector. If `0x537099c` is
+   obfuscated *data* that a later stage rewrites, the bug is that stage.
+
+`ml1215`'s `[code-split]` line separates them cheaply: PE view plaintext with a ciphertext
+pool copy means shape 1 happened and our mirror is stale; both ciphertext means shape 2.
+
+Both TLS callbacks (`0x5a658c0`, `0x5a65e98`) are MSVC CRT thread attach/detach, not
+protector code, so they are not the third possibility.
+
+This is still the same boundary as always: reading our own binary and our own loader
 ordering, not defeating a check.
 
 ## 2026-11-19 — "the bytes are still ciphertext" never distinguished two bugs (ml1215)
