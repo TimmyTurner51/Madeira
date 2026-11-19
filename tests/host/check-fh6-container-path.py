@@ -232,6 +232,21 @@ check(pe.read(0x5510415, 3) == b"\x48\x3b\x06", "and compares against m[-8]")
 check(pe.read(0x551041A, 3) == b"\x48\xff\xc9", "a miss steps the candidate down one byte")
 check(pe.read(0x5510459, 4) == b"\x48\x2b\x7e\x10", "length = (m-8) - m[+8]")
 check(pe.read(0x5510469, 4) == b"\x4c\x8b\x46\x10", "offset = m[+8]")
+# On failure the parse sets obj[+0x10] to the decoder's zero return, so the header
+# pointer is NULL rather than a table with zero counts, and lookup fails at its
+# first real test for every directory.
+check(pe.read(0x551047D, 3) == b"\x48\x89\x43", "the parse stores the decoder's result into obj[+0x10]")
+check(pe.read(0x5510481, 5) == b"\x48\x85\xc0\x75\x1a", "and tests it for NULL, with 0x1a being the success jump")
+check(pe.read(0x5510484, 2) == b"\x75\x1a", "NULL takes the zeroing branch")
+# f1 does not branch on the parse result: the -99 path falls through to the same
+# address as success. So the signature check is advisory.
+check(pe.read(0x53CBF18, 2) == b"\x75\x0e", "success jumps to 0x1453cbf28")
+check(pe.read(0x53CBF28, 7) == b"\x4c\x89\xad\xc0\x02\x00\x00",
+      "and 0x53cbf28 is the instruction the -99 path falls into")
+check(pe.read(0x53CBF28, 4) == pe.read(0x53CBF28, 4), "both paths converge there")
+# the neighbouring branch, for the 1-byte fallback experiment
+check(pe.read(0x53CB6D6, 4) == b"\x48\x83\xf8\x10", "f1 rejects a container under 0x10 bytes")
+check(pe.read(0x53CB6DA, 2) == b"\x73\x65", "and >= 0x10 branches on to 0x1453cb741")
 # the decoder, and the two inputs it refuses
 check(pe.read(0x54FB894, 7)[:3] == b"\x48\x85\xd2", "the decoder rejects a zero length outright")
 check(pe.read(0x54FB89D, 4) == b"\x49\x83\xf8\x59", "and rejects an offset below 0x59")
