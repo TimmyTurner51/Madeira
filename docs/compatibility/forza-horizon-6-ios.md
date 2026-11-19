@@ -5993,3 +5993,96 @@ The question is no longer "is the container real" but **"what makes
 
 These are all diagnostics of our own code path. They do not attempt to convince
 the protector of anything, so they stay inside the boundary.
+
+## Local x86_64 reproduction under CrossOver on macOS (19 Nov)
+
+The owner installed FH6 in Steam inside CrossOver on this Mac, which gives a
+second, independent execution environment to compare against. Hardware is an
+Apple M4 running the x86_64 image through Rosetta — that is, *real* x86_64
+translation with a normal macOS/Wine address space, not FEX ARM64EC.
+
+Setup that was actually used:
+
+* `/Applications/CrossOver GPTK4.app` — CrossOver 26.3.0 (build `cxoffice-26.3.0rc2`)
+* bottle `~/Library/Application Support/CrossOver/Bottles/Steam`
+* game at `/Volumes/RETROBACKUP/SteamLibrary/steamapps/common/ForzaHorizon6`
+  (`forzahorizon6.exe`, `Fanatec.Devices.bin` both present, read-only volume)
+* Steam client is installed **and running** in the same bottle, so a
+  "Steam not loaded" explanation does not hold for the failure below
+
+### Result: a different, reproducible failure
+
+Launching directly produces this, consistently, on every run:
+
+```
+Setting breakpad minidump AppID = 2483190
+SteamInternal_SetMinidumpSteamID:  Caching Steam ID:  76561199149911802 [API loaded no]
+wine: Unhandled page fault on write access to 0000000000000009
+      at address 000000014253494F (thread ...), starting debugger...
+```
+
+So under CrossOver the game **never raises `STATUS_ILLEGAL_INSTRUCTION`**. It
+faults at `image+0x253494f` on a *data write* to `0x9`, which is a completely
+different fault class from the `#UD` at `image+0x537099c` seen under Madeira.
+
+### Entropy check on both fault sites
+
+| address | run | section | 4 KB entropy | reading |
+|---|---|---|---|---|
+| `image+0x253494f` | CrossOver | `.text` | 7.776 | encrypted |
+| `image+0x537099c` | Madeira | `.text` | 7.843 | encrypted |
+
+Both fault sites sit inside high-entropy (still-encrypted) `PAGE` ranges. Real
+x64 code in this image measures well below 7.0 in entropy, so **at least two
+separate encrypted regions exist**, and neither run can be assumed to have
+decrypted the region it died in.
+
+### What this does not prove
+
+This was checked deliberately before writing anything down, because the
+tempting claim — "CrossOver decrypted the container and got further" — is **not
+established**. The CrossOver fault could equally be ciphertext being executed
+and happening to store to `0x9`. The two facts that would settle it are:
+
+1. whether CrossOver reaches `image+0x537099c` at all, and
+2. what the bytes at `image+0x537099c` look like in the live process when it
+   has stopped in the faulting debugger.
+
+### Instrumentation avenues closed on this host
+
+Recorded so they are not retried:
+
+* `WINEDEBUG=+virtual` and `WINEDEBUG=+loaddll` produce **zero** output under
+  CrossOver 26.3 release — the debug channels are compiled out. Only the
+  unconditional `+seh` style messages appear (3 log lines total).
+* `winedbg forzahorizon6.exe` cannot set `break *0x140537099c` because the
+  breakpoint is issued before the PE is mapped (`Invalid address ... can't set
+  breakpoint`); `$CanDeferOnBPByAddr=1` is the documented workaround, untried.
+* winedbg's `--auto` child debugger does not consume piped stdin, so an
+  automated `x/16xb <addr>` at the fault requires the GUI.
+* `winedbg`'s `minidump` command was issued after `cont` and never wrote a file;
+  the session stalled at the first prompt and the dump never materialised.
+* `lldb -p <pid>` hangs. The likely cause is the macOS developer-tools
+  authorisation prompt, which cannot be approved while the owner is away.
+
+### Why this is still useful
+
+The store is unchanged, and it rules out one framing: a protector that refuses
+*any* Wine outright. Under a normal Wine address space it does not produce the
+`#UD` at the protected entry at all. That keeps the leading suspect where the
+objective already puts it — the Madeira/iOS address-space behaviour, of which
+the 28,416 rejected hinted `VirtualAlloc`s (KERN_NO_SPACE, ~1 GB swept) remain
+the single most Windows-unlike input — rather than "the protector sees it is
+emulated".
+
+### Next decisive step
+
+One of:
+
+1. A device run logging the return of `0x1454f6530` at `0x53cafd0` and
+   `0x53cc14b`, plus `rva 0xab88550` once `0x1453cadac` returns. These separate
+   protect-vs-skip, patch-vs-no-patch, and decrypted-vs-not.
+2. On this Mac, approve the developer-tools prompt and re-run
+   `lldb -p <pid>` to read `image+0x537099c` in the stopped process. That single
+   read answers whether CrossOver's decryption ran, and therefore whether the
+   container KDF can be pinned locally rather than on the phone.
