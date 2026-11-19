@@ -2651,6 +2651,73 @@ static void redirect_ntdll_functions( HMODULE module )
 
 #ifdef WINE_IOS
 /***********************************************************************
+ *           ios_prefix_ntdll
+ *
+ * Where the session's ntdll comes from, when it is not the bundle.
+ *
+ * ntdll is the one PE module Wine never resolves through the prefix's
+ * system32: load_ntdll() and ios_load_child_ec_ntdll() each build a host
+ * path under the app binary's own <arch>-windows farm, because the loader
+ * is already inside ntdll and there is no loader left to route it through
+ * the ordinary DLL search. That made every ntdll change -- and the Forza
+ * decryption probes ([dec-map], [game-iat], [ud-stub], [ki-path]) all live
+ * in ntdll -- cost an app rebuild and reinstall.
+ *
+ * WineProcessBridge links <prefix>/drive_c/windows/system32/ntdll.dll to the
+ * bundle at every session start, so consulting the prefix FIRST changes
+ * nothing by default: the same bytes are mapped. It only changes which
+ * bytes are mapped when something deliberately replaced them, which is what
+ * a .wcp component or tools/wcp/push-wine-to-device.sh now can do.
+ *
+ * Returns NULL (meaning "use the bundle farm") when the prefix has no
+ * ntdll, when WINEPREFIX is unset or relative, in a dev build tree --
+ * build_dir carries its own farm and must keep it -- or when the file in
+ * the prefix is for a different machine than the caller needs. That last
+ * check is what keeps a cross-arch child honest: an AMD64 child under an
+ * ARM64 desktop session wants the ARM64EC ntdll, but that session's
+ * system32 is linked from aarch64-windows, and ios_is_arm64ec_cur() is
+ * per-child so it cannot answer which farm the PARENT used. The file's own
+ * PE machine can.
+ */
+static unsigned int ios_pe_machine( const char *path )
+{
+    unsigned char buf[0x1000];
+    unsigned int e_lfanew;
+    ssize_t n;
+    int fd = open( path, O_RDONLY );
+
+    if (fd < 0) return 0;
+    n = read( fd, buf, sizeof(buf) );
+    close( fd );
+    if (n < 0x40 || buf[0] != 'M' || buf[1] != 'Z') return 0;
+    e_lfanew = *(const unsigned int *)(buf + 0x3c);
+    if (e_lfanew >= sizeof(buf) - 6 || e_lfanew + 6 > (unsigned int)n) return 0;
+    if (buf[e_lfanew] != 'P' || buf[e_lfanew + 1] != 'E') return 0;
+    return *(const unsigned short *)(buf + e_lfanew + 4);
+}
+
+static const char *ios_prefix_ntdll( unsigned short want_machine )
+{
+    static char path[PATH_MAX];
+    const char *prefix = getenv( "WINEPREFIX" );
+    unsigned int machine;
+
+    if (build_dir) return NULL;
+    if (!prefix || prefix[0] != '/') return NULL;
+    if (snprintf( path, sizeof(path), "%s/drive_c/windows/system32/ntdll.dll", prefix ) >= (int)sizeof(path))
+        return NULL;
+    if (access( path, R_OK ) != 0) return NULL;
+    machine = ios_pe_machine( path );
+    if (machine != want_machine)
+    {
+        dprintf( 2, "[ntdll-src] prefix ntdll is machine 0x%x, wanted 0x%x -- bundle\n",
+                 machine, want_machine );
+        return NULL;
+    }
+    return path;
+}
+
+/***********************************************************************
  * X3c: private ARM64EC ntdll for a cross-arch child pseudo-process.
  *
  * An AMD64 child under an aarch64 session cannot use the session ntdll
@@ -2686,7 +2753,14 @@ static int ios_load_child_ec_ntdll( PEB *child_peb )
     init_unicode_string( &str, path );
     InitializeObjectAttributes( &attr, &str, 0, 0, NULL );
 
-    if (build_dir) asprintf( &name, "%s%s/ntdll.dll", ntdll_dir, pe_dir );
+    /* The EC child needs the ARM64EC ntdll whatever farm the parent session
+     * linked, so ask the helper for that machine explicitly. */
+    if ((name = (char *)ios_prefix_ntdll( IMAGE_FILE_MACHINE_AMD64 )))
+    {
+        dprintf(2, "[ntdll-src] child: prefix override %s\n", name);
+        name = strdup( name );
+    }
+    else if (build_dir) asprintf( &name, "%s%s/ntdll.dll", ntdll_dir, pe_dir );
     else asprintf( &name, "%s%s/ntdll.dll", dll_dir, pe_dir );
 
     dprintf(2, "[ec-child-ntdll] loading %s for peb=%p\n", name, (void *)child_peb);
@@ -2880,8 +2954,18 @@ static void load_ntdll(void)
     init_unicode_string( &str, path );
     InitializeObjectAttributes( &attr, &str, 0, 0, NULL );
 
-    if (build_dir) asprintf( &name, "%s%s/ntdll.dll", ntdll_dir, pe_dir );
-    else asprintf( &name, "%s%s/ntdll.dll", dll_dir, pe_dir );
+    if ((name = (char *)ios_prefix_ntdll( is_arm64ec() ? IMAGE_FILE_MACHINE_AMD64
+                                                       : IMAGE_FILE_MACHINE_ARM64 )))
+    {
+        name = strdup( name );
+        fprintf( stderr, "[ntdll-src] session: prefix override %s\n", name );
+    }
+    else
+    {
+        if (build_dir) asprintf( &name, "%s%s/ntdll.dll", ntdll_dir, pe_dir );
+        else asprintf( &name, "%s%s/ntdll.dll", dll_dir, pe_dir );
+        fprintf( stderr, "[ntdll-src] session: bundle %s\n", name );
+    }
 
     if (is_arm64ec()) machine = main_image_info.Machine;
     status = open_builtin_pe_file( name, &attr, &module, &size, &info, 0, 0, machine, FALSE, 0 );

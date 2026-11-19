@@ -31,49 +31,47 @@ its own switches.
 
 | Surface | How |
 |---|---|
-| Any DLL in `arm64ec-windows/`, `aarch64-windows/`, `i386-windows/` **except `ntdll.dll`** (see the trap below) | `${system32}` / `${aarch64}` / `${syswow64}` entries; `make-wine-wcp.sh` builds this from rebuilt DLLs |
+| Any DLL in `arm64ec-windows/`, `aarch64-windows/`, `i386-windows/`, **including `ntdll.dll`** for the ARM64EC session | `${system32}` / `${aarch64}` / `${syswow64}` entries; `make-wine-wcp.sh` builds this from rebuilt DLLs. ntdll needs `ios_prefix_ntdll()`, which is in place — see below. |
 | `xtajit64.dll` — the ARM64EC FEX module | `${system32}/xtajit64.dll`; `make-fex-wcp.sh` plus `push-fex-to-device.sh` |
 | `libwow64fex.dll` — the WOW64 FEX module | same package |
 | Any extra PE DLL a component wants to add | any of the four tokens |
 | FEX/vkd3d/Wine environment | the component's `environment` dictionary |
 
-## The trap: a prefix link is not always the file that loads
+## ntdll: through the prefix now, by one loader change
 
-The trap has two grades, and the difference matters:
+`ntdll.dll` does not resolve through the ordinary DLL search — the loader is already inside it
+— so `load_ntdll()` and `ios_load_child_ec_ntdll()` used to build a host path under the app
+binary's own `<arch>-windows` farm and nothing else. That made `${system32}/ntdll.dll` inert
+and put the whole PE side of ntdll (where `[dec-map]`, `[game-iat]`, `[ud-stub]` and
+`[ki-path]` live) permanently behind an app rebuild.
 
-- **`ntdll.dll` — the prefix link is definitively inert.** Both the session image and the
-  32-bit child's are opened by absolute path `dll_dir/<arch>-windows/ntdll.dll`, where
-  `dll_dir` is the app binary's own directory (`build/ntdll-unix/loader_ios.c`: `load_ntdll`,
-  `load_ec_child_ntdll`). Nothing reads the link. `docs/COMPONENTS.md` states this correctly;
-  this document previously did not, and that was wrong.
-- **`xtajit64.dll` — contested, so the push script writes both.** `wine/dlls/ntdll/loader.c`
-  asks for the *Windows* path `C:\windows\system32\xtajit64.dll`, which is the prefix link,
-  and the FH6 record's `[wcp] 2 enabled package(s): 8 links` line shows that path being taken.
-  But commit `486d167` measured the bundle's stale copy winning instead, and later `ec51242`
-  measured the component overriding the bundle. Both observations are in the history because
-  the answer is not stable — so `push-fex-to-device.sh` writes the component *and*
-  `Documents/Applications/<appid>/arm64ec-windows/`, and a test that matters should confirm
-  which file loaded (`rev=` / hash in the log) rather than assume.
+`ios_prefix_ntdll()` (build/ntdll-unix/loader_ios.c) removes that for the ARM64EC session and
+its EC child: it prefers `<prefix>/drive_c/windows/system32/ntdll.dll` when that file exists,
+and falls back to the bundle farm otherwise. The default is unchanged, because the bridge
+symlinks that prefix file to the same bundle copy at every session start — the same bytes are
+mapped unless something deliberately replaced them.
 
-The consequence is the important part. **Any iteration on the PE half of ntdll**
-(`wine/dlls/ntdll/*.c`, where `[dec-map]`, `[game-iat]`, `[ud-stub]` and `[ki-path]` live)
-goes through `tools/wcp/push-wine-to-device.sh`, which skips the prefix link for ntdll
-entirely and writes
+So a `.wcp` carrying an ntdll now works, `make-wine-wcp.sh` packages one, and the session log
+says which file loaded:
 
 ```
-Documents/Applications/com.willfaust.madeora.app/arm64ec-windows/ntdll.dll
+[ntdll-src] session: prefix override /private/var/.../Documents/wine/drive_c/windows/system32/ntdll.dll
+[ntdll-src] session: bundle /private/var/.../Madeira.app/arm64ec-windows/ntdll.dll
 ```
 
-instead. That path only exists because LiveContainer keeps the whole guest app writable; on a
-normal install it does not, and then ntdll is an app rebuild.
+Two limits remain, and they are real:
 
-`make-wine-wcp.sh` now refuses an ntdll with an explanation, because it used to package one
-into `${system32}/ntdll.dll` where it did nothing — which is how a dozen builds came to test a
-stale loader. Use the push script for ntdll; use a `.wcp` for everything else.
+- **`build/ntdll-unix/*.c` still needs a rebuild.** That is the unix half, statically linked
+  into `libntdll_unix.a`; no packaging reaches it. The PE half (`wine/dlls/ntdll/*.c`) is the
+  one that carries the decryption probes, and that half is now a package push.
+- **The WOW64/i386 child still reads its own farm.** Its `system32` is `syswow64`, not this
+  path, so `load_wow64_ntdll()` is deliberately untouched: getting that mapping wrong would
+  break WOW64 for no gain here. A 32-bit game still needs a rebuild to change its ntdll.
 
-Consequence for how experiments are shaped: the decryption probes are ntdll, so they are
-cheaper than an app rebuild only because of the LiveContainer channel, not because of the
-component system.
+`xtajit64.dll` remains contested rather than solved: `loader.c` asks for the Windows path (the
+prefix link, and the FH6 logs show it taken), while `486d167` measured the bundle copy winning
+and `ec51242` measured the component winning. Both push scripts therefore write both copies,
+and a test that matters should read the hash or `rev=` from the log rather than assume.
 
 
 ## Not replaceable, and why

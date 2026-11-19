@@ -60,20 +60,19 @@ done
 DEST="${OUTFILE:-$ROOT/dist/$VERSION-wine.wcp}"
 mkdir -p "$(dirname "$DEST")"
 
-# ntdll.dll is the one module this cannot deliver. The loader opens it by absolute
-# path from the app binary's own <arch>-windows folder (build/ntdll-unix/loader_ios.c,
-# load_ntdll and load_ec_child_ntdll), so a ${system32}/ntdll.dll link is never read
-# and a package carrying it changes nothing at runtime. That was learned the hard way
-# in commit 486d167, after a dozen builds tested a stale ntdll. Say so instead of
-# producing a package that looks like it works.
+# ntdll.dll is delivered through the prefix now: the loader prefers
+# <prefix>/drive_c/windows/system32/ntdll.dll for the ARM64EC session and its EC
+# child, and falls back to the bundle when nothing replaced it (see
+# ios_prefix_ntdll in build/ntdll-unix/loader_ios.c). Before that change this
+# packaging step produced a link that nothing read, which is how commit 486d167
+# came to discover a dozen builds had tested a stale loader. Keep the note.
 for dll in "${DLLS[@]}"; do
     case "$(printf '%s' "$(basename "$dll")" | tr '[:upper:]' '[:lower:]')" in
         ntdll.dll)
-            echo "note: $(basename "$dll") cannot be delivered by a .wcp -- the loader reads it" >&2
-            echo "      from the app bundle, not through the prefix. Use tools/wcp/push-wine-to-device.sh," >&2
-            echo "      which writes Documents/Applications/<appid>/arm64ec-windows/ntdll.dll directly." >&2
-            echo "      Packaging it here would install a link that nothing loads." >&2
-            exit 1
+            echo "note: ntdll.dll reaches the ARM64EC session through the prefix, which the" >&2
+            echo "      loader now prefers over the bundle. The WOW64/i386 child still reads its" >&2
+            echo "      own farm, so this package does not replace that one. Confirm which file" >&2
+            echo "      loaded from the '[ntdll-src]' line in the session log." >&2
             ;;
     esac
 done

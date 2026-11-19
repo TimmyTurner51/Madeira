@@ -110,10 +110,14 @@ file the build script installs as `xtajit64.dll`.
   file at 2 GB, and a package at 100,000 files.
 - Absolute paths, `..` components, symlinks and device nodes are rejected; only
   regular files are unpacked.
-- `ntdll.dll` is loaded by the Wine loader straight from the bundle's
-  `arm64ec-windows/` folder rather than through `system32`, so a Wine package
-  that replaces `ntdll.dll` does not replace the session's ntdll. Other system
-  DLLs (kernel32, kernelbase, user32, …) do resolve through the prefix and can
-  be replaced.
+- `ntdll.dll` is special: the loader is already inside it, so it is not resolved
+  through the ordinary DLL search. For an ARM64EC session the loader prefers
+  `<prefix>/drive_c/windows/system32/ntdll.dll` and falls back to the bundle's
+  `arm64ec-windows/` copy (`ios_prefix_ntdll` in `build/ntdll-unix/loader_ios.c`),
+  so a Wine package CAN replace that session's ntdll and the session log says which
+  file loaded (`[ntdll-src]`). Two limits: a WOW64/i386 child still reads its own
+  `i386-windows` farm, and the unix half of ntdll (`build/ntdll-unix/*.c`) is
+  statically linked into the app, so it can only change by rebuilding. Other system
+  DLLs (kernel32, kernelbase, user32, …) resolve through the prefix as usual.
 - Logs are tagged `[wcp]`: import results in the app log, the link count for
   each session in the Wine log.

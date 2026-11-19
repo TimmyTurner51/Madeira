@@ -14,11 +14,17 @@
 # as a component.
 #
 # Modules Wine resolves out of the app bundle -- ntdll, xtajit64 -- are the
-# exception. The prefix link WineProcessBridge.m makes over them is shadowed by
+# exception. The prefix link WineProcessBridge.m makes over them was shadowed by
 # the bundle's own arm64ec-windows copy, so this script writes those two into
 # the bundle as well. Without that second copy the run is a no-op: on
 # 2026-11-15 five pushes resolved to a months-old ntdll/xtajit64 and the crash
 # stayed byte-identical because none of the patched code ever executed.
+#
+# ntdll has since moved the other way: ios_prefix_ntdll() makes the prefix the
+# preferred source for an ARM64EC session, so the ${system32} link now wins for
+# it and the bundle copy is the fallback. Both are still written, because the
+# WOW64/i386 child reads its own i386-windows farm. Check the '[ntdll-src]'
+# line in the session log rather than assuming which one loaded.
 #
 # It can NOT replace the iOS unix layer (build/ntdll-unix/*.c: virtual_ios.c,
 # signal_arm64_ios.c, loader_ios.c). That is compiled into the app binary
@@ -109,19 +115,23 @@ for src in "${DLLS[@]}"; do
     # 2026-11-15: a ${system32} overlay of ARM64EC kernelbase made ARM64
     # wineboot load it as kernel32's import (c000007b, session died in 0.8s).
     # system32 is the first search path for every process, including the 0xaa64
-    # host. ARM64EC copies belong in sysx64 (the EC farm); ntdll is loaded
-    # from the bundle, so it needs no prefix link at all.
+    # host. ARM64EC copies belong in sysx64 (the EC farm).
+    #
+    # ntdll used to be skipped here because the loader read it from the bundle and
+    # a prefix link was dead weight. ios_prefix_ntdll() now makes the prefix the
+    # preferred source for the ARM64EC session and its EC child, so ntdll gets a
+    # ${system32} link like everything else -- AND the bundle copy below, because
+    # the WOW64/i386 child still reads its own farm.
     case "$(printf '%s' "$base" | tr '[:upper:]' '[:lower:]')" in
-        ntdll.dll) token="" ;;
         kernelbase.dll|kernel32.dll) token='${sysx64}' ;;
     esac
     dll="$TMP/$base"
     cp "$src" "$dll"
     python3 "$HIDE" "$dll" >/dev/null
-    # ntdll: skip the prefix link entirely (empty token).
+    # (ntdll no longer takes the empty-token path: see the note above.)
     if [ -z "$token" ]; then
         if iosdev app-put "$dll" "Documents/Applications/com.willfaust.madeora.app/arm64ec-windows/$base" >/dev/null 2>&1; then
-            printf '%-34s %s  -> app bundle arm64ec-windows/%s (the copy that loads; no prefix link)\n' \
+            printf '%-34s %s  -> app bundle arm64ec-windows/%s (no prefix link)\n' \
                 "$base" "$(shasum -a 256 "$dll" | cut -c1-16)" "$base"
         fi
         continue

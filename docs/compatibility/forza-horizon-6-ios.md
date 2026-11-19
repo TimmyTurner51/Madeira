@@ -2695,3 +2695,30 @@ only for the window after `[steam-start]`.
 
 This is worth doing **before** reading the initialiser, because it is one launch and it may
 make the reading unnecessary.
+
+## Platform change, 2026-11-19: ntdll iteration no longer needs an app rebuild
+
+The iteration loop for this investigation was asymmetric in the worst possible place. Every
+probe that produced evidence here — `[dec-map]`, `[game-iat]`, `[ud-stub]`, `[ki-path]` —
+lives in `wine/dlls/ntdll/`, which is the PE half of ntdll. A `.wcp` maps files to
+`system32` and ntdll was not resolved through the prefix, so the loader always took the
+bundle's `arm64ec-windows/ntdll.dll`. That meant each probe needed a rebuild and a full
+reinstall, and `486d167` had already burned a dozen builds on a stale loader before that was
+noticed.
+
+`ios_prefix_ntdll()` in `build/ntdll-unix/loader_ios.c` now makes the session and its
+ARM64EC child prefer `<prefix>/drive_c/windows/system32/ntdll.dll`, falling back to the
+bundle. The bridge symlinks that prefix file to the bundle at every session start, so by
+default the same bytes are mapped — the two cases only differ when something replaced the
+file on purpose, which a `.wcp` can now do.
+
+Two consequences for this document's method:
+
+- The `+syscall` / `+relay` experiment below now needs only an environment change (already
+  a component field), and any follow-up probe in `wine/dlls/ntdll/` is one package push.
+- `[ntdll-src]` in the session log states which ntdll loaded. Read it before interpreting any
+  probe output: the failure mode this replaces was a probe that never ran being read as a
+  negative result.
+- The unix half (`build/ntdll-unix/*.c`) is still statically linked and still needs a rebuild.
+  Do not mistake the two halves.
+
