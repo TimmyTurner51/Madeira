@@ -2923,3 +2923,27 @@ pointer handed to an insert), not a store to the global. So a probe that watches
 globals for writes will never see the publisher, and will keep concluding "nothing was
 inserted". The next device probe should break on the map object's insert (the object at
 the address the initialiser stored) rather than on the global.
+
+### 8. Correction: the arena and the fault are the same thread
+
+The ml1278 write-up states as fact that "the protection unpacks on one thread while the
+game's CRT initialisers run on another", with the main thread reaching an unpublished
+stub ~4 s ahead. The logs do not support the two-thread part. In the ml1251 run both
+events carry the same tid:
+
+```
+[jit-pool] anon RWX 0x706f2d0000 size=0x1010000 → used=0x1dd34000/0x34000000
+                NEW off=0x1cd24000 tid=00e8 peb=0x101038000
+[veh-chain] ml1251 #1 code=c000001d addr=000000014537099C tid=00e8
+```
+
+Scope this carefully: the `[jit-pool]` line names the thread that allocated/committed the
+block, so this proves the **allocator and the faulting thread are the same** and nothing
+more — it does not identify the thread that performed the 179,561 stores (those log
+aggregates, not tids). But it does retire "the arena belongs to a worker thread": if the
+block were a worker's staging buffer, the main thread would not be its allocator.
+
+Combined with §4, the surviving description is narrower and stranger: **one thread
+allocates the staging arena, ~5.7 MB of it gets written in 32-byte copies, and that same
+thread then calls a stub that was never published.** Do not carry forward the two-thread
+race as an explanation; it is neither measured nor consistent with these tids.
