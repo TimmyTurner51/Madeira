@@ -5109,47 +5109,89 @@ deriving the CPUID AES bit from `SupportsAES`
 Recorded so that no future session spends time "fixing" a feature drop that is not
 there.
 
-### The decode path is CPU-dispatched, which opens a new platform-fidelity surface
+### The container cipher is Salsa20/20, and that closes a whole family of theories
 
-The transform does not call a fixed worker. `0x14596fea0` is
+Earlier here the decode path was described as CPU-dispatched with AES material next
+door, and a hypothesis was recorded under which a mis-selected ISA variant would
+produce a bad keystream. That hypothesis is now **false**, and the section it lived
+in is replaced by this one.
+
+The block function is `image+0x145983840`, and it identifies itself four ways over:
 
 ```
-0x596fea0  mov rax, [rip + 0x369f409]
-0x596fea7  jmp qword ptr [rax + 8]
+0x598385d  mov ebx, 0x79622d32     ; "2-by"
+0x5983862  mov r10d, 0x61707865    ; "expa"
+0x5983868  mov r11d, 0x3320646e    ; "nd 3"
+0x598386e  mov r9d, 0x6b206574     ; "te k"
+
+0x59838d0  lea eax, [rcx + r10]    ; a + d
+0x59838d4  rol eax, 7              ; <<< 7
+0x59838dd  rol eax, 9              ; <<< 9
+0x59838e5  rol eax, 0xd            ; <<< 13
+0x59838ed  ror eax, 0xe            ; <<< 18
+
+0x59838c0  mov qword ptr [rsp + 8], 0xa    ; 10 double rounds
 ```
 
-an indirect call through a dispatch slot. The slot is filled by the initializer at
-`0x14596feb0`, which compares three flags and stores one of several implementation
-addresses (`0x59767d0` among them). Those flags are plain dwords read out of
-`.data` by tiny accessors — `0x14596fd10`..`0x14596fd80` are all
-`mov eax, [rip+X]; ret`. That is the MSVC `__isa_available` pattern: the CRT records
-CPUID-derived capability at startup and the hot path picks a variant.
+1. The four immediates are the characters of **"expand 32-byte k"**.
+2. The quarterround rotations are **7, 9, 13, 18**, in that order.
+3. ChaCha20's rotations (**16, 12, 8, 7**) are *absent* from the function, which is
+   what distinguishes the two ciphers; a scan for `rol 16`, `rol 12` and `rol 8`
+   there comes back empty.
+4. Ten double rounds make it **Salsa20/20**.
 
-Why this is worth noticing: the container's AES material lives in the same module.
-`.text` contains `aeskeygenassist` at `0x596dc5f` and `aesenc` at `0x5980c8d`, and
-the transform works in 0x20-byte blocks — two AES blocks. So the key schedule and
-keystream are plausibly AES-based, reached through this dispatch instead of being
-called directly. (A whole-`.text` scan puts the totals low: 6 `aesenc`, 13
-`aeskeygenassist`, 0 `aesdec`/`aesenclast`/`aesimc`, 21 `pclmulqdq`, plus a few
-`sha256*`. This is a narrow, targeted use of the extensions, not a general crypto
-library.)
+`tools/fh6-container-cipher.py` implements it and is validated against the ECRYPT
+Salsa20/20 vector (key `80 00…`, IV 0), so the identification is not resting on
+prose. `tests/host/check-fh6-salsa.py` pins all four observations plus that vector.
 
-That yields a concrete, in-scope platform hypothesis:
+**Why this matters more than "we named a cipher".** Salsa20 is 32-bit integer add,
+rotate and xor. There is no AES-NI, no PCLMUL, no SHA-NI and no SIMD width in the
+container's decryption. Therefore:
 
-> If the CRT's ISA flags are read before they are initialised, or a variant chosen
-> for a CPUID feature our stack misreports computes differently, the container
-> would decrypt to the wrong bytes and the verifier would reject a perfectly good
-> file. That produces exactly the "counts are zero, nothing was decrypted"
-> symptom already on record.
+* it cannot fail because an emulator mishandles a crypto instruction;
+* it cannot vary because a CPU-feature dispatch selected a different variant;
+* it is deterministic and reproducible outside the game entirely.
 
-It is **not** evidence yet, and it should not be treated as one. FEX does implement
-AES (`OpcodeDispatcher/Crypto.cpp`) and derives the CPUID AES bit from host
-features (`CPUID.cpp:494`), and this tree already hides VAES/VPCLMULQDQ behind
-`MADEIRA_FEX_AVX=2`, so the most likely variants are present and correct. It is a
-place to look, with a cheap test: log the dwords at those `.data` addresses and the
-installed dispatch target at the moment the decode runs. A zero flag, or a target
-that differs from what the same image selects on Windows, would be immediately
-diagnostic.
+The `__isa_available`-style dispatch and the `aesenc`/`aeskeygenassist` in `.text`
+are real but belong to *other* code — a general-purpose crypto library the title
+also carries. They are not on the container's path. The narrow AES footprint
+measured earlier (6 `aesenc`, 13 `aeskeygenassist`, 0 `aesdec`) was already a hint
+that the container was not one of its users.
+
+The remaining unknown is the **key derivation**, not the cipher. The decoder reads
+four 16-byte pieces of the 0x40-byte header and reorders them, then runs two inits
+(`0x1454fb640`, `0x1454fb708`) before the transform. The raw header is not the key:
+`fh6-container-cipher.py` tries each half as key and the other as the 16-byte
+input block, at counters 0 and 0x18/0x40 offsets, and scores the result for a
+32-descriptor directory table. Every direct combination scores 0/32, which is the
+expected outcome when a KDF sits in between and is recorded so nobody repeats it.
+
+### What Salsa20 narrows the failure to
+
+The decode is now known to be: file bytes in, integer-only Salsa20, a 0x310-byte
+directory table out. Its inputs are the container's own bytes and a context that
+`f1` zeroes and never populates. Nothing in it reads a clock, an environment, a
+CPU feature, a registry value or a Wine-versus-Windows distinction.
+
+That produces a real elimination. If the parse is reached with the container's
+bytes, it produces the same table on the phone as on Windows — so the container's
+contents are **not** where a platform difference can live. The failure has to be
+one of exactly three things:
+
+1. **The parse is not reached.** Something between the open (which succeeds, since
+   the file exists and is 11 MB) and `0x53cbf11` diverges.
+2. **The parse is reached with different bytes.** The file object hands over a
+   short or wrong buffer — a partial read, a truncated mapping, a stale cache.
+3. **Parse #1 preempts it.** If the main module's section somehow carries a valid
+   container, the file is never parsed — and since no on-disk section contains the
+   marker, that requires the protector to have written it at runtime.
+
+Note what is *no longer* on the list: the cipher, the ISA dispatch, the AES path,
+and the container's structure. Those are settled.
+
+This is also why the three log lines in the next experiment are worth more than
+another round of static analysis: each one discriminates between the remaining
+three.
 
 ### Two supporting results
 
