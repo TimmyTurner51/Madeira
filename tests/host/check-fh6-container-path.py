@@ -125,3 +125,35 @@ if FAILS:
     print(f"{len(FAILS)} failure(s)")
     sys.exit(1)
 print(f"the container is <exe dir>{CONTAINER_NAME}")
+
+
+# --- the decrypted container's layout, from `lookup` at 0x145510334 ----------
+# lookup(obj, dir, &out_ptr, &out_len, &out_x):
+#   dir >= 0x20                     -> false
+#   table = obj[+0x10]              -> false if null
+#   table[dir*24 + 0x10] == 0       -> false   (per-directory count)
+#   *out_ptr = table[dir*24 + 8] + table + 0x308
+#   *out_len = table[dir*24 + 0x10]
+# So the header is 32 descriptors of 0x18 bytes (0x300) followed by the payload
+# at +0x308, and a directory with a zero count is reported as absent -- which is
+# the "silently returns nothing" behaviour the whole failure hinges on.
+L = 0x5510334
+check(pe.read(L, 3) == b"\x4d\x8b\xd8", "0x5510334 begins `mov r11, r8`")
+check(pe.read(0x5510350, 4) == b"\x48\x83\xf8\x20", "lookup rejects dir >= 0x20")
+check(pe.read(0x5510350, 6) == b"\x48\x83\xf8\x20\x73\x53",
+      "the bound is imm8 0x20 (32 directories) and 0x20+ is jumped past")
+check(pe.read(0x5510356, 4) == b"\x48\x8b\x51\x10", "the table pointer is obj[+0x10]")
+# lea r8, [rax + rax*2]  -> dir*3, then [rdx + r8*8 + ...] -> stride 0x18
+check(pe.read(0x551035F, 4) == b"\x4c\x8d\x04\x40", "the stride is built as dir*3 (then scaled by 8 => 0x18)")
+check(pe.read(0x5510370, 7) == b"\x48\x81\xc2\x08\x03\x00\x00",
+      "the payload area is at table + 0x308")
+check(0x20 * 0x18 == 0x300, "32 descriptors of 0x18 bytes are 0x300, so +0x308 leaves 8 bytes of slack")
+check(pe.read(0x5510363, 6) == b"\x4a\x83\x7c\xc2\x10\x00",
+      "lookup tests the per-directory count at [dir*0x18 + 0x10] before returning")
+check(pe.read(0x55103A9, 2) == b"\x32\xc0", "the failure path is `xor al, al` -- reported as false, not as an error")
+
+print()
+if FAILS:
+    print(f"{len(FAILS)} failure(s)")
+    sys.exit(1)
+print("the container header is 32 x 0x18 descriptors with payload at +0x308")

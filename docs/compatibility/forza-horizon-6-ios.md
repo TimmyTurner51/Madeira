@@ -4547,3 +4547,60 @@ honest judgement is:
 So the useful order stays: get a real `Fanatec.Devices.bin` and probe the open,
 rather than spend the session building a macOS port that answers a different
 question. 11 MB from the device is the cheap version of the same evidence.
+
+### What the container looks like inside
+
+Pulling the real `Fanatec.Devices.bin` off the device (11,365,102 bytes; a
+different build from the 11,389,071-byte one Steam has preallocated here) settles
+two things.
+
+**It is encrypted end to end.** Every 64 KB block measures 7.997–7.998 bits/byte
+of Shannon entropy, head to tail, so there is no plaintext header to read. A
+search for `0x537099c` as a little-endian u64 finds nothing, as expected: the
+on-disk bytes are ciphertext and only the decrypted buffer means anything.
+
+**The decrypted buffer has a fixed layout**, read out of `lookup` at
+`image+0x5510334`:
+
+```
+lookup(obj, dir, &out_ptr, &out_len, &out_x):
+    if (dir >= 0x20)                    return false
+    table = obj[+0x10];  if (!table)    return false
+    if (table[dir*0x18 + 0x10] == 0)    return false     <-- count == 0
+    *out_ptr = table[dir*0x18 + 8] + table + 0x308
+    *out_len = table[dir*0x18 + 0x10]
+    return true
+```
+
+So the header is 32 descriptors of 0x18 bytes (0x300 bytes), the payload area
+starts at `+0x308`, and each descriptor is `{u64 ?, u64 offset, u64 count}`.
+
+The important line is the count test. A directory whose count is zero is reported
+as **false**, not as an error — the caller cannot tell "this directory is empty"
+apart from "this container is not the one I expected". That is the shape of the
+whole failure: the walk over directory 3 does nothing, no `memcpy` and no XOR
+happen, and the five protected bytes at `0x537099c` stay `ea e9 6b e6 14`, which is
+the `#UD` that is observed.
+
+`tests/host/check-fh6-container-path.py` pins the path derivation and this layout.
+
+### The file is present on the device, so "missing file" is not the answer
+
+The container exists on the device at the exact path `f1` builds:
+
+```
+.../Documents/wine/drive_c/Program Files (x86)/Steam/steamapps/common/ForzaHorizon6/Fanatec.Devices.bin
+```
+
+with 11,365,102 bytes of ciphertext. So the likely branch is not "the open fails
+and `0x53cd12c` is taken". It is the second branch: the file opens, the buffer is
+decrypted, and the directory counts come back zero. That would be consistent with
+the runtime evidence already on hand — directory 0's count was zero in the log
+(the loop that fills the registration maps was skipped), and no signature-scan
+failure (`-99`) appears anywhere in a 29,637-line capture.
+
+Which turns the open question into a single, concrete one: **is the decrypted
+header empty, or does the header decode at all?** `obj[+0x10]` and the 0x308-byte
+header are the two things to print at runtime. If `obj[+0x10]` is null or the
+counts are zero, the container did not decrypt, and the cipher — not the `#UD`
+repair table — is where this starts.
