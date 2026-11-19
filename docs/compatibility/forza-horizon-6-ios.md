@@ -2825,6 +2825,102 @@ is no indirect path in. The ordering question therefore has exactly one place to
 and it is a **one-shot lazy global initialiser** — the guard read and the guard write
 resolve to the same single byte, so this is deterministic and not a racy pair of flags.
 
+### 2. CORRECTED: the last call before the fault IS the decryptor, and it runs
+
+An earlier revision of this section said `0x1453cadac` "is not a decrypt helper"
+and that its body only sets a frame and stores a vtable, so "no step in between
+could write plaintext". **That is wrong**, and it was wrong in the direction that
+mattered: it made the container thread look like a side quest.
+
+`0x1453cadac` asks for a **0x1310-byte frame** (`mov eax,0x1310` / `call
+__chkstk`) and then does all of the following before it returns, at which point the
+very next instruction is the faulting call:
+
+```
+0x536d6eb  call 0x1453cadac        ; the initialiser
+0x536d6f0  nop
+0x536d6f1  call 0x14537099c        ; <-- faults, still ciphertext
+```
+
+Inside it, in order:
+
+1. **parses the container** (`0x1455103ac`, the marker scan plus `0x1454fb85c`);
+2. looks up **directory entry 2** with `0x145510334(obj, 2, &ptr, &len, &third)`;
+3. publishes that entry's first 8 bytes to a global at **rva `0xab88550`**
+   (`0x53cbf7b` dereference, `0x53cbf7e` store);
+4. looks up entries 4 and 0 — entry 0 decides whether the object survives, and
+   entry 4 is a flag the caller tests;
+5. enumerates sections with characteristics **`0x60000020`**
+   (`CNT_CODE | MEM_EXECUTE | MEM_READ`) via `0x1453dcb24` at `0x53cc10c`.
+
+Step 5 is the point of the whole function: it is selecting executable sections to
+decrypt. So the sequence at the fault is not "construct an object, then call
+protected code" — it is "**parse the key container, publish the key, find the code
+sections, and then fail to have decrypted them**".
+
+The direction of causation therefore reverses. The `#UD` at `0x537099c` is the
+**symptom**; the failure of the container parse at the front of this function is the
+**cause**. Everything downstream is conditional on it:
+
+* parse fails -> entry lookups return false -> `[rbp+0x2b8]` stays null, so the
+  `0x53cbf7e` store never happens and `0xab88550` stays zero;
+* entry 0 missing -> `0x53cc015` destroys the object and returns with no table;
+* no table -> no section list -> nothing decrypted -> ciphertext at the entry.
+
+`tests/host/check-fh6-decrypt-chain.py` pins every joint of this chain with the
+instruction bytes, so the claim cannot drift again.
+
+### The directory accessor is decoded exactly
+
+`0x145510334(obj, index, &ptr, &len, &third)`:
+
+```
+0x5510334  (r11, rax, r10) = (r8, rdx, rcx)
+0x5510342  *r8 = 0 ; *r9 = 0
+0x5510350  cmp rax, 0x20                 ; only 32 entries exist
+0x5510356  rdx = [rcx + 0x10]            ; the table
+0x551035f  r8  = rax + rax*2             ; stride = index * 3 qwords = 0x18
+0x5510363  cmp [rdx + r8*8 + 0x10], 0    ; count == 0 -> fail
+0x551036b  rcx = [rdx + r8*8 + 8]        ; offset
+0x5510370  rdx += 0x308                  ; payload base = table + 0x308
+0x5510377  rcx += rdx                    ; pointer = base + offset
+0x5510386  rcx = [rax + r8*8 + 0x10]     ; count
+0x5510397  rcx = [rax + r8*8 + 0x18]     ; third field
+```
+
+That confirms the shape the host-side scorer assumed (32 descriptors of 0x18 at the
+start of the decoded buffer, offset relative to `table+0x308`) and it means a
+correct decryption has one 64-bit signature: **`0xfdfd7759bd295b75` must appear at
+`base + entry2.offset`**, i.e. anywhere in the plaintext. That is a far stronger
+oracle than "does this look like a table", and it is the one the offline attempt now
+uses.
+
+### Where the key actually comes from, and why "zero key" had to be tested
+
+`0x145510440` calls the decoder as `0x1454fb85c(obj+0x20, ct, len, &out, &size)`, so
+the decoder's `[rcx+0x5b0]` is the container object's **`+0x5d0`** — the field the
+previous session flagged as "nothing in f1 writes it". Two things are true and both
+needed checking:
+
+* the cipher-context constructor `0x1454f887c` **allocates a 0x310-byte object and
+  stores its pointer at ctx+0x5b0** (`0x54f88b3` `mov ecx,0x310`; `0x54f88e5`
+  `mov [rbx+0x5b0],rdi`). So the field is written after the `memset`, and the key
+  source is a real object rather than the zeroed area it sits in.
+* `0x1454f8630(ctx, src, 1, 0)` skips the entire 0x2e0-byte key copy when `src` is
+  null (`0x54f8657` `test rdi,rdi` / `0x54f865a` `je`), so a null source would have
+  silently produced a default-key cipher.
+
+Tested and **ruled out**: a zero key. With key = 32 zero bytes and nonces of zeros,
+`hdr[0:16]`, `hdr[0x20:0x30]+hdr[0:8]`, `hdr[0:8]` and the inner prefix, at 64- and
+96-bit counters, over the first 64 KiB at ciphertext offsets 0x40, 0x48 and 0x58,
+the key `0xfdfd7759bd295b75` never appears in the plaintext, on either container.
+
+So the key material is real and lives in a 0x310-byte built-in object, and the
+Salsa20 key schedule is fed from it. Reproducing it means reimplementing
+`0x1454f8748` (the base cipher constructor) rather than deriving anything from the
+file header — which is the correct next step if offline decryption is picked up
+again.
+
 ### 2. The last call before the fault constructs an object; it cannot decrypt
 
 `0x1453cadac` is not a decrypt helper. Its body sets a frame, then does
@@ -2846,7 +2942,18 @@ elsewhere and had not published by then.
 only the second family is handled by it.
 
 Sampled `EA` sites show near-uniform bytes after the stub — their bodies are encrypted
-too — so "skip the stub and continue" is not available as a shortcut: the entry's
+too — so "skip the stub and continue" is not available as a shortcut.
+
+That last claim was re-tested on 19 Nov because it is the single most attractive
+shortcut in the whole problem, and an impression is not good enough. Decoding eight
+instructions from `+5` at all **979** `EA E9` stubs in `.text` succeeds at **22.7%**,
+while the same test at 500 uniformly random `.text` offsets succeeds at **31.4%**.
+The stubs score *below* chance. If the bodies after them were intact code the first
+number would dominate; instead a stub head followed by ciphertext decodes worse than
+random, exactly as expected. `tests/host/check-fh6-decrypt-chain.py` asserts the
+inequality, so the shortcut stays falsified rather than merely doubted.
+
+The entry's
 ciphertext at `+5` happening to resume into a real prologue
 (`48 89 7c 24 10` / `55 48 8b ec` / `48 83 ec`) is specific to this entry, not a general
 property. Encryption extent is per function.
