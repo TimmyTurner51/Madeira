@@ -120,7 +120,7 @@ component-environment experiment after `ml1254` measured nothing.
 317 tests in `tests/host`; CI runs only an eleven-test subset of them. Running the whole
 directory gives **283 pass, 24 fail, 0 skipped**.
 
-Newest full sweep (2026-11-19, after `ml1217`/`ml1218`): **292 pass, 18 fail**. Every
+Newest full sweep (2026-11-19, after `ml1217`/`ml1218`): **294 pass, 17 fail**. Every
 remaining failure is on the environmental list below; none is a behaviour regression.
 
 Known flakiness: `check-hardware-input.py`, `check-hidpad.py` and
