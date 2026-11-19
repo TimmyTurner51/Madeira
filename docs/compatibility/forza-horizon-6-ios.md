@@ -6092,3 +6092,131 @@ One of:
    `lldb -p <pid>` to read `image+0x537099c` in the stopped process. That single
    read answers whether CrossOver's decryption ran, and therefore whether the
    container KDF can be pinned locally rather than on the phone.
+
+## PROOF: the protector decrypts normally under CrossOver (19 Nov, second pass)
+
+The earlier CrossOver section deliberately refused to claim decryption had run.
+That question is now settled with direct memory evidence, and the answer is yes.
+
+### Method
+
+`lldb` can read the live process once the macOS developer-tools prompt is
+approved, but **only with the `--force` flag**. `SBProcess.ReadMemory` and plain
+`memory read` both fail on this Rosetta-hosted process (`memory read failed for
+0x...`); `memory read --force` succeeds. Two other avenues are dead and recorded
+so they are not retried: `task_for_pid` returns `kr=5` (entitlement), and
+`memory region` / `vmmap` are not lldb commands (the system `/usr/bin/vmmap`
+does work and shows the mapping).
+
+The image is mapped at `0x140000000`; `vmmap` shows
+`0x142015000-0x142544000 r-x` covering the CrossOver fault site, so the address
+was never the problem — an earlier probe in this session simply had a typo'd VA
+(`0x140253494f` instead of the correct `0x14253494f`) and its "unmapped"
+conclusions were discarded.
+
+### Evidence
+
+| address | on disk (local build) | in memory (live process) |
+|---|---|---|
+| `image+0x537099c` | `96617b15c4f42750dd7dae5a...` (ciphertext) | `488b0b4c8d45ef48c745ef00...` (valid code) |
+| `image+0x253494f` | `4c897808488bc8ff156c0be9...` | identical |
+| `image+0x597a470` | `63c0e8315b540033d2895f0 8...` | identical |
+
+So the exact address where Madeira dies executing ciphertext holds **real,
+decrypted x86_64** under CrossOver:
+`mov rcx,[rbx]; lea r8,[rbp-0x11]; mov qword [rbp-0x11],0;
+mov dword [rbp-0x19],0x20; mov dword [rsp+0x20],0x80; call ...`
+which is a coherent call sequence, not garbage.
+
+### What the CrossOver crash actually is
+
+The reported fault was "page fault on write access to 0x9 at
+`0x14253494F`". The bytes at that address in memory are `4c 89 78 08`, i.e.
+`mov [rax+8], r15`. With `rax == 1` this writes to `0x9` — exactly the reported
+address. The crash is therefore a **null object pointer (`rax=1`), not
+ciphertext being executed**, and it happens after roughly 30 s of real
+initialisation.
+
+### Consequence for the Madeira #UD
+
+CrossOver = ordinary Win32 loader + Rosetta x86_64 translation + normal macOS
+address space. Under it the protector decrypts correctly and runs. Under Madeira
+(FEX ARM64EC + iOS) the same site is still ciphertext when executed.
+
+This rules out "the protector refuses to run because it detects emulation" as
+the explanation for the `#UD`, and keeps the leading suspect exactly where the
+objective already puts it: **Madeira's own platform behaviour**, of which the
+28,416 rejected hinted `VirtualAlloc`s (`KERN_NO_SPACE`, ~1 GB swept before
+success) remain the single most Windows-unlike input. The `#UD` is a
+consequence of our address space, not a tamper verdict.
+
+### The protection is per-window, not whole-.text
+
+Windowed entropy over `.text` in both builds finds ~2,530 scattered 4 KB
+high-entropy windows, not one solid range:
+
+* LOCAL build: `.text` va `0x1000`, vsz `0x63c3d0e`, 2539 encrypted windows
+* REF build:   `.text` va `0x1000`, vsz `0x639ace3`, 2532 encrypted windows
+
+So the protector encrypts selected code *islands* and decrypts them as it goes.
+Regions outside the islands are plaintext on disk and identical in memory
+(verified for `0x253494f` and `0x597a470`).
+
+### Important build divergence
+
+The local Steam install is **not** the same binary as the repo reference copy:
+
+| | bytes | sha256 (first 32) |
+|---|---|---|
+| `Reference/forzahorizon6.exe` | 184,038,360 | `b8c18ec88ab3143da03c3bb9bd9d0761` |
+| local Steam install | 184,268,248 | `63791d0b686186c23ade10a1ae02efd7` |
+
+They differ by 229,888 bytes, so every RVA/offset claim derived from the
+reference copy must be re-checked against the build actually being run. This is
+the same class of error as the phone's binary never having been hashed: the
+`hash` probe remains the right way to close it.
+
+### The runtime window is transient
+
+The same page reads as valid code shortly after startup and as **zeros** later,
+including after the fault. That means the protector's plaintext is only
+available briefly (decrypt → execute → wipe), so memory forensics must attach
+early. Attaching freezes the process, so "delay before attach" *is* the sampling
+control. Captured plaintext at `image+0x5370980` (60 bytes) came from a
+pre-fault attach; attempts at 10/12/15/20/28 s all returned zeros.
+
+### Negative result, recorded
+
+From that 60-byte plaintext/ciphertext pair the per-byte keystream was
+recovered (`image+0x5370980`):
+
+```
+1ec7a282fa5b76430f66c9da6e5201849bbbbef3ca523e0af34dee90deea7059
+49b1c8181a38415ac3a682e1ceee1c59b1b6f276ea3f846b8d634a88
+```
+
+It was searched for in 4 MB of generated stream for twelve variants
+(`Ko`/`raw D` key × `tail||Ko[8:16]`, `tail||0^8` × `Ko[16:24]`, `Ko[0:8]`,
+`tail`, `0^8`) against the **local** `Fanatec.Devices.bin` (11,389,071 bytes).
+No variant matched at any offset. Either the local build derives a different
+key, or this window is not encrypted with that schedule. The recovered
+keystream is kept at `fh6-probe/ks_recovered.bin` so the next attempt starts
+from data instead of inference.
+
+### Reusable tooling
+
+Two of these are now in-repo and path-configurable via environment variables
+(`CROSSOVER_ROOT`, `FH6_DIR`, `FH6_PREFIX`, `FH6_WORK`):
+
+* `tools/fh6-crossover-capture.sh <delay>` — launches the game, waits `delay`,
+  attaches with `memory read --force`, reports whether it caught a pre-fault or
+  post-fault state, and dumps a window. Prints "window was zeroed at this delay"
+  rather than pretending success.
+* `tools/fh6-crossover-keystream.py <dump> <va>` — takes section offsets from the
+  on-disk binary's own headers and recovers `disk XOR memory`. Refuses to
+  produce a keystream from an all-zero window.
+
+Machine-local leftovers stay in `fh6-probe/` (outside the repo): `machread.py`
+(blocked, `kr=5`), `probe5.py`, `sample.sh`, `analyze2.py`, and the captured
+`ks_recovered.bin`. Note `/tmp` is swept on this host, so scripts must live
+outside it.
