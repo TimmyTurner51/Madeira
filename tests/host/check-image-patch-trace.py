@@ -128,6 +128,21 @@ int main(int argc, char **argv)
         record(pe + 7, 5, PAGE_EXECUTE_READ, 0);
         assert(!reads);
     }
+    else if (!strcmp(argv[1], "watch"))
+    {
+        /* A named RVA inside a large request is sampled even though the
+         * request is longer than 16 bytes, and the 64-emission cap does not
+         * silence it. Requests that do not contain it stay silent. */
+        unsigned int start_reads = reads;
+        record(pe + 7, 64, PAGE_EXECUTE_READWRITE, 0);
+        assert(reads == start_reads + 2);
+        start_reads = reads;
+        record(pe, 5, PAGE_EXECUTE_READ, 0);
+        record(pe + 80, 16, PAGE_EXECUTE_READ, 0);
+        assert(reads == start_reads);
+        for (i = 0; i < 100; i++) record(pe + 7, 64, PAGE_EXECUTE_READWRITE, 0);
+        assert(reads == start_reads + 200);
+    }
     else
     {
         record(pe + 7, 5, PAGE_EXECUTE_READWRITE, 0); /* child MATCH */
@@ -172,6 +187,7 @@ with tempfile.TemporaryDirectory() as directory:
     env = dict(os.environ)
     env.pop("MADEIRA_IAT_SYNC_OWNER", None)
     env.pop("MADEIRA_IMAGE_PATCH_TRACE", None)
+    env.pop("MADEIRA_IMAGE_PATCH_RVA", None)
     for mode in (None, "0", "anything"):
         off = dict(env)
         if mode is not None:
@@ -194,5 +210,15 @@ with tempfile.TemporaryDirectory() as directory:
         else:
             assert all(l.endswith("MATCH") for l in lines), lines
 
+    watched = dict(env)
+    watched["MADEIRA_IMAGE_PATCH_RVA"] = "0x30"
+    result = subprocess.run([str(exe), "watch"], capture_output=True, text=True, env=watched)
+    assert result.returncode == 0, result.stderr
+    lines = result.stderr.splitlines()
+    assert len(lines) == 101, lines
+    assert "rva=0x30 len=16 prot=0x40 WATCH" in lines[0], lines[0]
+    assert all("rva=0x30 len=16 prot=0x40 WATCH" in l for l in lines), lines
+
 print("PASS: production tracer is read-only, optional, bounded and owner-aware; safe failed/partial reads, "
-      "short requests, overflow, concurrent 64-line cap, image bytes and errno preserved")
+      "short requests, overflow, concurrent 64-line cap, image bytes and errno preserved; "
+      "a named RVA is sampled inside large requests and past the emission cap")

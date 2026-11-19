@@ -5559,23 +5559,39 @@ static void ios_trace_image_patch( void *requested, size_t length, unsigned int 
                                    unsigned int status )
 {
     static unsigned int emitted;
+    static unsigned long long watch_rva;
+    static int watch_known;
     const char *enabled;
-    uintptr_t start = (uintptr_t)requested, pe, pool;
+    uintptr_t start = (uintptr_t)requested, pe, pool, target = start;
     void *owner, *caller;
     unsigned int serial, i, n;
+    size_t span = length;
     unsigned char a[16], b[16];
     char parent[33], copy[33];
     mach_vm_size_t actual;
-    int idx, got_parent, got_copy, saved_errno = errno;
+    int idx, got_parent, got_copy, watching, saved_errno = errno;
     unsigned int read_bits = PAGE_READONLY | PAGE_READWRITE | PAGE_WRITECOPY |
                              PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY;
     unsigned int exec_bits = PAGE_EXECUTE | PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE |
                              PAGE_EXECUTE_WRITECOPY;
 
     enabled = getenv( "MADEIRA_IMAGE_PATCH_TRACE" );
-    if (!enabled || strcmp( enabled, "1" ) || status || !length || length > 16 ||
+    if (!watch_known)
+    {
+        const char *w = getenv( "MADEIRA_IMAGE_PATCH_RVA" );
+        if (w && *w)
+        {
+            char *end = NULL;
+            unsigned long long v = strtoull( w, &end, 0 );
+            if (end != w) watch_rva = v;
+        }
+        watch_known = 1;
+    }
+    watching = watch_rva != 0;
+    if (!enabled || strcmp( enabled, "1" ) || status || !length ||
+        ( !watching && length > 16 ) ||
         start > UINTPTR_MAX - length || !(prot & read_bits) || !(prot & exec_bits) || (prot & PAGE_GUARD) ||
-        __atomic_load_n( &emitted, __ATOMIC_RELAXED ) >= 64) goto out;
+        ( !watching && __atomic_load_n( &emitted, __ATOMIC_RELAXED ) >= 64 )) goto out;
     if (!NtCurrentTeb()) goto out;
     caller = ios_jit_current_peb();
     idx = ios_iat_sync_pick_mapping( start, start + length, caller );
@@ -5584,15 +5600,26 @@ static void ios_trace_image_patch( void *requested, size_t length, unsigned int 
     pool = (uintptr_t)ios_jit_mappings[idx].jit_base;
     owner = ios_jit_mappings[idx].owner_peb;
     if (start < pe || start - pe >= ios_jit_mappings[idx].size ||
-        ios_jit_mappings[idx].size - (start - pe) < length ||
-        !pool || pool > UINTPTR_MAX - (start - pe)) goto out;
-    n = length;
-    pool += start - pe;
-    if (pool > UINTPTR_MAX - n) goto out;
+        ios_jit_mappings[idx].size - (start - pe) < length || !pool) goto out;
+    if (watching)
+    {
+        /* A named RVA may sit anywhere in a large protect, so sample there
+         * instead of at the request start, and ignore the short-sequence and
+         * 64-emission limits that exist to keep the default trace quiet. */
+        if (watch_rva >= ios_jit_mappings[idx].size) goto out;
+        target = pe + (uintptr_t)watch_rva;
+        if (target < start || target - start >= length) goto out;
+        span = ios_jit_mappings[idx].size - (uintptr_t)watch_rva;
+        if (span > sizeof( a )) span = sizeof( a );
+    }
+    else if (span > sizeof( a )) goto out;
+    if (target > UINTPTR_MAX - span || pool > UINTPTR_MAX - (target - pe)) goto out;
+    n = (unsigned int)span;
+    pool += target - pe;
     serial = __atomic_fetch_add( &emitted, 1, __ATOMIC_RELAXED );
-    if (serial >= 64) goto out;
+    if (!watching && serial >= 64) goto out;
     actual = 0;
-    got_parent = mach_vm_read_overwrite( mach_task_self(), start, n,
+    got_parent = mach_vm_read_overwrite( mach_task_self(), target, n,
                                          (mach_vm_address_t)(uintptr_t)a, &actual ) == KERN_SUCCESS && actual == n;
     actual = 0;
     got_copy = mach_vm_read_overwrite( mach_task_self(), pool, n,
@@ -5601,10 +5628,11 @@ static void ios_trace_image_patch( void *requested, size_t length, unsigned int 
     strcpy( copy, "unreadable" );
     for (i = 0; got_parent && i < n; i++) snprintf( parent + 2 * i, 3, "%02x", a[i] );
     for (i = 0; got_copy && i < n; i++) snprintf( copy + 2 * i, 3, "%02x", b[i] );
-    dprintf( 2, "[image-patch] #%u tid=%04x image=%p rva=%#lx len=%lu prot=%#x "
+    dprintf( 2, "[image-patch] #%u tid=%04x image=%p rva=%#lx len=%lu prot=%#x%s "
                  "owner=%p caller=%p pe=%s pool=%s %s\n",
              serial + 1, (unsigned)(ULONG_PTR)NtCurrentTeb()->ClientId.UniqueThread,
-             (void *)pe, (unsigned long)(start - pe), (unsigned long)length, prot, owner, caller,
+             (void *)pe, (unsigned long)(target - pe), (unsigned long)n, prot,
+             watching ? " WATCH" : "", owner, caller,
              parent, copy, got_parent && got_copy ? (memcmp( a, b, n ) ? "DIFFERENT" : "MATCH") : "UNREADABLE" );
 out:
     errno = saved_errno;

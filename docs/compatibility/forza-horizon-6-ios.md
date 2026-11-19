@@ -4256,3 +4256,32 @@ not the same build. That is useful twice over: a second sample can test whether
 the cipher and the container layout generalise, and a local run can exercise the
 same code path without the phone. It is *not* evidence of a transcription error —
 the reference is what the device runs.
+
+### The instrument for that run
+
+`[image-patch]` already fired at the end of `NtProtectVirtualMemory`, but it only
+recorded requests of 16 bytes or less and stopped after 64 emissions — too narrow
+for a protector that protects a whole region, and too few for a process with this
+many hooks. There is now an RVA watch:
+
+    MADEIRA_IMAGE_PATCH_TRACE=1
+    MADEIRA_IMAGE_PATCH_RVA=0x537099c
+
+With the watch set, a request is recorded whenever the named RVA falls anywhere
+inside it, the sample is taken at that RVA rather than at the request start, and
+neither the 16-byte nor the 64-emission limit applies. Lines are tagged `WATCH`.
+Without the variable the behaviour is exactly as before, and
+`tests/host/check-image-patch-trace.py` covers both.
+
+Read the result as follows:
+
+| What the log shows | What it means |
+| --- | --- |
+| a `WATCH` line at `rva=0x537099c` with `pe=48895c2408…` | the repair happened and the bytes are correct; the fault is later and elsewhere |
+| a `WATCH` line with `pe=eae96be614…` | something protected the range but did not write, or wrote elsewhere |
+| no `WATCH` line at all | `f1`'s entry loop never reached this RVA — look at the gate and the per-entry check instead |
+
+That third case is the one the static work predicts, and it is decided by
+`lookup(obj, 3)` and by `[entry+0x18] == ~[entry+0x20]` for the entry covering
+this address — neither of which the tracer can see, because both are internal to
+the protected image.
