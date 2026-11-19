@@ -4403,3 +4403,61 @@ here is a real test of what is installed.
 `windowsPath` is its folder, not its `.exe`, so that URL cannot start a Steam
 game; `NextSteamApp` (UserDefaults key `madeira.nextSteamApp`, 30-minute window) is
 the headless route instead.
+
+## The container is a file, and the initialiser exits when it will not open
+
+`[rbp+0x970]` — the object whose `0x850`/`0x18`/`0x20` fields the marker scan reads —
+is an **open file**, not a buffer that was handed in. `f1` builds it in four steps:
+
+| `f1` offset | Instruction | Role |
+|---|---|---|
+| `0x53cb5dc` | `memset(&obj, 0, 0x888)` | zero the 0x888-byte file object |
+| `0x53cb5e8` | `obj.ctor()` = `0x54fe9b4` | construct |
+| `0x53cb60e` | `obj.open(path1)` = `0x54ff324` | first candidate path |
+| `0x53cb65b` | `obj.open(path2)` = `0x54ff324` | second candidate if the first fails |
+| `0x53cb6d6` | `size = obj.size()`; `cmp rax, 0x10` | refuse a file shorter than 16 bytes |
+| `0x53cb6c5` | `jmp 0x53cd12c` | **the failure exit, when neither open succeeds** |
+
+`0x54ff964` (`size = obj[+0x20] - obj[+0x850]`) and `0x54fefe4`
+(`data = obj[+0x18] ? obj[+0x850] + obj[+0x18] : 0`) are that object's accessors —
+which is why nothing in `.rdata`, `.data` or the overlay ever matched: the bytes
+are read from a file that is not part of the image.
+
+The first path is a `std::wstring` at `[rbp+0x2e0]`:
+
+```
+0x53cb4c6   call 0x1453e203c            ; returns a wstring* -> moved into [rbp+0x2e0]
+0x53cb568   call 0x145eaa172            ; wcslen( *(void **)(image+0xab88140) )
+0x53cb57e   call 0x14536224c            ; append( [rbp+0x2e0], *(void **)(image+0xab88138), len )
+0x53cb59b   call 0x1454fee20            ; probe it
+0x53cb60e   call 0x54ff324              ; obj.open( that path )
+```
+
+so the path is a base string plus a module-relative wide string held through
+`image+0xab88138` / `image+0xab88140`. The second candidate is built in the static
+`0x400`-byte buffer at `image+0xab886c0` from `[rbx+0x10]`, where `rbx` comes from
+`0x14550fffb`.
+
+One gate sits in front of all of it, at `0x53cb476`:
+
+```
+0x53cb46f   mov rax, [image+0xab88560]   ; a pointer to a bool, allocated lazily
+0x53cb48d   call 0x1453e2a50             ; decides it
+0x53cb4a4   cmp byte [rax], 0
+0x53cb4a7   je  0x53cb4bf                ; false: skip 0x1454f4dd4(0x53cd858)
+```
+
+`image+0xab88560` is the cell the existing probe prints as
+`wine-flag ptr=… value=00`. That `value=00` means the skipped branch was skipped —
+nothing more, because the path is still built afterwards either way.
+
+**What this changes.** The question is no longer "what in the image supplies the
+container". It is "which file does the protector open, and why does the open fail
+here when DroidDeck's package opens it". Both candidate paths are worth capturing,
+and so is the error string the protector builds into `image+0xab886c0` on the way
+past — that buffer holds a diagnostic the protector itself wrote.
+
+`init-exit flag=01` is consistent with this failure exit having been taken, but it
+is not evidence on its own: `0x53cae99` loads `r15d, 1` on the normal path too, so
+the byte is 1 whenever the epilogue runs. It is the `obj.open` results and the
+`cmp rax, 0x10` size check that decide it.
