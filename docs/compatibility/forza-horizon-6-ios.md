@@ -2665,3 +2665,31 @@ This also removes the last mechanism-level hypothesis that could be tested witho
 the protector. What remains is the protector's own decision, between a successful arena
 allocation and its first call into protected code -- and that is a decision made inside
 anti-tamper code, not in the platform shim.
+
+### The zero-code call trace that has not been tried (2026-11-18)
+
+The next-measurement section above says the initialiser has to be read. Before that, there is
+a cheaper instrument that requires no build at all: Wine's own debug channels. A `.wcp`
+component already carries environment into the launch (`[wcp]` / `applyEnvironment`), so
+`WINEDEBUG` can be set per-component. The launch currently sets `WINEDEBUG=-all`; a run with
+
+```
+WINEDEBUG=+syscall
+```
+
+would log every syscall the game thread makes between module load and the fault, and
+
+```
+WINEDEBUG=+relay=forzahorizon6
+```
+
+would log every imported call it makes. Either narrows "what did the protector ask the OS"
+to a list, in one relaunch, with no rebuild and no new probe.
+
+Two caveats, both to be established rather than assumed: `relay` needs the channel compiled
+into this Wine, and the volume can be enormous — the fault arrives about a second after the
+module loads, but that second contains thousands of calls. Start with `+syscall` alone, and
+only for the window after `[steam-start]`.
+
+This is worth doing **before** reading the initialiser, because it is one launch and it may
+make the reading unnecessary.
