@@ -3969,6 +3969,12 @@ whole image, so the stream is per-address.
 
 ### 3. The body is not ciphertext, and "the decryptor never ran" is the wrong model
 
+> **Partly superseded later on 2026-11-19.** The 5 bytes are right, and this
+> function's body really is plaintext. The wider claim is not: there *is* an
+> outer decryption pass over 4,538 functions, and its algorithm is now known.
+> See the final section of this file. Read the paragraphs below as a description
+> of *this one function*, not of the image.
+
 Walking the PE exception directory (`.pdata`, 414,805 `RUNTIME_FUNCTION`
 entries) shows **4,538 functions whose first byte is `0xEA`**. Only one of them
 is `0x537099c`. Disassembling each from `BeginAddress+5` to `EndAddress` and
@@ -4111,3 +4117,142 @@ known. The protector is not a classic packer and does not need a whole-image
 decrypt. The open question is narrower than it was: **which step is supposed to
 write `48 89 5c 24 08` over those five bytes, and why does it not run here when
 it does under DroidDeck?** The Wine probe is explicitly *not* that step.
+
+## 2026-11-19 — the outer cipher is broken, and the decryptor has a silent skip gate
+
+This supersedes the reasoning in §3 above, which was right about the 5 bytes and
+wrong about the model. There *is* a decryption pass, it is in `f1`
+(`image+0x53cadac`), it has a known algorithm, and it can be skipped without any
+error. Everything below is measured from `Reference/forzahorizon6.exe` and is
+pinned by `tests/host/check-fh6-cipher.py`.
+
+### The algorithm
+
+Each protected region is XORed with a stream generated from a 64-bit LCG:
+
+    seed            = ((len ^ KEY) * MULT) mod 2**64
+    keystream[0..7] = seed
+    keystream[n+1]  = keystream[n] * MULT          (one per 8 plaintext bytes)
+    tail            = remaining (len & 7) bytes, taken low-to-high from the next word
+
+    MULT = 0xda942043da942043        (an immediate at image+0x53cc23d)
+    KEY  = 0xfdfd7759bd295b75        (recovered from ciphertext; see below)
+
+`len` is the length of the region, and the seed depends on nothing else — not on
+the address, not on a nonce. Two regions of equal length therefore share a
+keystream. That is what made the key recoverable without ever running the code.
+
+### The evidence, and why it is not a coincidence
+
+- `f1` loads `0xda942043da942043` and multiplies a register by it inside each
+  decrypt loop (`imul rax, rbx` at `+0x53cc2d9`), which fixes the algorithm shape.
+- Assuming `len` is the `.pdata` extent, one value of `KEY` reproduces the first
+  qword of **4,242 of the 4,538** protected heads exactly, against an empirical
+  candidate set taken from the image's own 410,267 plaintext functions. A wrong
+  key produces a flat histogram; this one has a single dominant bin.
+- Decrypting whole bodies gives **4,335 of 4,538 (95.5%)** buffers that linear
+  disassembly consumes with no gap. The commonest decrypted head is
+  `40 53 48 83 ec` (`push rbx; sub rsp,20h`).
+- `KEY` is *not* in the file's initialised data: `f1` reads it from `.bss` at
+  `[0xab7ef50]`, which is filled at runtime from the protector's container. So
+  the key had to be recovered, not read — which is also why it is worth writing
+  down that a rebuild may carry a different one.
+
+`tools/fh6-decrypt.py` applies this and writes a decrypted copy for reading. It
+does not touch what the game loads; this is analysis, not patching.
+
+### What actually writes the five bytes at `0x537099c`
+
+`f1` does not decrypt a flat image. It asks a container for four directories and
+then walks directory 3 as a linked stream of variable-length entries:
+
+    lookup(obj, 3) -> {ptr, count}
+    for each entry (rsi):
+        if entry.type != 0x15 and != 0x16: advance, do nothing
+        dst = image_base + entry.offset
+        if entry[+0x18] != ~entry[+0x20]:  log/record and * skip this entry *
+        memcpy(dst, entry + 0x31, entry.len)
+        XOR dst[0..len) with the LCG stream seeded by entry.len
+
+That `memcpy`, at `image+0x53cc28d`, is the only variable-length write into the
+image in the whole initialiser, and it is followed immediately by the XOR. So the
+repair of a masked entry head is **`entry.len == 5` with the container's five
+bytes**, not a decryption of the five file bytes.
+
+This is confirmed negatively: no region length below 2**24 and no 8-aligned
+mid-region offset reproduces the keystream at `0x537099c` (`a2 60 37 c2 1c`). The
+five bytes at `0x537099c` are therefore **not ciphertext of this cipher at all** —
+they are a mask applied over an otherwise plaintext function, which is exactly
+why the body reads as valid code at `+5`.
+
+Two consequences worth stating plainly:
+
+1. The old "17 functions are plaintext with masked heads, 4,521 are ciphertext"
+   split is not a second cipher. The 17 are simply entries whose `len` is small;
+   the 4,521 are entries whose `len` spans the body.
+2. Regions are not always one function. Solving for the true length of the 203
+   bodies that do not decode at their `.pdata` extent yields lengths clustered on
+   `0xc3`, `0x1c3` and `0x3c3` — one entry covering several consecutive
+   functions. 19 of the 203 solve this way; the rest are mid-region members whose
+   entry starts earlier.
+
+### The skip gate, which matches the symptom exactly
+
+At `image+0x53cc247`:
+
+    test al, al
+    je   0x53cc693        ; skip the *entire* decryption walk, silently
+    test r15, r15
+    jle  0x53cc693
+
+`al` is the return value of `lookup(obj, 3)` at `image+0x53cc238`. If directory 3
+is missing, the count is zero, or an entry fails its `[+0x18] == ~[+0x20]`
+consistency check, the protector records the condition and carries on with an
+image that is still protected — and the caller `image+0x536d6b4` then calls
+`image+0x537099c` anyway. That is the observed failure: `#UD` on the first call
+into protected code, with the file's bytes untouched.
+
+Note what is *not* happening: the container signature scan at
+`image+0x55103ac` aborts with `-99` when it fails, so a missing container does not
+produce this symptom. The silent path is specifically the directory lookup and
+the per-entry check.
+
+### Where the container is, and is not
+
+The container is **not in the shipped executable**. Its 0x308-byte header (8-byte
+magic, 32 directories of 24 bytes, payload at `+0x308`) does not occur in
+`.rdata`, `.data` or the overlay, and no literal entry stream with a valid
+`type`/`[+0x18]`/offset combination exists anywhere in the file. `f1` obtains it
+from a buffer produced through a file/path object shortly before the scan
+(`image+0x53cbe60`..`0x53cbf01`). Locating where that buffer comes from is the
+open question, and it is the one that decides whether this is a platform-fidelity
+bug on our side.
+
+### Reproducing
+
+    python3 tests/host/check-fh6-cipher.py          # pins everything above
+    python3 tools/fh6-decrypt.py --out /tmp/fh6-dec.exe --verbose
+
+### What this changes for the next attempt
+
+The next experiment is runtime, and it is now narrow. It is no longer "does the
+decryptor exist" but:
+
+- did `lookup(obj, 3)` return non-zero, and
+- did the entry covering `0x537099c` pass `[+0x18] == ~[+0x20]`, and
+- did `memcpy` at `+0x53cc28d` write five bytes there.
+
+Any of those three failing produces the exact symptom by design, with no error
+and no exception, so a log line at those three points separates them in one run.
+That is a platform instrument, not an evasion: it reports what the protector did.
+
+### A local build exists, and it is a different one
+
+The Steam copy in the CrossOver bottle (`/Volumes/RETROBACKUP/SteamLibrary/
+steamapps/common/ForzaHorizon6`, currently mid-download into `downloading/2483190`)
+carries `forzahorizon6.exe` at **184,268,248 bytes**, sha256 `b94c794b…a957a`,
+against this repo's reference at **184,038,360 bytes**, `b8c18ec8…d1ce5`. They are
+not the same build. That is useful twice over: a second sample can test whether
+the cipher and the container layout generalise, and a local run can exercise the
+same code path without the phone. It is *not* evidence of a transcription error —
+the reference is what the device runs.
