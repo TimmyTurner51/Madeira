@@ -35,12 +35,15 @@ It also pins two corrections to this session's own working notes:
   `ctx+0x2b0`, so the key slot is header-derived and the nonce slot starts zeroed
   before the tail is folded in.
 
-And one new, important fact: **decoding is authenticated.** `0x1459704e0` calls
-`0x14596fea0` and, if it returns nonzero, memsets 0x20 bytes of key material and
-returns -1. That is a tag verdict, and it means a failed decode is a *verification
-failure*, not a silent mis-decryption. A successful parse therefore proves the key
-derivation was correct -- which makes "did the directory lookup succeed" a full
-proof of the crypto chain rather than a hint.
+CORRECTED 2026-11-19 (second correction to this file): decoding is NOT authenticated.
+An earlier revision of this test claimed `0x14596fea0` was a tag verifier because a
+nonzero return memsets 0x20 bytes of key material and returns -1. That is wrong.
+`0x14596fea0` is three instructions -- `mov rax,[rip+..]` / `jmp qword ptr [rax+8]` --
+i.e. **slot 1 of the cipher dispatch table** at rva 0x900f2c8, whose slot 0 is the key
+derivation. It is the stream cipher itself. The memset-and-return -1 is its ordinary
+error path, not a tag verdict. There is no authentication step in this decode at all,
+so a failed decode would be a silent mis-decryption after all -- which is why the
+directory sanity check, not a tag, has to be the evidence.
 
 Run: python3 tests/host/check-fh6-container-shape.py
 """
@@ -119,7 +122,7 @@ check(pe.read(0x5970529, 5) == b"\xe8\x12\x33\x01\x00", "the core calls the bloc
 # 0x597052e + 0x13312 == 0x5983840, the Salsa20/20 block fn pinned by check-fh6-salsa.py
 check(0x597052E + 0x13312 == 0x5983840, "the rel32 resolves to 0x145983840")
 check(pe.read(0x5970544, 5) == b"\xe8\xc7\xfa\xff\xff", "then a derive step at 0x145970010")
-check(pe.read(0x5970557, 5) == b"\xe8\x44\xf9\xff\xff", "then the verification call")
+check(pe.read(0x5970557, 5) == b"\xe8\x44\xf9\xff\xff", "then the stream cipher call")
 check(0x597055C - 0x6BC == 0x596FEA0, "which is 0x14596fea0")
 check(pe.read(0x597055C, 2) == b"\x85\xc0", "its result is tested")
 check(pe.read(0x597055E, 2) == b"\x74\x19", "and zero means accept")
@@ -148,8 +151,23 @@ check(pe.read(0x54FB74E, 4)[:3] == b"\x0f\x11\x83", "and ctx+0x2c0")
 check(pe.read(0x54FB75A, 6)[:3] == b"\x80\xbb\x0c", "the 0x30c flag selects the branch")
 check(pe.read(0x54FB763, 2) == b"\xeb\x6c", "and with it set, init #2 returns immediately")
 
+# --- G. 0x14596fea0 is the stream cipher dispatch, not a verifier ----------
+check(pe.read(0x596FEA0, 7) == b"\x48\x8b\x05\x09\xf4\x69\x03",
+      "0x14596fea0 loads the dispatch table")
+check(pe.read(0x596FEA7, 3) == b"\x48\xff\x60", "and jumps through slot 1")
+disp2 = struct.unpack_from("<i", pe.read(0x596FEA0, 7), 3)[0]
+check(0x596FEA7 + disp2 == 0x900F2B0,
+      "a SECOND table, at rva 0x900f2b0, not the derive's 0x900f2c8")
+check(0x900F2B0 != 0x900F2C8, "the two dispatches are separate:")
+check(pe.read(0x596FEA7, 3) == b"\x48\xff\x60", "the stream cipher uses slot 1 of its own")
+check(pe.read(0x5970017, 3) == b"\x48\xff\x20", "slot 0 (jmp [rax]) is the derive")
+check(pe.read(0x596FEA7, 3) == b"\x48\xff\x60", "slot 1 (jmp [rax+8]) is the stream cipher")
+# so the memset/-1 sequence is that cipher's error path, not a tag verdict
+check(pe.read(0x5970560, 5) == b"\xba\x20\x00\x00\x00", "the error path selects 0x20 bytes")
+check(pe.read(0x597056A, 5)[0] == 0xE8, "and wipes them -- hygiene, on failure")
+
 print()
 if FAILS:
     print(f"{len(FAILS)} failure(s)")
     sys.exit(1)
-print("0x18 bytes are parameters, the IV comes from the file tail, and decode is authenticated")
+print("the 0x18 bytes are parameters and the IV comes from the file tail (decode is NOT authenticated)")

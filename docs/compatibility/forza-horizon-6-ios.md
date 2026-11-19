@@ -3105,6 +3105,73 @@ the `#UD` we have. That makes "does our protect succeed at these addresses" the
 sharpest remaining device question, and it is answerable by logging the return value
 at `0x53cafd0` rather than by inferring from the fault.
 
+### The decoder is `0x1454fb85c`, and its entire key schedule comes from the file
+
+The `.pdata` entry for the call site names the real decoder: **`0x1454fb85c`**, 340
+bytes, and it is entirely self-contained. Reading it whole settles the key question
+that blocked an offline decryption:
+
+```
+0x54fb89d  cmp  r8, 0x59                 ; <-- refuse under 0x59 bytes
+0x54fb8b0  mov  rdx, [rcx+0x5b0]         ; the per-object cipher context
+0x54fb8be  call 0x1454f8630              ; copy it into this frame
+0x54fb8e0  call memset(rsp+0x41, 0, 0x59f)
+0x54fb8e5  movups [rbp+0x160], [rbx]        ;  buf[0x00:0x10]
+0x54fb8ef  movups [rbp+0x170], [rbx+0x10]   ;  buf[0x10:0x20]
+0x54fb8fa  movups [rbp+0x140], [rbx+0x20]   ;  buf[0x20:0x30]
+0x54fb905  movups [rbp+0x150], [rbx+0x30]   ;  buf[0x30:0x40]
+0x54fb91f  call 0x1454fb640              ; init #1, rsi = rsp+0x40
+0x54fb935  call 0x1454fb708              ; init #2, rdx = rbp+0x140
+0x54fb941  lea  r8, [r14-0x40]           ; ct_len  <-- fourth witness
+0x54fb945  lea  rdx, [rbx+0x40]          ; ct      <-- the 0x40 skip
+0x54fb95f  call 0x1454f9ca4              ; decode
+```
+
+**The `cmp r8, 0x59` gate is the clincher.** It refuses anything shorter than 0x59
+bytes, and 0x59 is exactly `0x40 + 0x10 + 8 + 1` — header, skipped prefix, nonce, and
+one byte of payload. The earlier budget derivation did not assume this number; it is
+now a fourth independent witness to it, and the `rdx = rbx+0x40` / `r8 = r14-0x40`
+pair states the 0x40 split literally.
+
+The frame arithmetic is what makes the key readable. The function does
+`lea rbp,[rsp-0x808]` after six pushes and then `sub rsp,0x908`, so **`rbp = rsp+0x100`**.
+Therefore `[rbp+0x160]` and `[rsp+0x260]` are the same slot — and init #1, called with
+`rsi = rsp+0x40`, reads `[rsi+0x220]`, which **is** `[rsp+0x260]`. That is how the
+file's first bytes reach the cipher key. Resolving all four copies through it:
+
+| cipher field | source |
+|---|---|
+| `ctx+0x210` | `buf[0x20:0x30]` |
+| `ctx+0x220` | `buf[0x30:0x40]` |
+| **`ctx+0x230`** (arg 6, the KEY) | **`buf[0x00:0x10]`** |
+| **`ctx+0x240`** (the key's other half) | **`buf[0x10:0x20]`** |
+| `ctx+0x270` (arg 5, the nonce/input) | `buf[0x20:0x40]`, via init #2 |
+
+So, with no runtime secret and no per-process randomness anywhere:
+
+```
+KEY32   = file[0x00:0x20]     -- the first 32 bytes of the container
+NONCE32 = file[0x20:0x40]     -- the next 32 bytes
+IV      = file[-8:]           -- a constant, cdcdc3cc123a57fc
+K1   = HSalsa20(key=KEY32,   in=NONCE32[0x00:0x10])
+K2   = HSalsa20(key=K1,      in=NONCE32[0x10:0x18] || 0^8)
+plain = Salsa20Stream(K2, IV) XOR ct[0x10:]
+```
+
+This is why every earlier attempt failed. They used `hdr[0x20:0x40]` as the stream key
+when it is only the *input* to the derivation, used a zero IV, and skipped the 0x10.
+
+`0x145983840` is **HSalsa20**, not a Salsa20 keystream block. Its closing stores are
+`[rcx]=s0, +4=s5, +8=s10, +0xc=s15, +0x10=s6, +0x14=s7, +0x18=s8, +0x1c=s9` — the
+HSalsa20 extraction order, with no feed-forward add.
+
+**Status: the schedule is fully specified but not yet reproducing.** The variant sweep
+in `tools/fh6-container-decode.py` still scores 0/32 descriptors, so the counter/nonce
+assembly inside the stream cipher (`0x597f690`) is not right yet. That function builds
+a 32-byte input from a 16-byte nonce at `[r15]` plus a counter at `[r15+0x10]` that
+advances by 0x20 per block, and the exact split between its two halves is the remaining
+unknown. Everything above it is resolved.
+
 ### The byte budget closes exactly, and the key is derived through a dispatch
 
 Three independent places in the code now agree on the same layout, to the byte:
@@ -3279,12 +3346,26 @@ The significant new fact is at the core, `0x1459704e0`:
 0x597056f  mov  eax, -1          ; and return failure
 ```
 
-**Decoding is authenticated.** `0x14596fea0` is a tag verdict, and a rejection wipes
-key material rather than emitting garbage. That changes what a failure means: a
-failed decode is a *verification* failure, not a silent mis-decryption. Which in turn
-means a **successful parse proves the key derivation was correct** — so "did the
-directory lookup return a table" is a complete proof of the whole crypto chain, not
-just a hint, and it is the single most valuable number to read on a device.
+**CORRECTION, same day: decoding is NOT authenticated.** An earlier revision of this
+section read the call at `0x5970557` as a tag verdict, because a nonzero return memsets
+0x20 bytes of key material and returns -1. That reading is wrong. `0x14596fea0` is
+three instructions —
+
+```
+0x596fea0  mov rax, [rip+0x369f409]   ; -> rva 0x900f2b0
+0x596fea7  jmp qword ptr [rax + 8]    ; slot 1 of a SECOND dispatch table
+```
+
+— so it is the **stream cipher itself**, and the memset-and-return -1 is its ordinary
+error path, not a tag check. There is no authentication anywhere in this decode, so a
+failed decode *is* a silent mis-decryption after all, and the only evidence that it
+worked is the directory sanity check (offsets in range, counts plausible). Keep the
+two dispatch tables straight:
+
+| table | slot 0 | slot 1 |
+|---|---|---|
+| rva `0x900f2c8` | derive (`0x597be10`) | — |
+| rva `0x900f2b0` | — | stream cipher (`0x597f690`) |
 
 `tests/host/check-fh6-container-shape.py` pins every instruction quoted above.
 
