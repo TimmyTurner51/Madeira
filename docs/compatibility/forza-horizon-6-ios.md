@@ -4830,9 +4830,10 @@ A length cannot be dereferenced, and a pointer is not reduced by a constant. So
 [ 0x40 keyed header ][ body ][ 0x28 marker ]
 ```
 
-with `body = length - 0x40`. `m[-8]` is a checksum over the marker's own fields,
+with a 0x40-byte keyed header before the body. `m[-8]` is a checksum over the marker's own fields,
 and `m[+0x10]` is a **build-independent constant, `0xfe273a55909090c4`**, which is
-why the same relation works on any container regardless of build.
+why the same relation works on any container regardless of build. The exact
+padding around this 0x40 header is worked out further below.
 
 An earlier revision of this document had these two roles swapped, concluded that
 every container encodes a zero-length payload, and built a whole causal chain on
@@ -4999,6 +5000,49 @@ the thread dies with `0xc000001d`.
 This is consistent with both runtime facts on record — dir 0's count was zero, and
 the decrypted bytes were never written — but it relocates the cause: not a
 degenerate container on disk, but a **failed authenticate/decrypt of a good one**.
+
+### What the container actually is, byte for byte
+
+Both files have the same four-part layout:
+
+```
+[ 0x40 keyed header ][ 0x18 inner prefix ][ ~10.86 MiB payload ][ 0x28 marker ]
+      ^ file offset 0
+```
+
+* The **0x40 header** is read by `0x1454fb85c` and split into two 0x20 halves, each
+  fed to a keyed init (`0x1454fb640` and `0x1454fb708`).
+* The **0x18 inner prefix** is consumed by the transform at `0x1454f9ca4`: 8 bytes
+  are copied into its state (`0x54f9d7d`) and 0x10 are skipped in the source
+  (`add rdx, 0x10` at `0x596e398`).
+* The **payload** is the stream-ciphered material. The transform works in 0x20-byte
+  blocks (`mov ebx, 0x20` / `cmovbe rbx, rbp` at `0x59705b3`), and it is not
+  AES-NI or SHA-NI — a scan of the whole decode path finds no `aes*`, `sha*` or
+  `pclmul*` instructions, so the cipher is software and portable.
+* The **0x28 marker** is the trailer the parser scans for. On success it is copied
+  into the container object at `obj[+0x5e0]` (`0x55104a9`..`0x55104c6`), so the
+  object keeps the length, the constant and the following fields alongside the
+  decoded table.
+
+Two numbers then agree, which is the strongest confirmation available offline:
+
+| constraint | value |
+|---|---|
+| outer decoder requires | `length >= 0x59` |
+| inner transform requires a body | `> 0x18`, i.e. `length > 0x40 + 0x18` |
+| `0x40 + 0x18 + 1` | `0x59` |
+
+The two bounds are computed in different functions from different registers and
+land on the same minimum, and the decoded payload is `length - 0x58` = 11,388,823
+bytes local / 11,364,864 device. If the pointer/length roles were still swapped
+that agreement would not exist — which is why this pairing, not the earlier
+self-consistency, is the real check.
+
+One more consequence: the transform has its own verifier. `0x1454f9ca4` calls
+`0x14596fea0` and aborts on a nonzero return (`0x54f9e4c`: `test edi,edi; je`),
+then runs the keystream pass. So a structurally valid container can still be
+rejected after decryption starts. **That verifier, not the container's shape, is
+now the leading suspect for the phone failure.**
 
 ### Two supporting results
 

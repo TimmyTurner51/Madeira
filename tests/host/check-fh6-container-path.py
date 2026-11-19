@@ -272,6 +272,23 @@ check(pe.read(0x53CB6DA, 2) == b"\x73\x65", "and >= 0x10 branches on to 0x1453cb
 check(pe.read(0x54FB894, 7)[:3] == b"\x48\x85\xd2", "the decoder rejects a NULL payload pointer outright")
 check(pe.read(0x54FB89D, 4) == b"\x49\x83\xf8\x59", "and rejects a length below 0x59")
 
+# --- the 0x59 bound is derivable, which is the strongest check on the model ---
+# The inner transform at 0x1454f9ca4 is handed the body (length - 0x40) and strips
+# a further 0x18: 8 bytes copied into its state and 0x10 skipped in the source.
+#   0x54f9ce6  cmp r8, 0x18
+#   0x54f9cea  jbe fail          ; body must be strictly greater than 0x18
+# so total length must exceed 0x40 + 0x18 = 0x58, i.e. be at least 0x59 -- exactly
+# the outer decoder's bound, reached independently. If the pointer/length roles
+# were swapped again, this coincidence would evaporate.
+check(pe.read(0x54F9CE6, 4) == b"\x49\x83\xf8\x18", "the inner transform rejects a body of 0x18 bytes or fewer")
+check(pe.read(0x54F9CEA, 2) == b"\x76\x2d", "with `jbe` on that comparison")
+check(0x40 + 0x18 + 1 == 0x59, "0x40 header + 0x18 inner prefix + 1 payload byte == the outer 0x59 bound")
+check(pe.read(0x54F9CF3, 3) == b"\x49\x2b\xfc", "and it reduces the length by 8 (r12) before allocating")
+
+# the inner transform's own post-verify, whose nonzero return aborts the decode
+check(pe.read(0x54F9E4C, 2) == b"\x85\xff", "the transform tests its verifier's result")
+check(pe.read(0x54F9E4E, 2) == b"\x74\x1a", "and only returns success when it is zero")
+
 print()
 if FAILS:
     print(f"{len(FAILS)} failure(s)")

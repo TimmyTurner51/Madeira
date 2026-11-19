@@ -37,10 +37,14 @@ The payload precedes the marker and is described by it. The decoder at
 it then reduces the third argument by the 0x40 bytes of header it just read
 (`lea r8, [r14 - 0x40]` at 0x54fb941). So a container is
 
-    [ 0x40 keyed header ][ body ][ 0x28 marker/trailer ]
+    [ 0x40 keyed header ][ 0x18 inner prefix ][ payload ][ 0x28 marker/trailer ]
 
-and the body is `length - 0x40` bytes. The decoder rejects a NULL start and a
-length below 0x59.
+The inner prefix is consumed by the transform at 0x1454f9ca4: 8 bytes are copied
+into its state and 0x10 are skipped in the source. So the decoded payload is
+`length - 0x58`. That figure is corroborated from the other direction: the outer
+decoder demands `length >= 0x59`, while the inner transform demands a body of
+more than 0x18 -- and 0x40 + 0x18 + 1 == 0x59 exactly. The decoder rejects a NULL
+start and a length below 0x59.
 
 An earlier version of this tool had the two roles swapped and reported every
 real container as an empty payload. That inversion was a misreading: see the
@@ -55,7 +59,8 @@ import sys
 MASK = (1 << 64) - 1
 WINDOW = 0x2000
 CONST_SEEN = 0xFE273A55909090C4   # m[+0x10] in every container observed so far
-HEADER = 0x40
+HEADER = 0x40                     # keyed header, read by 0x1454fb85c
+INNER_PREFIX = 0x18               # 8 bytes into state + 0x10 skipped, by 0x1454f9ca4
 
 
 def scan(path):
@@ -100,12 +105,15 @@ def scan(path):
     elif length < 0x59:
         print("  parse: FAIL -- length below 0x59, which the decoder rejects")
     else:
-        body = length - HEADER
-        print(f"  header:  {HEADER} bytes at {ptr:#x}")
-        print(f"    {d[ptr:ptr + HEADER].hex(' ')}")
-        print(f"  body:    {body:,} bytes of ciphertext ({body / 1048576:.2f} MiB)")
+        inner = HEADER + INNER_PREFIX
+        print(f"  layout:  [0x40 keyed header][0x18 inner prefix][payload][0x28 marker]")
+        print(f"  header:  {d[ptr:ptr + HEADER].hex(' ')}")
+        print(f"  inner:   {d[ptr + HEADER:ptr + inner].hex(' ')}")
+        print(f"             (8 bytes copied into the transform's state, 0x10 skipped)")
+        print(f"  payload: {length - inner:,} bytes of ciphertext "
+              f"({(length - inner) / 1048576:.2f} MiB)")
         print("  parse: OK -- non-NULL start, length >= 0x59; the decoder will run")
-        print(f"           it is keyed from obj[+0x5d0] and can still fail authentication")
+        print("           it is keyed from obj[+0x5d0] and can still fail authentication")
 
 
 if __name__ == '__main__':
