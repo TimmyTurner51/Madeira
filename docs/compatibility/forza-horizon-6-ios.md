@@ -4461,3 +4461,89 @@ past — that buffer holds a diagnostic the protector itself wrote.
 is not evidence on its own: `0x53cae99` loads `r15d, 1` on the normal path too, so
 the byte is 1 whenever the epilogue runs. It is the `obj.open` results and the
 `cmp rax, 0x10` size check that decide it.
+
+## The container is `Fanatec.Devices.bin`, a sibling of the executable
+
+This closes the question of where the container comes from, and explains why an
+exhaustive byte-offset scan of the 184 MB image found no entry record: **the
+container was never in the image.** `f1` opens a file that sits beside the exe.
+
+The path has two halves.
+
+`image+0x1453e203c` returns the directory the executable lives in. It reads
+`gs:[0x30]` (the PEB), takes `[PEB+0x60]` (RTL_USER_PROCESS_PARAMETERS), pulls a
+wide path out of it, caches the result in a global buffer, and truncates it at the
+last `\` with `mov word [rax+2], si` — leaving the trailing separator in place.
+
+The suffix is a pointer stored into `image+0xab88140`:
+
+```
+0x53cae23  mov rax, [image+0x8fcc6b8]   ; a .data cell holding a VA
+0x53cae2a  add rax, 0x16                ; 0x16 bytes = 11 wide characters
+0x53cae2e  mov [image+0xab88140], rax
+```
+
+The cell points at the wide string `L"ACMAE51S51GFanatec.Devices.bin"`. `0x16` is
+exactly the length of the tag `ACMAE51S51G`, so what gets appended is
+`Fanatec.Devices.bin`:
+
+```
+container path = <directory of the exe> + "Fanatec.Devices.bin"
+```
+
+The tag in front of the plain name is why the file reads as a Fanatec peripheral
+descriptor rather than as what it is. `Fanatec.Devices.bin` is a real, 11,389,071-
+byte file in the shipped game folder, listed beside `forzahorizon6.exe` together
+with `D3D12/`, `media/` and the other payloads.
+
+`tests/host/check-fh6-container-path.py` pins all of it from the image bytes,
+including that `0x16` is eleven characters, so this cannot silently rot.
+
+### What this means for the reference image on this Mac
+
+`Reference/forzahorizon6.exe` is the exe **alone** — there is no
+`Fanatec.Devices.bin` beside it. Every static result so far is therefore correct
+about the code and silent about the data, which is exactly what the empty scan
+reported. Any future analysis of entry records needs that file, and only the game
+install (or the device) has it.
+
+This also re-aims the open question. It is no longer "what in the image supplies
+the container" but one of two things:
+
+* `obj.open` fails, and `f1` takes the failure exit at `0x53cd12c`; or
+* it succeeds and the directory lookups return nothing, so nothing decrypts.
+
+The next probe should print the open's result and the path it used, not another
+guess at the decryption walk.
+
+## Local iteration on this Mac: assessed, and not the lever it looks like
+
+The owner installed FH6 through Steam in CrossOver on this Mac, so it is worth
+being explicit about what a local run would and would not prove.
+
+**It cannot run yet.** Steam has transferred **0 of 152,920,463,024 bytes**
+(`appmanifest_2483190.acf`: `StateFlags 2`, `BytesDownloaded 0`, `BytesStaged 0`,
+no `InstalledDepots`). The files it has preallocated under
+`steamapps/downloading/2483190/` — including `forzahorizon6.exe` at 184,268,248
+bytes and `Fanatec.Devices.bin` at 11,389,071 — are **entirely zero-filled**:
+a byte-level scan of `Fanatec.Devices.bin` counts 0 non-zero bytes out of
+11,389,071, and the exe's header is not `MZ`. There is 526 GB free, so this is a
+download that has not started, not a failure.
+
+**Even once it finishes, it would not test the thing that is broken.** CrossOver
+on Apple Silicon runs x86-64 through Rosetta 2. None of what Madeira adds is in
+that path: not FEX/ARM64EC dispatch, not our `VirtualAlloc`/JIT-pool semantics,
+not our signal and exception delivery, not the ARM64EC call-return machinery.
+A local result would be a statement about Rosetta, and the interesting failures in
+this investigation have all been platform-fidelity failures in *our* layer. So the
+honest judgement is:
+
+* **Does transfer:** everything static (which is how the container path above was
+  found), and inspection of the container file's contents once a real copy exists.
+* **Does not transfer:** any boot result. A clean local decrypt would not mean the
+  device decrypts, and a local crash would not mean the device's crash has the
+  same cause.
+
+So the useful order stays: get a real `Fanatec.Devices.bin` and probe the open,
+rather than spend the session building a macOS port that answers a different
+question. 11 MB from the device is the cheap version of the same evidence.
