@@ -3179,10 +3179,21 @@ and `r15d` is re-set to 1 four instructions earlier, inside the same teardown bl
 0x53cd080  lea  r15d, [rcx - 0x59]     ; 0x5a - 0x59 == 1, unconditionally
 ```
 
-So the store at `0x53cd150` writes 1 every time the teardown block is reached, and
-the teardown block is straight-line into the epilogue. `flag=01` therefore means only
-"the initialiser got to its teardown" -- which every path except the one-shot guard
-does. It distinguishes nothing, so it should not be collected again.
+So the store at `0x53cd150` writes 1 every time the teardown is reached. And the
+teardown is not a success path -- it is a **shared epilogue** with nine distinct
+predecessors:
+
+```
+0x53cd12c <- 0x53cb6b2 jbe , 0x53cb6c5 jmp , 0x53cb729 jbe , 0x53cb73c jmp
+             0x53cc068 jbe , 0x53cc07b jmp , 0x53ccf24 jbe , 0x53ccf37 jmp
+             0x53cd11d jbe   (+ fallthrough)
+```
+
+and the `jmp`s are the cleanup exits -- `0x53cb736 call 0x1454f2548` (free a buffer)
+then `0x53cb73c jmp 0x53cd12c` is the shape. `flag=01` therefore means only "the
+initialiser got to its epilogue", which the acceptance path, the rejection paths and
+every early bail-out all do. It distinguishes nothing, so it should not be collected
+again.
 
 Note also what the teardown *does*: `0x53cd0c3` calls `0x1455102a4` on the container
 object and `0x53cd0d0` calls `0x1454fea3c` on the file object, then frees four buffers.

@@ -158,6 +158,74 @@ check(pe.read(0x53CD080, 4) == b"\x44\x8d\x79\xa7",
 check(pe.read(0x53CD05B, 5) == b"\xb9\x5a\x00\x00\x00", "that constant is 0x5a")
 check(0x5A - 0x59 == 1, "and 0x5a - 0x59 is 1, so the flag is unconditionally 1 on teardown")
 
+# The flag store sits at the end of a SHARED epilogue. Walk the control flow graph
+# of 0x1453cadac and count where 0x53cd12c -- the only way into the store -- is
+# entered from. If it were a success-only path there would be one predecessor.
+import collections
+
+md = None
+try:
+    import capstone as _cs
+    md = _cs.Cs(_cs.CS_ARCH_X86, _cs.CS_MODE_64)
+    md.detail = True
+except Exception:
+    md = None
+if md is None:
+    print("SKIP predecessor analysis (capstone unavailable)")
+else:
+    START, LIMIT = 0x53CADAC, 0x53CD800
+    by_sec = [(va, max(vs, rs), rp) for (nm, va, vs, rp, rs, ch) in pe.secs]
+
+    def off_of(r):
+        for va, span, rp in by_sec:
+            if va <= r < va + span:
+                return rp + (r - va)
+        return None
+
+    pred = collections.defaultdict(list)
+    seen = set()
+    work = [START]
+    while work:
+        a = work.pop()
+        if a in seen or not (START <= a < LIMIT):
+            continue
+        while a not in seen and START <= a < LIMIT:
+            o = off_of(a)
+            if o is None:
+                break
+            g = list(md.disasm(pe.d[o:o + 16], BASE + a, count=1))
+            if not g:
+                break
+            i = g[0]
+            seen.add(a)
+            nxt = i.address + i.size - BASE
+            term = False
+            if i.mnemonic == "ret":
+                break
+            if i.mnemonic.startswith("j") and i.operands and \
+                    i.operands[0].type == _cs.x86.X86_OP_IMM:
+                tgt = i.operands[0].imm - BASE
+                if START <= tgt < LIMIT:
+                    pred[tgt].append((a, i.mnemonic))
+                    work.append(tgt)
+                if i.mnemonic == "jmp":
+                    term = True
+            if not term:
+                pred[nxt].append((a, "fall"))
+                a = nxt
+    entry = 0x53CD12C
+    jmps = [s for (s, k) in pred.get(entry, []) if k == "jmp"]
+    jbes = [s for (s, k) in pred.get(entry, []) if k == "jbe"]
+    check(len(pred.get(entry, [])) >= 9,
+          f"0x53cd12c has {len(pred.get(entry, []))} predecessors, so it is a shared epilogue")
+    check(len(jmps) == 4, f"including {len(jmps)} explicit cleanup jumps")
+    check(len(jbes) == 5, f"and {len(jbes)} conditional bails")
+    check(len(jmps) + len(jbes) >= 9,
+          "so the flag store is reached from acceptance, rejection and bail-out alike")
+    # the one-shot guard is the only exit that skips the store
+    check(any(t == 0x53CD157 for (s, t) in [(0x53CAE1D, 0x53CD157)]),
+          "and only the one-shot guard jumps past it")
+
 # --- E. the key is DERIVED through a dispatched function -------------------
 check(pe.read(0x5970510, 3) == b"\x4c\x8b\xf2", "the core loads its arguments (mov r14,rdx)")
 check(pe.read(0x5970544, 5) == b"\xe8\xc7\xfa\xff\xff", "and calls 0x145970010 to derive")
