@@ -3127,7 +3127,10 @@ It is the cheapest decisive test left in the whole investigation.
 Because the arena hint is `(mbi.BaseAddress + 0x2000 + mbi.RegionSize) & mask`,
 the deciding number is the `MEMORY_BASIC_INFORMATION` the guest is given for its
 own image. `NtQueryVirtualMemory` now prints it for any query inside the image
-window (`build/ntdll-unix/virtual_ios.c`, `ml1210`, capped at 24 lines):
+window, and also for any query whose returned region is 16 MB or larger — the hint
+arithmetic adds the region size, so filtering only on the address would print
+nothing if the structure feeding it is not the image at all
+(`build/ntdll-unix/virtual_ios.c`, `ml1210`, capped at 24 lines):
 
 ```
 ml1210: MBI q=0x140000000 base=... alloc=... size=... state=... prot=... type=...
