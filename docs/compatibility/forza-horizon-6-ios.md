@@ -6252,7 +6252,13 @@ the object creation fails, and the game dereferences the error code. This is a
 game-side robustness bug reached by a legitimate environment difference; it is
 not the protector misbehaving and not evidence about emulation.
 
-### Launch through the Steam client: no crash, a persistent window
+### Launch through the Steam client: crashes too, later (CORRECTION)
+
+An earlier revision of this document claimed the Steam-launched game did not
+crash. **That was wrong, and the way it was wrong is worth recording.** The
+earlier evidence was "alive 4 min 46 s at 0% CPU, state `Ss`, one window". A
+process at exactly 0.0% CPU with a window up is a **debugger stall**, not a
+healthy idle game, and the window it owned was in fact the debugger/crash UI.
 
 Launching the way a user would —
 
@@ -6261,15 +6267,29 @@ WINEPREFIX=<bottle> wine "C:\Program Files (x86)\Steam\steam.exe" -applaunch 248
 ```
 
 — starts the game from `M:\SteamLibrary\steamapps\common\ForzaHorizon6` (the
-bottle's mapping of the external volume). In this mode:
+bottle's mapping of the external volume). A clean 4-second-resolution timeline
+(baseline `winedbg` count 0, all prior processes killed) shows:
 
-* **no page fault is reported** and no new `winedbg` is attached to that pid
-* the process stays alive for **4 min 46 s** and climbing, at 0% CPU, state `Ss`
-* it owns exactly **one window**, title `Forza Horizon 6`, size **622 x 302**
-  at (424, 327)
+```
+t=4s   cpu=  1.5%  stat=Us  win=[]
+t=8s   cpu= 53.0%  stat=Rs  win=[]
+t=12s  cpu=138.5%  stat=Rs  win=[ForzaHorizon6]
+t=16s  cpu=141.2%  stat=Rs  win=[ForzaHorizon6]
+t=20s  cpu=  0.0%  stat=Ss  win=[ForzaHorizon6, WineDebugger]   <-- crash
+t=24s+ cpu=  0.0%  stat=Ss  win=[ForzaHorizon6, WineDebugger]   (stalled thereafter)
+```
 
-So the Steam path removes the null-pointer crash entirely. That is a real change
-in behaviour, not a timing artifact.
+So the Steam path runs hard for ~16-20 s, opens the game window, and then
+**faults into WineDebugger** exactly like the direct launch. It buys roughly
+10-15 s more runtime, not immunity. Two windows exist in that state: the game's
+own `ForzaHorizon6` window (622 x 302 at 424,327) and `WineDebugger`.
+
+Method lesson: `pgrep winedbg` is useless as a crash detector here because
+`winedbg --auto` instances linger from earlier runs and match immediately.
+Detect the crash by (a) taking a baseline count before launch, and (b) watching
+CPU fall to exactly 0.0% with state `Ss` while a window is up. The window-name
+sweep (`System Events` -> every window of every wine/orza process) is the
+reliable signal, since `WineDebugger` appears as a real window.
 
 ### What this is not
 
