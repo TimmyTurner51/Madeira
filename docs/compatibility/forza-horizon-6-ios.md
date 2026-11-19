@@ -4737,3 +4737,22 @@ Consequences:
 `tests/host/check-fh6-container-path.py` now pins the object base, all five call
 sites and their directory numbers, so a probe written against this map cannot
 silently drift to the wrong offsets.
+
+### Negative results about the container's own encryption
+
+Three cheap hypotheses, all measured and all false. Recorded so they are not re-run.
+
+1. **It is not the length-seeded LCG that repairs function bodies.** Decrypting
+   the first `0x300` bytes under that model with either the recovered Reference key
+   or the key solved for the newer build yields 3–7 zero bytes out of 768 (a random
+   baseline is ~3). Sweeping every seed below `0x2001` finds no spike: the best case
+   is 11/768, i.e. noise. The container's outer layer is a different cipher.
+2. **It is not compressed.** No gzip/zlib/lzma/xz/bz2/lz4/zstd header survives a
+   decompression attempt at any offset in the first 64 bytes, and the byte patterns
+   that match those magics (`0x78 0x9c` at 23,376, `MZ` at 35,109) do not decompress.
+   The 7.997 bits/byte is genuine ciphertext, not a compressed payload.
+3. **It is not decrypted by `f1` on the way in.** The read path after a successful
+   open (`0x53cb6ca` → size ≥ `0x10` → `0x53cb741`) sets up the object and the
+   lookups; the header only ever appears as `obj[+0x10]`, consulted by `lookup`.
+   Whatever produces it is upstream of the five reads, so the hook belongs on
+   `lookup`, not on the open.
