@@ -2693,8 +2693,56 @@ into this Wine, and the volume can be enormous — the fault arrives about a sec
 module loads, but that second contains thousands of calls. Start with `+syscall` alone, and
 only for the window after `[steam-start]`.
 
-This is worth doing **before** reading the initialiser, because it is one launch and it may
-make the reading unnecessary.
+### Both caveats were then checked in the tree (2026-11-19), so this is ready to run
+
+`+syscall` **is** live on the ARM64EC path, which was the real risk — the hook could have
+existed only for the x86 and 32-bit ARM signal paths:
+
+| What has to be true | Where it is |
+|---|---|
+| The channel exists and its TRACE is not compiled out | `wine/dlls/ntdll/unix/syscall.c:40`, `trace_syscall` / `trace_sysret` at `:294` and `:310` |
+| The iOS signal path calls it | `build/ntdll-unix/signal_arm64_ios.c:17577`, `:17694` (`ldr w11, [x18, #0x380]` → `trace_syscall`) |
+| Every thread enables it from `WINEDEBUG` | `build/ntdll-unix/thread_ios.c:1602` and `server_ios.c:6710`: `thread_data->syscall_trace = TRACE_ON(syscall)` |
+
+So a run with `WINEDEBUG=+syscall` will produce `SysCall  NtAllocateVirtualMemory(...)` /
+`SysRet   ... retval=...` lines from the game thread. `+relay` is a different matter: it
+needs the module's spec built with relay support, which has not been checked, and it would
+also fire for every import of every DLL.
+
+**The volume control is the log throttle, not the channel.** iOS groups debug lines by their
+first 96 characters with digits/hex folded and drops a group past `MADEIRA_LOG_THROTTLE`
+lines in 10 s (default 1000) —
+`build/ntdll-unix/loader_ios.c`, `[log-throttle]`. Syscall lines fold to one group per
+syscall name, so a hot syscall is exactly what gets truncated. For this experiment set
+
+```
+env.WINEDEBUG = +syscall
+env.MADEIRA_LOG_THROTTLE = 0
+```
+
+in `madeira.cfg` (both are plain `env.NAME = value` lines read before the loader starts), or
+the same two keys in a component's `environment`. `0` keeps every line; expect a large log
+and relaunch afterwards without it.
+
+Two ordering facts that make this actually work, both verified, because either could have
+silently defeated the run:
+
+- The bridge sets its own `WINEDEBUG` default at `WineProcessBridge.m:1704`
+  (`err+all,err-virtual,fixme-d3dcompiler`) with `overwrite=1`, but the `env.*` lines are
+  exported **after** it and also use `overwrite=1`, so the config wins. A default set last
+  would have made this experiment produce nothing while looking like a negative result.
+- `MADEIRA_ENV_LOCKED` is opt-in and empty by default (`madeira_env_is_locked`,
+  `:410`), so `WINEDEBUG` is not among anything a host blocks unless it asks.
+
+`MADEIRA_DEBUG_VERBOSE=1` is the shortcut: `:1687` already includes `trace+syscall` in that
+preset. It also turns on `trace+file`, `trace+process`, `trace+loaddll`, `trace+loadorder`,
+`trace+win`, `trace+user32`, `fixme+all` and `warn+module`/`warn+file` — useful together if
+the question is "what did it do at all", too noisy if the question is only the syscall list.
+
+Why this ordering matters: the whole point is to learn what the protector asks the OS after
+the arena is granted and before the undecrypted call. That is one relaunch, and the answer
+is a list.
+
 
 ## Platform change, 2026-11-19: ntdll iteration no longer needs an app rebuild
 
