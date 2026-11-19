@@ -30,9 +30,18 @@ assert 'url?.host == "client-update.akamai.steamstatic.com"' in text and 'url?.s
 print('PASS: three pinned packages from one HTTPS Valve host; redirects stay on it')
 with tempfile.TemporaryDirectory(prefix='madeira-runtime-') as tmp:
     tmp = Path(tmp)
-    (tmp/'module.modulemap').write_text('module zlib [system] { header "/usr/include/zlib.h" export * link "z" }')
+    # No local zlib modulemap: the SDK ships one (usr/include/zlib.h) and redeclaring
+    # it is a hard "redefinition of module 'zlib'". A hand-written one that points at
+    # /usr/include/zlib.h also fails, because that path does not exist on an Apple
+    # Silicon macOS.
     main = r'''
 import Foundation
+// The app links WineProcessBridge.m, so SteamRuntime.swift calls these C entry
+// points directly. They are not part of what this harness tests, and a host build
+// has no bridge to link against, so declare the shape only.
+func wine_process_is_running() -> Int32 { 0 }
+func wineserver_is_running() -> Int32 { 0 }
+func madeira_seed_prefix_if_needed(_ prefix: UnsafePointer<CChar>?) {}
 let fm = FileManager.default
 let mode = CommandLine.arguments[1]
 if mode == "registry" {

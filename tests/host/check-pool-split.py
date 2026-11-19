@@ -195,13 +195,25 @@ print('PASS: pool-mid takes the largest free run between the regions as region M
       'reservation (M given back on failure) and exports WINE_IOS_JIT_HOLE2 only with M')
 
 # pool-pair (GTA build 364, 21:00 / 23:47): two runs above the window instead of the 464 MB hole below it
-pair = swift[swift.index('let pairOff = '):swift.index('if pairA == nil && largest < vm_address_t(poolSize) {')]
+pair = swift[swift.index('let pairOff = '):swift.index('if let pa = pairA {')]
 assert 'MadeiraConfig.gameValue("pool-pair")' in pair and 'MadeiraConfig.get("pool-pair")' in pair
-assert '.contains(splitValue) && windowHeld && !pairOff' in pair, 'pool-pair needs pool-split and the held window'
-assert 's.base + s.size <= exeWinBase' in pair, 'only when the single-region pool would land below the window'
+# ml1263: the windowHeld gate is GONE on purpose. Occupants at 0x147d00000 skip the
+# window reservation, and gating on it made an unwindowed run first-fit a shrunk pool
+# into the hole that swallows 0x140000000 (BAD POOL, Wine never started). So the gate
+# must be the split switch alone -- assert its absence, not its presence.
+assert 'windowHeld &&' not in pair.replace('!windowHeld', ''), 'ml1263 removed the windowHeld gate from pairing'
+assert 'if !windowHeld {' in swift, 'an unwindowed pairing says so in the log'
+assert 'ml1263: executable window not held' in swift
+assert 'run.base >= exeWinBase + exeWinSize' in pair, 'only runs above the window family'
 assert 'aFit + bFit > best' in pair, 'only when the pair beats the single run'
-assert 'freeRuns(0x100000000, pa.base, minSize: pa.size)' in pair and 'plugs.append(' in pair
+# The plugs that steer first-fit live in the take block, past the selection.
+pairTaken = swift[swift.index('if let pa = pairA {'):swift.index('// ml1263: never shrink into a hole')]
+assert 'freeRuns(0x100000000, pa.base, minSize: pa.size)' in pairTaken, \
+    'every lower run that could hold A is plugged so first-fit lands on A'
+assert 'plugs.append(' in pairTaken
 assert swift.count('if pairA == nil && earlyPoolBase != 0 && windowHeld') == 2, 'ml1040 steering is off in pair mode'
+assert 'aFit >= 128 << 20' in pair, 'region A may be any run of 128MB or more, not only a full pool'
+assert 'bFit >= 64 << 20' in pair, 'region B has its own floor'
 check = swift[swift.index('var pairSecond: (base: vm_address_t, size: vm_address_t)? = nil'):swift.index('guard let rxPtr = rxPtrOpt else {')]
 assert 'if got == pa.base {' in check and 'pairSecond = takeSecondRegion(' in check
 assert 'jit26_prepare_region(nil, pairSingle)' in check, 'a missed pair falls back to the single-region size'

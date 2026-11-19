@@ -210,9 +210,25 @@ int main( void )
         check("FEX: MIDR 0 -> ARM_UNKNOWN = %r = HWREG_FEX_BRAND" % (unk.group(1) if unk else None),
               first0 is not None and first0[3] == "ARM_UNKNOWN" and unk and unk.group(1) == hdef["HWREG_FEX_BRAND"].strip('"')
               and "uint8_t Implementer = MIDR >> 24;\n    uint16_t Part = (MIDR >> 4) & 0xFFF;" in cpp)
-        check("FEX: brand leaves copy PerCPUData ProductName (16 bytes each)",
-              "memcpy(&Res, Data.ProductName, std::min(strlen(Data.ProductName), sizeof(FEXCore::CPUID::FunctionResults)));" in cpp
-              and "Data.ProductName + 16" in cpp and "Data.ProductName + 32" in cpp)
+        # ml1303 replaced the three memcpy chunks with GetBrandString(), so the
+        # invariant is now: the leaves keep their 16-byte window arithmetic, and the
+        # string they copy comes from one accessor that a coherent CPU brand can
+        # override (leaves 0/1 announce GenuineIntel/Skylake, so an Apple core name
+        # here would describe a processor that cannot exist).
+        f2 = func(cpp, "CPUIDEmu::Function_8000_0002h(uint32_t Leaf, uint32_t CPU) const {")
+        f3 = func(cpp, "CPUIDEmu::Function_8000_0003h(uint32_t Leaf, uint32_t CPU) const {")
+        f4 = func(cpp, "CPUIDEmu::Function_8000_0004h(uint32_t Leaf, uint32_t CPU) const {")
+        check("FEX: brand leaves copy 16 bytes each from one string",
+              all("GetBrandString(CPU)" in f for f in (f2, f3, f4))
+              and "Name + 16" in f3 and "Name + 32" in f4
+              and "strlen(Name) - 16" in f3 and "strlen(Name) - 32" in f4)
+        brand = func(cpp, "const char *CPUIDEmu::GetBrandString(uint32_t CPU) const {")
+        check("FEX: a coherent brand overrides the host core name",
+              "CpuBrand()" in brand and "PerCPUData[CPU].ProductName" in brand)
+        check("FEX: the brand leaves are bounded by CurrentCPUIndex (ml980)",
+              cpp.count("return Function_8000_0002h(Leaf, CurrentCPUIndex());") == 1
+              and cpp.count("return Function_8000_0003h(Leaf, CurrentCPUIndex());") == 1
+              and cpp.count("return Function_8000_0004h(Leaf, CurrentCPUIndex());") == 1)
         names = re.search(r"CpuInfo\.ProcessorFeatureBits = (CPU_FEATURE_\w+(?:\s*\|\s*CPU_FEATURE_\w+)*);", cf)
         names = re.findall(r"CPU_FEATURE_\w+", names.group(1)) if names else []
         vals = dict((k, int(v, 16)) for k, v in re.findall(r"#define (CPU_FEATURE_\w+) (0x[0-9a-fA-F]+)", wt))

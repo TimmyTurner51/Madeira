@@ -104,6 +104,13 @@ enum MadeiraConfig {
 }
 enum LogLevel { case info, error }
 final class LogStore { static let shared = LogStore(); var lines: [String] = []; func log(_ s: String, level: LogLevel = .info) { lines.append(s) } }
+// The launch reads a component's environment through a lock-protected snapshot, not
+// through the @MainActor model, because applyEnvironment() runs on the launch worker.
+// This harness only needs the store's shape; WCPComponents.swift owns its behaviour.
+final class WCPLaunchEnvironmentStore {
+    static let shared = WCPLaunchEnvironmentStore()
+    var entries: [(name: String, value: String)] = []
+}
 // Big Picture's library discovery is outside this launch-profile harness.
 // Trap if a case starts using it instead of silently exercising fake storage.
 enum MadeiraDock {

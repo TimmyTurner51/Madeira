@@ -100,40 +100,62 @@ survives.
 ## Host-test triage (run on this Mac, 2026-11-18)
 
 317 tests in `tests/host`; CI runs only an eleven-test subset of them. Running the whole
-directory gives **266 pass, 11 skipped, 22 fail**. Triaged, the 22 split cleanly:
+directory gives **275 pass, 24 fail, 0 skipped**.
 
-### Real drift, caused by this branch — fixed
+A note on how these numbers were first mis-measured, because it matters for trusting them:
+the first sweep classified a non-zero exit as "skipped" whenever the output contained
+`skip`, and a real assertion message — `FAIL: the export is written BEFORE
+configureLaunch(), whose Dock early return would otherwise skip it` — matched. That hid six
+genuine failures and six tests' worth of drift behind a reassuring "11 skipped". The
+classification now keys on `SKIP:` / `\bskipped\b` **and** the absence of `FAIL`, `FAILED`,
+`Traceback` or `error:`. Nothing in this directory actually skips on macOS; it fails.
+
+### Real drift, caused by this branch or by a later branch commit — fixed
 
 | Test | Why it failed | Fix |
 |---|---|---|
 | `check-pool-low.py` | Pinned region C's margin as the one-liner `… ? 0 : margin`. Commit `b6e9403` replaced it with a three-branch rule so a run yields its margin when the margin would starve region C below 160 MB. | The test now pins all three branches, `minUseful = 160 << 20`, and the grain rounding. |
 | `check-pool-startup-budget.py` | Same assertion, same cause. | Same fix. |
+| `check-pool-split.py` | Sliced the source on markers that `ml1263` deleted, then `swift.index()` raised `ValueError: substring not found`. It also pinned `… && windowHeld && !pairOff`, but `ml1263` deliberately dropped the `windowHeld` gate after an unwindowed run first-fit a shrunk pool into the hole that swallows `0x140000000` (BAD POOL, Wine never started). | Re-pinned to the current invariant, now asserting the gate's **absence** plus the reason it went (`ml1263:` log line), the above-window `run.base >= exeWinBase + exeWinSize` filter, the `128 << 20` / `64 << 20` region floors, and that the first-fit plugs live in the take block. |
 | `check-aux-iat-heal.py` | Pinned `timeGetTime`'s first `BL` at RVA `0x2574c`. `0001-arm64ec-import-thunk-hotpatch-prologues.patch` gave that function a 3-instruction hotpatch prologue, moving its body and both `BL`s by `0x18`. | Re-derived: prologue at `0x25740`, the existing `udf #0xc1bd` ec marker at `0x2573c`, `BL`s at `0x25764` and `0x2576c`, call sites shifted to match. The other three fixture blocks (import stub, continuation, ntdll fast-forward) still hold — only the `.text` offset moved. |
+| `check-hw-registry.py` | Pinned the pre-`ml1303` brand path: three `memcpy(&Res, Data.ProductName …)` calls with `+ 16` / `+ 32`. `b393e17` replaced all of it with one `GetBrandString(CPU)` accessor so a coherent x86 brand can override the host ARM core name (leaves 0/1 announce GenuineIntel/Skylake, so "Apple Avalanche (M2 Max)" describes a processor that cannot exist). | Pins the new invariant instead: all three brand leaves read `GetBrandString(CPU)`, leaves 3/4 offset by 16/32 with the matching `strlen(Name) - N` clamp, the override falls back to `PerCPUData[CPU].ProductName`, and the `ml980` `CurrentCPUIndex()` bound is intact. |
+| `check-wcp-component-env.py` | Located the export with `body.find("WCPComponentsModel.shared.launchEnvironment")`. `051835e` moved the read to `WCPLaunchEnvironmentStore`, because `applyEnvironment()` runs on the launch worker and the model is `@MainActor`. | Accepts either accessor, so it keeps guarding the **order** (export before `configureLaunch`'s Dock early return) rather than the name of the store. |
+| `check-frontend.py` | Its standalone Swift harness stubs every dependency of the code it extracts, and it never learned about `WCPLaunchEnvironmentStore`, so the harness did not compile: `cannot find 'WCPLaunchEnvironmentStore' in scope`. | Added the stub. The test then reported `FAIL` with no failing assertion, which is how this was found — the harness failure path appends to `failures` without printing a `FAIL:` line. |
+| `check-dock-installers.py` | `resolve()` returns the caller's casing on a case-insensitive volume (the `fileExists` branch) and the on-disk casing on Linux (`contentsOfDirectory` branch). The test asserted `== "Tool.EXE"`, so it could only pass on a case-sensitive filesystem. | Compares case-insensitively — the invariant is that the path resolves, not which casing the platform's first branch returns. |
 
-That third one is the interesting result: it is a *test* that the hotpatch change invalidated,
-not a product defect. Nothing about the aux-IAT heal itself is wrong. But it does confirm the
-hotpatch prologue is now emitted everywhere on ARM64EC, which is what `0001` intends.
+Seven of those eight are the same pattern: a branch commit improved the product, and a
+test that pinned the old shape failed loudly instead of silently passing. That is the right
+outcome, and nothing runs these automatically, which is why they accumulated.
 
 ### Environmental, not this branch
 
-Nineteen of the 22 fail for reasons unrelated to any commit here:
+The remaining 24 fail before reaching any assertion of ours:
 
-- **Linux host tests.** `check-aux-iat-heal` (and `check-guest-ctx`) compile a harness that
-  calls `process_vm_readv`, `memfd_create` and `MAP_FIXED_NOREPLACE`. None exist on macOS, so
-  these cannot pass here and are not in CI. `check-sc-ipc-*` and `check-sc-render-*` pass
-  GNU `--64` to `clang`. Six tests.
-- **Apple toolchain drift.** `check-gog-galaxy` fails on `-static-stdlib is no longer
-  supported for Apple platforms`.
-- **SDK header drift in snippet compiles.** `check-band-census` (typedef redefinition),
-  `check-bg-qos` (`QOS_CLASS_USER_INTERACTIVE` redefinition), `check-native-unaligned`
-  (typedef redefinition), `check-guest-ctx` (`MAP_FIXED_NOREPLACE`), `check-desktop-mode`
-  (undeclared `madeira_japanese_*`), `check-monitor-cadence` (arity change). These fail on
-  this Mac's SDK/compiler, not on the code under test.
+- **Linux-only host tests.** They compile harnesses that call `process_vm_readv`,
+  `memfd_create`, `MAP_FIXED_NOREPLACE`, or pass `--64` to clang: `check-aux-iat-heal`,
+  `check-guest-ctx`, `check-sc-ipc-rebind`, `check-sc-ipc-split`, `check-sc-render-handler`,
+  `check-sc-render-loop`, `check-sc-runstate`, `check-sc-ui-close`. Eight tests, none in CI.
+- **Apple toolchain drift.** `-static-stdlib` is rejected for Apple platforms by the Xcode 27
+  toolchain (`check-gog-galaxy`, now fixed by dropping the flag — a self-contained temp binary
+  does not need a static stdlib).
+- **SDK header and snippet compiles.** `check-band-census`, `check-bg-qos`, `check-swap-coverage`,
+  `check-native-unaligned` (typedef redefinition), `check-desktop-mode` (undeclared
+  `madeira_japanese_*`), `check-monitor-cadence` (arity change), `check-execreq-leave`,
+  `check-guest-instruction`, `check-tls-jit-sync`, `check-wg-parser`,
+  `check-veh-registration-probe`, `check-vcruntime`, `check-vulkan-static`
+  (`vulkan/vulkan.h` absent), `check-depot-write-failures` (ASan swiftc build).
+  These fail on this Mac's SDK/compiler, not on the code under test.
+- **`check-dock-components`'s zlib modulemap.** It declared
+  `module zlib [system] { header "/usr/include/zlib.h" … }`; the SDK already ships a `zlib`
+  module, so this is a hard "redefinition of module 'zlib'", and `/usr/include/zlib.h` does
+  not exist on an Apple Silicon macOS anyway. Dropped the local modulemap and stubbed the
+  three `WineProcessBridge` C entry points the harness cannot link.
 - **ASan options.** `check-itch-7z` reports all 275 damaged archives "crashed" because
   `detect_leaks` is unsupported by this platform's ASan, which the harness treats as a crash.
 
-None of the nineteen is a behaviour regression. They mean the host suite is not a reliable
-gate on macOS: only the eleven CI tests plus the source-pinning tests that do not compile C
-are meaningful here. The three real ones above are the only drift the sweep found, and the
-two pool tests would not have caught their own staleness — they failed loudly, which is the
-right outcome, but nothing runs them automatically.
+None of the 24 is a behaviour regression. They mean the host suite is not a reliable gate on
+macOS: only the eleven CI tests plus the source-pinning tests that do not compile C are
+meaningful here. The eight real ones above are the drift the sweep found, and the lesson worth
+keeping is the measurement one — a triage that greps for `skip` in a failure message will
+report fewer failures than there are.
+

@@ -73,7 +73,12 @@ apply_env = re.search(r"func applyEnvironment\(\) \{(.*?)\n    \}\n",
                       library, re.S)
 check(apply_env is not None, "Library declares applyEnvironment")
 body = apply_env.group(1)
-export_at = body.find("WCPComponentsModel.shared.launchEnvironment")
+# The environment reaches the launch through the worker-safe snapshot store, not
+# through the model: applyEnvironment() runs on the launch worker and the model is
+# @MainActor, so reading it there was a data race (051835e). Either accessor is
+# accepted so this keeps guarding the ORDER, not the name.
+export_at = body.find("WCPLaunchEnvironmentStore.shared.entries")
+if export_at < 0: export_at = body.find("WCPComponentsModel.shared.launchEnvironment")
 # The STATEMENT, not the mention: this comment names configureLaunch() and that
 # mention sits above the export, so a plain find() would compare the wrong pair
 # and pass a broken order.
