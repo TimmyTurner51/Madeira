@@ -5742,7 +5742,16 @@ struct LibraryHUD: View {
                 // An edge swipe is the menu's second way in, for after the floating button
                 // above has faded (ml1312). Above the game surface, so it is added here
                 // rather than in the game view; absent while the menu is already open.
-                if !model.startingScreen && !model.menu && edgeMenu {
+                //
+                // ml1217: present on the starting screen too. It used to be gated on
+                // !startingScreen, which left the launch bubble as the one state with no
+                // way into the menu at all: the floating button is hidden there, and the
+                // bubble's own "Show game view" only appears once launchSlow trips at 30s.
+                // So for the first half-minute of a slow launch the only control was
+                // "Close session" -- no menu, no way to the window behind the bubble.
+                // The whole HUD only exists while a session does, so this cannot leak into
+                // the library's own screens.
+                if !model.menu && edgeMenu {
                     LibraryEdgeMenu(viewport: geo.size)
                 }
                 if model.menu {
@@ -6116,6 +6125,27 @@ struct LibraryHUD: View {
                 Text("Mouse & pointer").font(.headline)
                 LibraryPointerSettings()
                 Divider()
+                // ml1217: what the launch bubble showed, once it is gone.
+                //
+                // The bubble carries the live log, and dismissing it sets
+                // launchLogs = false and launching = false, so nothing in the UI
+                // could bring that back: the HUD draws LibraryLiveLogs only while a
+                // session is running AND liveLogs is on, and liveLogs was only ever
+                // set from the entry at session start. A player who wanted to see
+                // what the session was doing had to quit and start again.
+                //
+                // Toggling it here is the same switch the bubble uses, so the log
+                // is live (not the frozen launch copy) and LogStore's display feed
+                // is turned on with it.
+                Toggle("Live logs", isOn: Binding(
+                    get: { model.liveLogs },
+                    set: { on in
+                        model.liveLogs = on
+                        LogStore.shared.setDisplayActive(on)
+                        fputs("[session-log] visible=\(on ? 1 : 0) from=menu\n", stderr)
+                    }))
+                Text("The session's log, over the game. The launching screen shows the same one until it closes.")
+                    .font(.caption).foregroundStyle(.secondary)
                 Toggle("Performance overlay", isOn: $model.performance)
                 if model.performance {
                     ForEach(OverlayStyle.fields, id: \.self) { field in
