@@ -4756,3 +4756,117 @@ Three cheap hypotheses, all measured and all false. Recorded so they are not re-
    lookups; the header only ever appears as `obj[+0x10]`, consulted by `lookup`.
    Whatever produces it is upstream of the five reads, so the hook belongs on
    `lookup`, not on the open.
+
+## The `-99` gate, and why `Fanatec.Devices.bin` may be the wrong file
+
+This is the most consequential thing found so far, because it puts a *validation*
+step between the open and every directory read — and that step was invisible in
+the earlier picture.
+
+### There is a signature parse, and it is what `-99` means
+
+`f1` does not open the container and start reading directories. It maps the file
+and parses it first:
+
+```
+0x53cbee6  lea  rcx, [rbp+0x970]   ; the file object
+0x53cbeed  call 0x1454ff964        ; -> rax = size   (obj[0x20] - obj[0x850])
+0x53cbef5  lea  rcx, [rbp+0x970]
+0x53cbefc  call 0x1454fefe4        ; -> rax = buffer (obj[0x850] + obj[0x18])
+0x53cbf01  xor  r9d, r9d           ; out parameter = NULL
+0x53cbf04  mov  r8, rbx            ; size
+0x53cbf07  mov  rdx, rax           ; buffer
+0x53cbf0a  lea  rcx, [rbp+0x360]   ; the container object
+0x53cbf11  call 0x1455103ac        ; parse(obj, buf, size, NULL)
+0x53cbf16  test al, al
+0x53cbf18  jne  0x1453cbf28        ; success -> the directory reads
+0x53cbf1a  mov  edx, 0xffffff9d    ; -99
+0x53cbf23  call 0x1454f4818        ; throw
+```
+
+So `-99` is this parse rejecting the file. It happens **before** directory 2, 4,
+0, 3 or 1 is ever consulted, which is why a failed parse is indistinguishable
+from "the container is empty" in every log taken so far.
+
+### What the parse actually checks
+
+`0x1455103ac`, decompiled from the bytes:
+
+```c
+if (!buf || size < 0x28) return false;
+m = buf + size - 0x20;
+for (i = 0; i < 0x2000 && (size - i) > 0x28; i++, m--)
+    if (m[-8] == ~((m[+8] * m[0]) ^ m[+0x10]))
+        goto found;
+return false;
+
+found:
+    length = (m - 8) - m[+8];
+    offset = m[+8];
+    decode(obj, offset, length, out);   /* 0x1454fb85c */
+```
+
+and the decoder refuses two inputs outright:
+
+```
+0x54fb894  test rdx, rdx        ; length == 0  -> fail
+0x54fb89d  cmp  r8, 0x59        ; offset < 0x59 -> fail
+```
+
+The shape is coherent: `m[+8]` is a small offset to a 0x40-byte payload header,
+the payload runs forward from there to the marker, and `m[-8]` is a checksum over
+the marker's own fields. The marker's `m[+0x10]` is a **build-independent
+constant, `0xfe273a55909090c4`**, which is why the same relation works on every
+container regardless of build.
+
+### What the two containers we have actually contain
+
+`tools/fh6-container-check.py` reproduces the scan exactly. On both the local
+Nov‑3 file and the device's Sep‑28 file:
+
+| | local Nov‑3 | device Sep‑28 |
+|---|---|---|
+| size | 11,389,071 | 11,365,102 |
+| marker found | yes, `0xadc7f7` | yes, `0xad6a56` |
+| distance from end | 120 bytes | 120 bytes |
+| `m[+0x10]` | `0xfe273a55909090c4` | `0xfe273a55909090c4` |
+| `m[0]` | `0x5b4f017370785d8b` | `0x113ad48adaef235b` |
+| `m[+8]` | `0xadc7ef` | `0xad6a4e` |
+| computed length | **0** | **0** |
+
+Exactly one marker exists per file — a whole-file scan confirms it — and it sits
+at a fixed 120 bytes from the end with a build-constant field. That is a designed
+sentinel, not a chance hit in ciphertext.
+
+But `m[+8]` equals `m-8` **in both files**, so `length = 0`, and the decoder
+rejects a zero length. The files therefore encode an **empty payload**: a valid
+container shell with nothing in it.
+
+### The lead this produces
+
+`f1` only builds its second candidate path if the *first* one fails to open:
+
+```
+0x53cb60e  call obj.open(path1)     ; <exe dir>\Fanatec.Devices.bin
+0x53cb613  test rax, rax
+0x53cb616  jne  0x1453cb6ca         ; opened -> never builds path2
+```
+
+`path2` is built into the `.bss` buffer at `image+0xab886c0`, which is **all zero
+in the file** — so that path only exists at runtime and has never been read. If
+`Fanatec.Devices.bin` is a decoy that opens successfully, `f1` commits to it, the
+parse yields an empty table, and the real container is never looked for.
+
+That makes one experiment decisive and cheap, and it needs no new binary:
+
+> **Rename `Fanatec.Devices.bin` beside the device's `forzahorizon6.exe` and
+> relaunch.** If the empty-shell hypothesis is right, `f1` takes the "path1 open
+> failed" branch, builds `path2`, and the behaviour changes — either the game
+> gets further, or the log shows the second path. Both outcomes are informative;
+> neither requires instrumenting anything first.
+
+This is ordinary debugging of which file the game reads. It does not touch how the
+protector decides anything, so it stays well inside the scope boundary.
+
+If the rename changes nothing, the next step is the hook this map points at:
+`0x1455103ac`'s return value, and `lookup` at `0x5510334`, both logged once.

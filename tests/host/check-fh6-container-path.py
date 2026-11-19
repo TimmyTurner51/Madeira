@@ -205,3 +205,39 @@ if FAILS:
     print(f"{len(FAILS)} failure(s)")
     sys.exit(1)
 print("the object is a stack local; the five reads are dirs 2, 4, 0, 3, 1")
+
+
+# --- the signature gate that runs BEFORE any directory read ------------------
+# f1 maps the file, then parses it, and a failed parse throws -99:
+#   0x53cbeed  call 0x1454ff964   ; size
+#   0x53cbefc  call 0x1454fefe4   ; buffer
+#   0x53cbf11  call 0x1455103ac   ; parse(obj, buf, size, NULL)
+#   0x53cbf18  jne  ok
+#   0x53cbf1a  mov  edx, 0xffffff9d   ; -99, then throw
+# The parse finds a trailing marker by scanning back from buf+size-0x20 for up to
+# 0x2000 bytes and testing  m[-8] == ~((m[+8] * m[0]) ^ m[+0x10]).
+P = 0x55103AC
+check(pe.read(0x53CBEED, 1) == b"\xe8" and pe.read(0x53CBEFC, 1) == b"\xe8",
+      "f1 asks the container for its size and buffer before parsing")
+check(pe.read(0x53CBF11, 5)[:1] == b"\xe8", "f1 calls the parser at 0x55103ac")
+check(pe.read(0x53CBF1A, 5) == b"\xba\x9d\xff\xff\xff", "a failed parse throws -99 (0xffffff9d)")
+check(pe.read(0x55103DC, 6) == b"\x49\x83\xf8\x28\x72\x41", "the parser rejects size < 0x28")
+check(pe.read(0x55103E2, 4) == b"\x49\x8d\x48\xe0", "the scan starts at buf + size - 0x20")
+check(pe.read(0x55103E6, 6) == b"\x41\xb9\x00\x20\x00\x00", "the scan is bounded at 0x2000 bytes")
+check(pe.read(0x5510402, 4) == b"\x48\x8b\x41\x08", "it loads m[+8]")
+check(pe.read(0x551040A, 3) == b"\x48\x0f\xaf\x01"[:3], "it multiplies m[+8] by m[0]")
+check(pe.read(0x551040E, 3) == b"\x48\xf7\xd0", "then complements")
+check(pe.read(0x5510411, 4) == b"\x48\x33\x41\x10", "then xors m[+0x10]")
+check(pe.read(0x5510415, 3) == b"\x48\x3b\x06", "and compares against m[-8]")
+check(pe.read(0x551041A, 3) == b"\x48\xff\xc9", "a miss steps the candidate down one byte")
+check(pe.read(0x5510459, 4) == b"\x48\x2b\x7e\x10", "length = (m-8) - m[+8]")
+check(pe.read(0x5510469, 4) == b"\x4c\x8b\x46\x10", "offset = m[+8]")
+# the decoder, and the two inputs it refuses
+check(pe.read(0x54FB894, 7)[:3] == b"\x48\x85\xd2", "the decoder rejects a zero length outright")
+check(pe.read(0x54FB89D, 4) == b"\x49\x83\xf8\x59", "and rejects an offset below 0x59")
+
+print()
+if FAILS:
+    print(f"{len(FAILS)} failure(s)")
+    sys.exit(1)
+print("the signature gate is pinned: marker relation, scan window, length, offset")
