@@ -3105,6 +3105,110 @@ the `#UD` we have. That makes "does our protect succeed at these addresses" the
 sharpest remaining device question, and it is answerable by logging the return value
 at `0x53cafd0` rather than by inferring from the fault.
 
+### The byte budget closes exactly, and the key is derived through a dispatch
+
+Three independent places in the code now agree on the same layout, to the byte:
+
+```
+the allocation   0x1454f9cf9  lea rax,[rdi-0x10]    out    = ct_len - 0x18
+the shim         0x596e3e8    add rdx,0x10           cipher skips 0x10 in
+the nonce        0x54f9d75    add r14,rdi            reads the LAST 8 bytes
+```
+
+with `ct_len = file_len - 0x40`. So the container is
+
+```
+[0x40 header][0x10 skipped prefix][ file_len-0x58 payload ][8 nonce]
+```
+
+and `0x40 + 0x10 + (file_len-0x58) + 8 == file_len` holds for every length. That is
+the first time the accounting has closed with no leftover, and it retires the earlier
+"0x18 inner prefix" reading: the 0x18 is 0x10 of skipped input plus 8 of nonce, both
+consumed, neither emitted.
+
+**The nonce is the last 8 bytes of the file.** Every decryption attempt in this
+session fed a zero nonce, so every one of them was testing the wrong schedule
+regardless of which key it guessed.
+
+**The containers carry a 16-byte constant trailer.** Both installed files -- which
+differ in length by 24 KB and share *no* common prefix at all (0 identical leading
+bytes) -- end in the identical 16 bytes:
+
+```
+32 32 3c 33 ed c5 a8 03   cd cd c3 cc 12 3a 57 fc
+```
+
+occurring exactly once in each file and always flush with the end. Ciphertext cannot
+be identical across two independently-keyed files, so these bytes are structure: the
+last 8 are the nonce slot, and the 8 before them close the payload. A constant IV is
+why the same 8 bytes appear in both.
+
+**The key used for the stream is not `hdr[0x20:0x40]`.** `0x1459704e0` derives a fresh
+0x20-byte key first, at `0x5970544`, and that call is a **function-pointer dispatch**:
+
+```
+0x5970010  mov rax, [rip+0x369f2b1]   ; -> rva 0x900f2c8   (.data)
+0x5970017  jmp [rax]                  ; [0x900f2c8] = 0x900f3c0
+                                      ; [0x900f3c0] = 0x597be10  <- the derive body
+0x5970020  ... call [rax+8]           ; the second slot, 0x597bfd0
+```
+
+Reading `0x597be10` shows the shape plainly: 8 salt bytes read one at a time, 32
+bytes pulled from a Salsa20 block output already in hand, zero-padded to a 16-byte
+input, then an HSalsa20-shaped core. Integer add/rotate/xor throughout.
+
+This single fact explains **every** failed decryption attempt so far: they all treated
+`hdr[0x20:0x40]` as the stream key, and it is only the *input* to a derivation. It does
+not reopen the "the cipher cannot vary by platform" conclusion -- there is a dispatch,
+but all twelve vtable slots are integer code.
+
+### The `init-exit` flag carries no information at all
+
+rva `0xab88148`, the byte the device log reports as `init-exit flag=01`, is written by
+exactly two instructions in the whole image:
+
+```
+0x53cb01b  mov [rip+0x57bd126], r13b   ; r13 was zeroed at 0x53cae09  -> stores 0
+0x53cd150  mov [rip+0x57baff1], r15b   ; -> stores r15b
+```
+
+and `r15d` is re-set to 1 four instructions earlier, inside the same teardown block:
+
+```
+0x53cd05b  mov  ecx, 0x5a
+0x53cd080  lea  r15d, [rcx - 0x59]     ; 0x5a - 0x59 == 1, unconditionally
+```
+
+So the store at `0x53cd150` writes 1 every time the teardown block is reached, and
+the teardown block is straight-line into the epilogue. `flag=01` therefore means only
+"the initialiser got to its teardown" -- which every path except the one-shot guard
+does. It distinguishes nothing, so it should not be collected again.
+
+Note also what the teardown *does*: `0x53cd0c3` calls `0x1455102a4` on the container
+object and `0x53cd0d0` calls `0x1454fea3c` on the file object, then frees four buffers.
+That is a real destructor, and it runs on success and failure alike, which is why it
+cannot be used as a verdict.
+
+### `.text` is the only section the decrypt filter selects
+
+Applying the documented `0x60000020` (`CNT_CODE|MEM_EXECUTE|MEM_READ`) filter to the
+real section table returns exactly one section:
+
+| section | size | characteristics |
+|---|---|---|
+| **.text** | **104,443,392** | **0x60000020** <-- selected |
+| .rdata | 45,561,344 | 0x40000040 |
+| .data | 30,342,824 | 0xc0000040 |
+| .pdata | 4,977,664 | 0x40000040 |
+| .detourc / .detourd / _RDATA / .xbld / .rsrc / .reloc | small | 0x40000040 / 0xc2000040 / 0x42000040 |
+
+So the "code sections" the initialiser enumerates is just `.text`. That is 104 MB
+against an 11 MB container, which confirms the container cannot be carrying a
+whole-section ciphertext: it carries the repair data for the 979 `EA E9` stubs, and
+`.text` is where those live. `tests/host/check-fh6-container-budget.py` pins the
+budget, the constant trailer, the section filter, the two flag writers and the
+dispatch chain.
+
 ### The body's first 0x18 bytes are PARAMETERS, not plaintext, and the IV is at the file tail
 
 Reading `0x1454f9ca4` settles the container's shape by instruction rather than by
