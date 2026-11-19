@@ -4604,3 +4604,96 @@ header empty, or does the header decode at all?** `obj[+0x10]` and the 0x308-byt
 header are the two things to print at runtime. If `obj[+0x10]` is null or the
 counts are zero, the container did not decrypt, and the cipher — not the `#UD`
 repair table — is where this starts.
+
+## The local Steam install: complete, and still not a stand-in for the phone
+
+The download finished. `appmanifest_2483190.acf` now reports `StateFlags 4`,
+`BytesDownloaded = BytesToDownload = 152,920,463,024`, `SizeOnDisk
+170,549,508,575`, buildid `26422872`, with depots installed. The whole game is on
+this Mac at `M:\SteamLibrary\steamapps\common\ForzaHorizon6`, and it can be
+addressed from the CrossOver Steam bottle.
+
+That answers the question this document left open, but the answer is not "so we
+can test boot here". Two things came out of it, and both are worth recording.
+
+### It is a different build from the one the phone runs
+
+| | device (`Reference/`) | local Steam install |
+|---|---|---|
+| `TimeDateStamp` | 2026-09-28 (`0x6aba8552`) | 2026-11-03 (`0x6aea6132`) |
+| file size | 184,038,360 | 184,268,248 |
+| `SizeOfImage` | `0xb3c0000` | `0xb3fd000` |
+| entry point | `0x5a66394` | `0x5a7bfb0` |
+| `Fanatec.Devices.bin` | — (not in `Reference/`) | 11,389,071 bytes |
+
+`SizeOfImage == 0xb3c0000` is not a guess: the Madeira log maps the image as
+`0x140000000+0xb3c0000`. So the phone runs the **September build**, which is the
+one in `Reference/`, and every RVA in this document — `0x537099c`, `f1` at
+`0x53cadac`, the `.data` context block at `0xab88000`, the six entry paths — is
+correct *for the phone*. They are not correct for the local install.
+
+`tests/host/check-fh6-container-path.py` now asserts both the `SizeOfImage` and
+the timestamp, so if `Reference/` is ever replaced with the newer exe the suite
+says "this is not the build the device runs" instead of quietly describing the
+wrong binary.
+
+### The protection scheme is stable across builds; only the key changes
+
+The parts that describe *how* the container is found and read are byte-identical
+in both builds, which is much stronger than a single-build observation:
+
+* **`lookup` is the same code.** The 0x80-byte body at `0x550f934` (Reference)
+  and `0x55257e4` (Local) matches byte for byte apart from relocations. So the
+  `0x18`-byte descriptor stride, the 32-directory bound and the `+0x308` payload
+  base are properties of the protector, not of one build.
+* **The `exe directory + Fanatec.Devices.bin` path builder is the same code.**
+  `gs:[0x30]` → `[PEB+0x60]`, the cached wide buffer, `mov edx, 0x5c` (the `\` to
+  search for) and `mov word [rax+2], si` (truncate, keep the separator) appear at
+  `0x53e1652` and `0x53f7502` with only the displacements differing.
+* **The cipher stays the same shape, and only `KEY` is per-build.** Under the
+  recovered model — `keystream[0] = ((len ^ KEY) * MULT)`, `keystream[n+1] =
+  keystream[n] * MULT` — the *Reference* `KEY` decrypts 3.1% of the newer build's
+  `0xea`-headed function bodies into decodable x86-64, while a candidate key
+  solved for that build from its own ciphertext reaches 72.4% and reproduces
+  Reference's common prologues (`48 89 5c 24 08 48 89 74`). `MULT` is unchanged.
+
+This is exactly consistent with `KEY` being supplied by the container: the key is
+per-build, so it has to come from data, and the container is the only data source.
+
+It also means a build/container mismatch is a real failure mode in its own right —
+an older exe next to a newer `Fanatec.Devices.bin` would open the file, fail to
+produce a usable header, and land in the same silent "directory count is zero"
+path. That is worth ruling out on the device by hashing its exe, not by assuming.
+
+### Running it under CrossOver does not reach the protector
+
+Launching the local exe under the bottle's Wine (`CX_BOTTLE=Steam`,
+`.../CrossOver/bin/wine`, path `M:\SteamLibrary\...\forzahorizon6.exe`) does not
+reproduce the phone's `0xc000001d` at the protected call. It dies earlier and
+elsewhere:
+
+```
+wine: Unhandled page fault on write access to 0000000000000009
+      at address 000000014253494F (thread 09d8), starting debugger...
+```
+
+That address is `image+0x253494f`, and the instruction is
+
+```
+0x2534946  call qword ptr [rip+0x3e9079c]     ; IAT slot 0x63c50e8
+0x253494c  mov  rsi, rax
+0x253494f  mov  qword ptr [rax + 8], r15      ; FAULT: rax == 1
+```
+
+The slot resolves through `CONCRT140.dll`. Forcing the app-local C++ runtime with
+`WINEDLLOVERRIDES=concrt140=n;msvcp140=n;vcruntime140=n;vcruntime140_1=n` moves
+the faulting value from `0x1` to `0x11` but not the site, so the game is dereferencing
+a return that neither the builtin nor the shipped runtime provides. This is a
+CrossOver/CRT-level failure that happens **before** the protector is reached, so a
+local run cannot currently answer the one question that would make it useful —
+whether the protected call decrypts outside FEX.
+
+Conclusion for the plan: the local install is genuinely useful for **static**
+work — it supplied the second build that falsified "one key fits all", and it is
+where a build/container cross-check belongs — but it is not a boot target, and it
+should not be treated as evidence about the phone.

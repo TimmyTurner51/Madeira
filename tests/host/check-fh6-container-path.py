@@ -51,7 +51,10 @@ class PE:
         nsec = struct.unpack_from("<H", self.d, pe + 6)[0]
         optsz = struct.unpack_from("<H", self.d, pe + 20)[0]
         opt = pe + 24
+        self.opt = opt
+        self.time_date = struct.unpack_from("<I", self.d, pe + 8)[0]
         self.image_base = struct.unpack_from("<Q", self.d, opt + 24)[0]
+        self.size_of_image = struct.unpack_from("<I", self.d, opt + 56)[0]
         self.secs = []
         for i in range(nsec):
             off = opt + optsz + i * 40
@@ -79,6 +82,20 @@ class PE:
 
 pe = PE(IMAGE)
 check(pe.image_base == BASE, f"image base is {BASE:#x}")
+
+# --- build identity ----------------------------------------------------------
+# Everything below is specific to ONE build of the game, so say which one. The
+# device runs this build: the Madeira log maps the image as
+# `0x140000000+0xb3c0000`, and this image's SizeOfImage is 0xb3c0000.
+#
+# Steam now serves a newer build (SizeOfImage 0xb3fd000, 2026-11-03). Its RVAs,
+# its protected-function set and its per-build cipher key are all different, so
+# dropping that exe in here must fail loudly instead of producing confusing
+# results about the wrong binary.
+check(pe.size_of_image == 0xB3C0000,
+      f"this is the build the device runs (SizeOfImage {pe.size_of_image:#x} == 0xb3c0000)")
+check(pe.time_date == 0x6ABA8552,
+      f"its TimeDateStamp is 2026-09-28 ({pe.time_date:#010x})")
 
 
 def rip(site, insn_len):
