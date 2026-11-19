@@ -2884,3 +2884,42 @@ process dies in the loader — not at `0x537099c`. CrossOver is installed
 (`/Applications/CrossOver GPTK4.app`, x86_64 under Rosetta) and `wine --version` works,
 so this becomes viable the moment the full FH6 install is present; the exe alone is not
 enough. Worth knowing before anyone spends a session on it again.
+
+### 6. The initialiser path makes no imported API call at all
+
+A byte scan of every `E8` in `0x53cadac..0x53d2000` finds **0** calls into the IAT
+thunk region (`rva < 0x10000`) and 498 into the image. So this whole path — the
+constructor, the object it builds, the map initialiser — is pure in-image C++ (statically
+linked STL); it calls no imported API. That rules it out as the unpacker and rules out
+it waiting on one: there is no `CreateThread`, no `WaitForSingleObject`, no
+`VirtualAlloc` here to observe.
+
+(Use this scan, not linear disassembly. Capstone started at `.text+0` desyncs on padding
+well before this region and then silently reports "0 references" for globals the code
+demonstrably writes — it missed `0x53cb0b9` on the first attempt. `tools/pe/xrefs.py`
+matches the encodings instead, and `tests/host/check-fh6-refs.py` pins the results.)
+
+The 16 MB + 64 KB arena size is not a literal in `.text` either (`0x1004000` as imm32:
+0 hits), so it is computed; searching for it will not find the requester.
+
+### 7. Who touches the redirect maps — a short list for the next breakpoint
+
+`0xab885c0` (the map the `EA` arm would look up) has 6 references in the image:
+
+```
+0x53cb115  mov [rip+…], rax   WRITE   the initialiser assigning the new map
+0x53cccfa  mov rcx, [rip+…]   read
+0x53d9ed0  mov r9,  [rip+…]   read    \ the 0x53d9e.. - 0x53da5 exception arms
+0x53d9f20  mov rcx, [rip+…]   read    / (the #UD/#BP dispatch ml1286 mapped)
+0x53da566  mov r8,  [rip+…]   read
+0x53da5b6  mov rcx, [rip+…]   read
+```
+
+`0xab885b8` likewise has 6, and the **only writes** in either global are the two
+initialiser assignments (`0x53cb115`, `0x53cb0b9`). Everything else is a read.
+
+That is the useful part: publication is **a method call on the map object** (the object
+pointer handed to an insert), not a store to the global. So a probe that watches these
+globals for writes will never see the publisher, and will keep concluding "nothing was
+inserted". The next device probe should break on the map object's insert (the object at
+the address the initialiser stored) rather than on the global.
