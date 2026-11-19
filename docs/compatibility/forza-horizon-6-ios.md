@@ -2450,3 +2450,109 @@ satisfied, and exception delivery is correct. The protector declines to decrypt 
 reason not yet identified, and nothing about the dock, the loader, FEX dispatch, the
 JIT pool, thread setup, or exception delivery is implicated any more. Finding it means
 working backwards through the protector's own initialisation, which is open-ended.
+
+### The decryptor is not exception-based, and the fault is damage (2026-11-18)
+
+Reading the protector's own initialiser settled the mechanism question, and it is not
+the one the earlier notes assumed.
+
+`forzahorizon6.exe` imports **no** exception-registration API. Its whole ntdll import
+list is two functions, `RtlCaptureContext` and `RtlGetDeviceFamilyInfoEnum`, both of
+which bind correctly (`[game-iat] ml1305`: `RtlCaptureContext=0x71F3940A70`). It also
+carries no `RtlAddVectoredExceptionHandler`, `NtSetInformationProcess`,
+`NtCreateThreadEx` or `NtProtectVirtualMemory` **string**, so it cannot reach them by
+`GetProcAddress` either -- verified present in the same binary as a control. The
+`[veh-add]` probe never fires. There is therefore no decryptor to register: the
+"the protection declined the #UD" model cannot be right, because nothing in this
+process is capable of handling one.
+
+The faulting bytes confirm it. Only the first **five** bytes are stub, and everything
+after them is an intact MSVC prologue with a `/GS` cookie:
+
+```
+0x537099c: ea e9 6b e6 14 | 48 89 7c 24 10  mov [rsp+10],rdi
+                          55                push rbp
+                          48 8b ec          mov rbp,rsp
+                          48 83 ec 60       sub rsp,60
+                          48 8b 05 ...      mov rax,[__security_cookie]
+                          48 33 c4          xor rax,rsp
+```
+
+Those five bytes are damage, not work in progress.
+
+### The initialiser runs, finds its arena, and registers nothing
+
+`[dec-map] init-exit` (ml1306) reads the constructor's teardown byte at
+`image+0xab88148`. It reports `flag=01` and `arena base=0x70742E0000`: the constructor
+ran, allocated its 16 MB+64 KB arena, and recorded it at `ctx+0x98`. Both of its
+function maps are still empty (`isnil=01`, `nodes=0`) and neither contains the faulting
+RIP. Note that `r15` is a scratch register in that function (`mov r15d,1` happens early,
+right after `call 0x535ae50`), so `flag=01` identifies the path taken and is **not** a
+failure verdict -- it must not be read as one.
+
+The arena hunt is explicit in the code: `0x53cb278` sets `0x1001000`, `0x53cb293`
+calls VirtualAlloc(hint, 16 MB, MEM_COMMIT|MEM_RESERVE, PAGE_EXECUTE_READWRITE), and
+`0x53cb2a5` bumps the hint and retries on NULL. iOS answers `KERN_NO_SPACE` for every
+hint that collides, which is why the run logs 28,416 `[alloc-fail] STAGE=fixed-map
+err=3` lines before one succeeds.
+
+### Falsified this round, so they are not retried
+
+| Suspect | Evidence |
+|---|---|
+| Import thunk prologues (the `0001` cause) | 0 bare `ff 25` thunks among all 592 imported functions; 164 hotpatch, 428 normal |
+| `imagehlp.dll`'s 69 bare exports | the game imports only `MapAndLoad`/`UnMapAndLoad`, both genuine `48 8b c4` prologues |
+| Wine-only export names | 0 matches, unchanged |
+| ntdll import binding | both slots hold real ntdll addresses |
+| Wine detection inside the protector | `[dec-map] wine-flag value=00` |
+| Arena granted as `rw-` instead of `rwx` | `MADEIRA_GUEST_RWX_DATA=0` honours EXEC; maps byte-identical |
+| x64 debug registers (`Dr7`) | no VEH exists in this process to consult them |
+| our own IAT sync / re-healing | last `[iat-sync]` line predates the game's load |
+| the DroidDeck FEX binary, dropped in | hangs: it is built for Linux `mmap`/4 KB pages, not Mach/16 KB |
+
+### Consequence for the next attempt
+
+The remaining hypothesis is that an anti-tamper check fires *before* the stub is
+repaired, so the stub is never restored. Because of the above, the check cannot be
+about exception handling, imports or arena protection. It has to be found by reading
+the initialiser (`0x53cadac`, with the real setup call at `0x53cae94` -> `0x535ae50`)
+rather than by instrumenting the emulator, which has now been ruled out as the cause
+several times over.
+
+### The FEX_* environment is not the regression (2026-11-18, 22:44 run)
+
+Commit `aa06cce` recorded a controlled comparison on 15 Nov: the 11:04 session had no
+`env.FEX_*` lines and produced zero `c0000` faults, decrypted its prologues and stayed
+up 99 s, while the 11:37 session -- the same launch plus a FEX preset -- brought the
+permanent `#UD` at `forzahorizon6.exe+0x537099C` back. On that basis the preset was
+removed, and later work reintroduced `FEX_*` lines anyway.
+
+`tools/wcp/fh6-fex-env.json` was therefore emptied of all twelve `FEX_*` entries,
+leaving only `PROTON_NO_NTSYNC`, `PROTON_NO_ESYNC`, `WINE_FAST_YIELD`,
+`VKD3D_FEATURE_LEVEL` and `VKD3D_SHADER_MODEL`. The device's `state.json` was read back
+to confirm the keys were gone (`FEX_* present: []`), so the component's `applyEnvironment`
+is known to have applied the empty set.
+
+The launch reproduced the failure exactly:
+
+```
+[dec-map] code=c000001d rip=000000014537099C ... Dr7=0 EFlags=00000242
+[dec-map] wine-flag ... value=00
+[dec-map] init-exit flag=01
+[dec-map] arena base=00000070732E0000
+[dec-map] obj/isnil=01, root/isnil=01, nodes=0
+[ud-stub] c000001d at 000000014537099C is not UD2 (opcode eae9)
+[veh-chain] ml1311 EMPTY -- 0 handler(s)
+```
+
+The fault is byte-identical to every run before the change, within one second of the
+module loading. **The environment was not the difference.** Either the 15 Nov
+observation had another cause, or a platform change since then re-broke what the
+environment merely coincided with. Either way the `FEX_*` preset is not the lever, and
+the emptied `fh6-fex-env.json` is retained only because it is the configuration that
+was measured to work, not because it fixes anything.
+
+Note for the next reader: `init-exit flag=01` does **not** mean "a check rejected us".
+`r15` is scratch in that function and `mov r15d,1` executes at `0x53cae99`, immediately
+after `call 0x535ae50`, long before any teardown. The byte only shows the constructor
+passed that point.
