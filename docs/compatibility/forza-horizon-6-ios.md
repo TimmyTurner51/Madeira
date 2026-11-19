@@ -3146,3 +3146,31 @@ Kill switch: `MADEIRA_NO_TRACE_MBI=1`. The probe is compiled into
 `app/Madeira/libntdll_unix.a` (verified by symbol and format string in
 `tests/host/check-fh6-mbi-probe.py`, so an edited-but-not-rebuilt source fails the
 suite instead of producing a misleadingly silent run).
+
+### Correction: there is no local FH6 install, and there never was
+
+The Steam download on the Seagate volume looks like 149 of 152.9 GB (and
+`du` reports 149 GB), but it holds **no game data**:
+
+- `steamapps/appmanifest_2483190.acf` says `"BytesDownloaded" "0"` — Steam has
+  written nothing, and `StateFlags 2` means it is still downloading.
+- Every file in `steamapps/downloading/2483190/` is a **pre-allocated
+  placeholder**. `forzahorizon6.exe` is 176 MB on disk and the first 4 MB are
+  all zero; the 12 DLLs beside it begin `00 00` instead of `MZ`. Parsing the
+  exe header yields image base 0 and no sections, because it is empty.
+- That is why this harness has to generate stub DLLs at all, and why pointing
+  anything at that directory produces a loader/`dlopen` failure rather than
+  anything about the protector.
+
+So pillar 6 is not "download nearly finished, test the game locally". The
+download has to actually run to completion (Steam has to be started and signed
+in) before any local FH6 file is real. Until then the only usable local artefact
+is `Reference/forzahorizon6.exe`, and the control run has to stub the rest —
+which is what it does.
+
+Also worth recording: `Reference/forzahorizon6.exe` (sha256 `b8c18ec8…`,
+184,038,360 bytes) is **not** the build Steam currently ships for app 2483190
+(the placeholder is allocated for 184,268,248 bytes, i.e. ~230 KB larger). Every
+RVA in this document is specific to the reference build; if the owner's device
+copy and `Reference/` ever diverge, `0x537099c` and the offsets in
+`check-fh6-arena-hunt.py` move with it.
