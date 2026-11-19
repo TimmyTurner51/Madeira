@@ -35,6 +35,7 @@ This check holds the rules the fix depends on, by reading the sources:
 
 Run with python3; no device, SDK or credentials needed.
 """
+import json
 import re
 from pathlib import Path
 
@@ -121,16 +122,27 @@ if readme.exists():
         check(f"{key}={value}" in text,
               f"the reference build documents {key}={value}")
 
-# --- 6. the installed environment actually carries the CPU identity keys ------
-# These are read by the FEX module, so a package that sets them but a component
-# entry that does not leaves the module on its defaults without saying so.
+# --- 6. the installed environment carries no FEX_* preset ---------------------
+# These are read by the FEX module, so a component that set them would leave it on
+# something other than its defaults without saying so. That is exactly what e34deab
+# decided against: the controlled 11:04 / 11:37 comparison found that the session
+# with no env.FEX_* lines produced zero c0000 faults, stayed up 99 s and decrypted
+# its prologues, while the same launch plus a FEX_* preset (including FEX_CPUBRAND,
+# added by b393e17) brought the permanent #UD at forzahorizon6.exe+0x537099C back
+# with bytes unchanged. So the invariant is now the opposite of what it was when
+# ml1303 introduced the brand override: the FH6 preset must stay empty of FEX_*,
+# and a future edit that re-adds a "helpful" default has to fail here.
 preset = json.loads((ROOT / "tools/wcp/fh6-fex-env.json").read_text(encoding="utf-8"))
 preset_env = preset.get("environment", {})
-check(preset_env.get("FEX_CPUBRAND", "").startswith("Intel(R) Core(TM)"),
-      "the FH6 preset presents an x86 brand consistent with the vendor leaves that "
-      "CPUID 0 and 1 already announce", preset_env)
-check("FEX_LOG_CPUID_LEAVES" in preset_env,
-      "the FH6 preset keeps CPUID leaf telemetry on so identity probing is observable",
-      preset_env)
+fex_keys = sorted(k for k in preset_env if k.startswith("FEX_"))
+check(not fex_keys,
+      "the FH6 preset carries no FEX_* keys: FEX runs on its defaults, which is a "
+      "measurement (e34deab), not an oversight", fex_keys or preset_env)
+check(not preset_env.get("FEX_CPUBRAND"),
+      "in particular no FEX_CPUBRAND, even though ml1303 makes it available: the "
+      "preset that carried it is the one that brought the #UD back", preset_env)
+check("e34deab" in json.dumps(preset) or "aa06cce" in json.dumps(preset),
+      "the preset says why it is empty, so the next reader does not fill it in",
+      preset.get("description", "")[:200])
 
 print("\nPASS: a component's environment reaches the launch, under the game's own settings")
