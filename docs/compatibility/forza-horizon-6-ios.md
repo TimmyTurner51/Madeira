@@ -2947,3 +2947,99 @@ Combined with §4, the surviving description is narrower and stranger: **one thr
 allocates the staging arena, ~5.7 MB of it gets written in 32-byte copies, and that same
 thread then calls a stub that was never published.** Do not carry forward the two-thread
 race as an explanation; it is neither measured nor consistent with these tids.
+## 2026-11-19 — the stock-Wine control run (pillar 6), and what it does and does not prove
+
+Until now every measurement came from the iOS stack, so no observation could separate
+"this is how Wine behaves" from "this is how Madeira misbehaves". There is now a control.
+`tools/local/fh6-control.sh` runs the exe under CrossOver 26.3.0rc2 (x86-64 Wine under
+Rosetta, no ARM64EC, no FEX) in one command, and `tools/pe/make-stub-dlls.py` supplies
+the game-local DLLs so the loader can even get as far as the protector.
+
+### The harness, and why it needed building
+
+The exe will not start without the 12 game DLLs it imports, and a Windows PE refuses to
+start with an unresolved import. Generating stand-ins is enough: they export the right
+names and return 0. Two things had to be right or the result is a lie:
+
+- **The copies from the paused Steam download are not usable.** All of them begin
+  `00 00` rather than `MZ` — they are zero-filled placeholders, because the download is
+  at 149 of 152.9 GB. Handing those to Wine made it try to `dlopen` a blank file, hit
+  `wine_dbg_output: debugstr buffer overflow`, and then die on an
+  `EXCEPTION_WINE_ASSERTION` in Wine's own module — a harness artefact that looks
+  nothing like the fault under investigation.
+- **"the stub was never called" must be verified, not assumed.** A GUI-subsystem process
+  has no console, and the first attempt at logging to stderr produced an empty log, which
+  reads exactly like "the game never called any game DLL". The stubs now append to
+  `stublog.txt`, and the mechanism was validated separately with a purpose-built exe that
+  calls `agsInitialize` and `SteamAPI_RestartAppIfNecessary` and produced:
+
+```
+stublog: agsInitialize
+stublog: SteamAPI_RestartAppIfNecessary
+```
+
+So the negative result below is a real negative, not a silent no-op.
+
+### What the protector does on stock x86-64 Wine
+
+```
+NtAllocateVirtualMemory -1 0x14c3c3000 01001000 3000 00000040
+    size 0x1001000 (16 MB + 64 KB), protect 0x40 (PAGE_EXECUTE_READWRITE)
+    GRANTED AT THE FIRST HINT. 0x14c3c3000 = image end 0x14b3c0000 + 0x3000
+NtQueryVirtualMemory (0x140000000, info_class=2)      x2   <- MemoryBasicInformation on itself
+NtMapViewOfSection handle=0xb8 size=af84000 offset=0       <- the exe's own ~184 MB file, read-only
+... ~4 s of silence ...  LdrShutdownProcess ...  exit 157
+```
+
+Then: **not one call into any of the 12 game DLLs.** The process never reaches game code,
+so the protector does not complete here either.
+
+### The honest conclusion about pillar 6
+
+Stock Wine is **not** a working reference for FH6. It does not boot the game, and it does
+not reproduce the iOS fault: it fails quietly with exit code 157 instead of taking the
+`#UD`. Any local CrossOver result therefore does **not** transfer to the iOS decision, and
+"it works on my Mac" is not available as an argument in either direction. That is worth
+knowing before another session spends time on it.
+
+What *does* transfer is the shape of the memory requests, because they are the same code:
+
+| | stock Wine (x86-64, 4 KB pages) | iOS/Madeira (ARM64EC, 16 KB pages) |
+|---|---|---|
+| arena size | `0x1001000`, `protect=0x40` | `0x1001000`, `protect=0x40` |
+| arena hint | `0x14c3c3000` — image end | `0x70512c1000`, `0x6d50fc1000`, `0x70732e3000`, … |
+| outcome | granted on the **first** request | **28,416** consecutive rejections |
+
+Same size, same protection, same code — and the hint is in a completely different part of
+the address space. On Windows the hint is derived from the image; on iOS it lands in the
+`0x6xxx_xxxx_xxxx` / `0x7xxx_xxxx_xxxx` host region, where dyld, CoreAnimation and the JIT
+pool hold mappings at 16 KB granularity, so XNU refuses the fixed map (the ml1190 finding:
+`VM_FLAGS_FIXED` refusal, not a Madeira bookkeeping bug).
+
+### What this does and does not say about ml1101
+
+ml1101 taught `VirtualQuery` not to call `MEM_FREE` an area that `VirtualAlloc` cannot
+return, precisely because a protector that is told "free" and then refused will retry —
+the doc's own note records "4000+ failed page-by-page requests". The control run shows the
+protector asking a *different* question than the one ml1101 answered: it is not walking
+`VirtualQuery` results page by page, it retries the **same 16 MB hint** 28,416 times across
+~1 GB. So the remaining question is narrower than "is MEM_FREE honest":
+
+> why does the hint sit in the host region on iOS at all, when on Windows it is computed
+> from the image end?
+
+`0x14c3c3000` is `image_end + 0x3000`, i.e. **deliberately just past the image**, not an
+allocator's leftover. If the iOS hint were also derived from the image end, the very first
+request would land at a place nothing else occupies. Something earlier in the sequence is
+returning a high address on iOS and the protector is following it. That is the next thing
+to instrument, and it needs the device.
+
+### Reproducing
+
+```
+tools/local/fh6-control.sh          # builds stubs, runs, prints the three steps, cleans up
+tools/local/fh6-control.sh --keep   # leaves the harness dir in the bottle
+```
+
+The script removes its files from the bottle afterwards; a scratch bottle created while
+developing this was deleted, so the bottle list is back to `Steam` only.
