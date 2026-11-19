@@ -73,6 +73,14 @@ prefix link, and the FH6 logs show it taken), while `486d167` measured the bundl
 and `ec51242` measured the component winning. Both push scripts therefore write both copies,
 and a test that matters should read the hash or `rev=` from the log rather than assume.
 
+One PE is left in the same shape as ntdll was, and deliberately so: `apisetschema.dll` is
+mapped by `map_apiset_schema` from `<dll_dir><pe_dir>/apisetschema.dll`
+(`loader_ios.c`), so a `${system32}` link does not reach it either. It was not changed with
+ntdll because nothing in the Forza investigation touches the API-set contract, it is
+architecture-critical (a bad one breaks every DLL load), and there is no measured pain
+behind it — which is the same test that justified ntdll and does not justify this. If a game
+ever needs an apisetschema probe, it is the same ~15-line change plus the machine guard.
+
 
 ## Not replaceable, and why
 
