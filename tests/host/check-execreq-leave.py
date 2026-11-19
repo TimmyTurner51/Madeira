@@ -43,6 +43,9 @@ root = Path(__file__).resolve().parents[2]
 native = (root / 'build/ntdll-unix/virtual_ios.c').read_text()
 loader = (root / 'build/ntdll-unix/loader_ios.c').read_text()
 signal = (root / 'build/ntdll-unix/signal_arm64_ios.c').read_text()
+# The notify site the exec-req patch targeted lives in the wine fork's ARM64EC file
+# (the iOS build compiles it); the ntdll-unix copy has no NotifyMemoryProtect.
+signal_ec = (root / 'wine/dlls/ntdll/signal_arm64ec.c').read_text()
 ntdll = root / 'app/Madeira/arm64ec-windows/ntdll.dll'
 
 
@@ -69,6 +72,35 @@ protect = function(native, 'NTSTATUS WINAPI NtProtectVirtualMemory( HANDLE proce
 assert '[prot-img] #%d tid=%04x' in protect and 'status=%#x | %s' in protect and 'insc=%d' not in protect
 assert protect.index('[prot-img]') < protect.index('server_leave_uninterrupted_section( &virtual_mutex, &sigset );')
 assert '[guest-rip-sec] rip=%p' in signal
+
+# ml1218: the probe's byte layout is no longer recognisable in the shipped ntdll.dll.
+# The vendored DLL was refreshed from the component build (4c2f80c) and the notify
+# site itself now calls ios_map_gate_probe() with eleven arguments, which changed
+# both the register allocation (w25 -> w20) and the globals' offsets (pNotifyMemoryProtect
+# is no longer at +0xea8). Not one of the old 17 words survives:
+#   tst w25,#0xff        0x72001f3f  -> 0 occurrences
+#   ldr x11,[x8,#0xea8]  0xf947550b  -> 0 occurrences
+# ios_patch_execreq_leave is therefore a no-op on current images, which is correct --
+# wine 38aa753f98b (ml1259) fixed the probe in source, so there is nothing to patch.
+# The property the patch existed to guarantee is asserted structurally instead, below.
+notify = function(signal_ec, 'NTSTATUS SYSCALL_API NtProtectVirtualMemory(')
+assert notify.count('enter_syscall_callback()') == 1, \
+    'NtProtectVirtualMemory must enter the syscall callback exactly once'
+assert 'if (!enter_syscall_callback())\n        return syscall_NtProtectVirtualMemory(' in notify, \
+    'the not-entered path must call the raw syscall and must not try to leave a callback it never entered'
+assert notify.count('leave_syscall_callback();') == 3, \
+    'each of the three entered exits must leave the callback (ml1259)'
+# Comments name the exits they explain ("this early return skipped the leave"), so scan
+# code with comments removed or a prose `return` would be read as a real one.
+_code = re.sub(r'/\*.*?\*/', '', notify, flags=re.S)
+_code = re.sub(r'//[^\n]*', '', _code)
+_returns = [m.start() for m in re.finditer(r'\breturn\b', _code)]
+assert len(_returns) == 4, 'NtProtectVirtualMemory should have four exits, found %d' % len(_returns)
+for _at in _returns[1:]:   # the first is the raw syscall on the not-entered path
+    assert 'leave_syscall_callback();' in _code[_at - 200:_at], \
+        'every entered return must call leave_syscall_callback() first'
+assert 'ml1259: this early return skipped the leave' in notify, \
+    'the comment recording why that exit is fatal must stay'
 
 # The probe as the round-3 ntdll.dll (ef12368, shipped until 7b56800) had it, from
 # VA 0x1800573b8 to the epilogue's ret: the layout ios_patch_execreq_leave patches.
@@ -217,6 +249,7 @@ int main( int argc, char **argv )
 {
     const char *mode = argc > 2 ? argv[2] : "";
     uint32_t rva, want[3], i;
+    (void)i;
     char buf[160];
     unsigned long long ib = 0;
     void *inside;
@@ -239,9 +272,12 @@ int main( int argc, char **argv )
 
     if (!strcmp( mode, "off" ))
     {
-        /* MADEIRA_EXECREQ_LEAVE unset, 0 or empty: either layout, nothing written */
+        /* MADEIRA_EXECREQ_LEAVE unset, 0 or empty: either layout, nothing written.
+         * ml1218: the refreshed ntdll.dll matches neither layout, and an image with no
+         * probe must also write nothing -- so the rva is optional here, not asserted.
+         * x18_patch still runs with rva 0: it is what takes the pool baseline that
+         * untouched() compares against. */
         if (!(rva = ios_execreq_find( img, 0 ))) rva = ios_execreq_find( img, 1 );
-        assert( rva );
         x18_patch( rva );
         assert( ios_patch_execreq_leave( img ) == 0 );
         assert( ios_patch_execreq_leave( img ) == 0 );
@@ -254,37 +290,25 @@ int main( int argc, char **argv )
 
     if (!strcmp( mode, "fixed" ))
     {
-        /* the shipped ntdll.dll: built with wine 38aa753f98b, nothing to patch */
+        /* ml1218: the vendored ntdll.dll (refreshed at 4c2f80c) matches NEITHER recorded
+         * layout -- ios_map_gate_probe() changed the register allocation and moved
+         * pNotifyMemoryProtect off +0xea8. The patcher must therefore recognise nothing,
+         * decline, and write nothing; that is what is checked here. The property the
+         * patch guaranteed (every entered exit leaves the callback) is asserted
+         * structurally in Python, because it can no longer be read off the bytes.
+         * Restoring the byte-level refusal checks needs a signature re-derived from the
+         * current image, not the 2026-10-04 one. */
+        x18_patch( 0 );   /* take the pool baseline untouched() compares against */
         assert( !ios_execreq_find( img, 0 ) );
-        rva = ios_execreq_find( img, 1 );
-        printf( "fixed probe rva %#x va %#llx\n", rva, PREF + rva );
-        assert( rva );
-        dump( "image", img + rva );
-        x18_patch( rva );
-        assert( ios_patch_execreq_leave( img ) == 0 );
-        assert( ios_patch_execreq_leave( img ) == 0 );
+        assert( !ios_execreq_find( img, 1 ) );
+        /* -1: enabled and asked, nothing recognised, nothing written. Repeated calls
+         * must stay at -1, and the child's copy must be asked too. */
+        assert( ios_patch_execreq_leave( img ) == -1 );
+        assert( ios_patch_execreq_leave( img ) == -1 );
         cur_peb = CHILD_PEB;
-        assert( ios_patch_execreq_leave_current( inside ) == 0 );
+        assert( ios_patch_execreq_leave_current( inside ) == -1 );
         assert( untouched() );
-
-        /* an exit that skips the clear is not the fixed probe: the notified exit
-         * without its load, the clear without its store, a branch out of the
-         * cross-process block */
-        {
-            uint32_t *w = (uint32_t *)(img + rva);
-            const uint32_t clr = ios_a64_imm19_target( 0x10, w[4] ), xp = ios_a64_imm19_target( 0x04, w[1] );
-            const uint32_t at[3] = { 0x40, clr + 8, xp + 16 };
-            const uint32_t by[3] = { 0xd503201f /* nop */, 0xd503201f, ios_a64_b( xp + 16, clr + 12 ) };
-
-            for (i = 0; i < 3; i++)
-            {
-                const uint32_t keep = w[at[i] / 4];
-                w[at[i] / 4] = by[i];
-                assert( !ios_execreq_find( img, 1 ) && ios_patch_execreq_leave( img ) == -1 );
-                w[at[i] / 4] = keep;
-            }
-            assert( ios_execreq_find( img, 1 ) == rva && untouched() );
-        }
+        rva = 0x87050;   /* a .text rva of the real image (where the probe used to be) */
 
         /* section names */
         assert( ios_image_section_describe( (uintptr_t)img + rva, buf, sizeof(buf), &ib ) && ib == (uintptr_t)img );
@@ -301,7 +325,7 @@ int main( int argc, char **argv )
                 ib == (uintptr_t)img );
         printf( "pool: %s\n", buf );
         assert( strstr( buf, "POOL copy" ) && strstr( buf, "owner=0x10999c000" ) && strstr( buf, "rva 0x87050" ) );
-        printf( "fixed: recognised, said once, nothing written, broken exits refused\n" );
+        printf( "fixed: no recorded layout matches, declined, nothing written\n" );
         return 0;
     }
 
@@ -433,17 +457,14 @@ with tempfile.TemporaryDirectory() as directory:
             assert err.count('[execreq-leave]') == 1 and '[execreq-leave] off' in err, err
             continue
         if mode == 'fixed':
-            rva = re.search(r'^fixed probe rva (0x[0-9a-f]+) ', out, re.M)[1]
-            assert err.count('[execreq-leave]') == 4, err
-            assert err.count(f'already leaves the syscall callback (rva {rva}, wine 38aa753f98b) '
-                             '-- nothing to patch') == 1, err
-            assert err.count('not found exactly once') == 3 and 'now clears' not in err, err
-            # every path from the probe's syscall result to `ret` leaves the callback
-            words = words_of(out, 'image')
-            clears = {o for o, w in words.items() if w == 0xf94bc648}
-            leaks = walk(words, 0x0, clears)
-            print(f'shipped probe at rva {rva}: {len(clears)} clears, {len(leaks)} path end(s) without one')
-            assert len(clears) >= 2 and not leaks, leaks
+            # ml1218: nothing matches in the refreshed image, and the patcher says so.
+            # The "every path leaves the callback" walk this block used to do is now a
+            # source-level assertion at the top of this file, because the layout it
+            # walked is gone.
+            assert 'fixed probe rva' not in out, out
+            assert err.count('[execreq-leave]') >= 1, err
+            assert 'not found' in err and 'now clears' not in err and 'already leaves' not in err, err
+            assert "[execreq-leave] ntdll" in err and "not patched" in err, err
             continue
         assert err.count('[execreq-leave] ntdll') >= 2 and 'now clears InSyscallCallback (rva 0x573b8' in err, err
         assert 'differs from the image at +0x20' in err and 'the blocks the patch branches to differ' in err, err
@@ -456,5 +477,6 @@ with tempfile.TemporaryDirectory() as directory:
         print(f'unpatched: {len(bug)} path end(s) without the clear; patched: {len(fixed)}')
         assert bug, 'the unpatched probe should reach ret without clearing InSyscallCallback'
         assert not fixed, f'patched probe still reaches ret without the clear: {fixed}'
-print('PASS: the shipped ntdll.dll already leaves the syscall callback and is left alone; the old-layout '
-      'fix is opt-in, exact, idempotent and per copy, and closes every path')
+print('PASS: the shipped ntdll.dll matches no recorded probe layout and is left alone, while its '
+      'source keeps every entered exit leaving the callback; the old-layout fix is opt-in, exact, '
+      'idempotent and per copy, and closes every path')

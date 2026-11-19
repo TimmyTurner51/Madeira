@@ -24,6 +24,9 @@ def block(signature):
 
 helpers = '\n'.join(block(s) for s in (
     'private nonisolated static func fetchChunk(',
+    'private nonisolated static func fetchChunkFromPeer(',
+    'private nonisolated static func peerFailure(',
+    'private nonisolated static func sha1(',
     'private nonisolated static func failureReason(',
     'private nonisolated static func write('))
 health = block('final class ContentHostHealth:')
@@ -31,12 +34,48 @@ plan = block('struct DepotPlan:')
 fixture = r'''
 import Foundation
 import Darwin
+import CommonCrypto
 
-enum SteamError: Error { case chunkDownloadFailed(String), chunkDecodeFailed(String), checksumMismatch }
+enum SteamError: Error { case chunkDownloadFailed(String), chunkDecodeFailed(String), checksumMismatch
+                         case contentHTTP(Int) }
 enum SteamLog { static func trace(_ text: String) {}; static func event(_ text: String) {} }
+/// The LAN peer's shape as `fetchChunk` and `fetchChunkFromPeer` use it. The real
+/// type lives in SteamLANPeer.swift and carries a socket; this only has to answer
+/// and count. `SteamLANPeer.ChunkResponse` is reproduced because the return type is
+/// named, not inferred.
+enum SteamLANPeer {
+    struct ChunkResponse: Sendable {
+        var result: UInt32 = 1
+        var depotID: UInt32 = 0
+        var sha = Data()
+        var encrypted = false
+        var compressed = false
+        var data = Data()
+    }
+}
+final class SteamPeerChunkSource: @unchecked Sendable {
+    let host: String
+    let port: UInt16
+    let appID: UInt32
+    let depots: Set<UInt32>
+    private(set) var failures = 0
+    var answer = SteamLANPeer.ChunkResponse()
+    var failureAnswer: Error?
+    init(host: String = "127.0.0.1", port: UInt16 = 0, appID: UInt32 = 0, depots: Set<UInt32> = []) {
+        self.host = host; self.port = port; self.appID = appID; self.depots = depots
+    }
+    func serves(_ depotID: UInt32) -> Bool { depots.isEmpty || depots.contains(depotID) }
+    func fetch(depotID: UInt32, sha: Data) async throws -> SteamLANPeer.ChunkResponse {
+        if let failureAnswer { throw failureAnswer }
+        return answer
+    }
+    @discardableResult func recordFailure() -> Bool { failures += 1; return failures >= 4 }
+    func recordSuccess(bytes: Int) { failures = 0 }
+}
 struct DepotManifest {
     struct ChunkEntry {
-        var shaHex = "fixture"; var crc: UInt32 = 0
+        var sha = Data(); var crc: UInt32 = 0
+        var shaHex: String { sha.map { String(format: "%02x", $0) }.joined() }
         var uncompressedSize: UInt32 = 16; var offset: UInt64 = 7
     }
 }
@@ -45,6 +84,8 @@ enum ContentDecryptor {
         if encryptedData == Data([0xff]) { throw SteamError.chunkDecodeFailed("fixture") }
         return encryptedData
     }
+    static func decompressChunk(compressedData: Data, expectedSize: Int) throws -> Data { compressedData }
+    static func adler32(_ data: Data) -> UInt32 { 0 }
 }
 '''
 fixture += health + '\nenum Harness {\n' + plan + '\n' + helpers + r'''
@@ -63,7 +104,8 @@ fixture += health + '\nenum Harness {\n' + plan + '\n' + helpers + r'''
     }
     static func fetch(_ path: String, _ health: ContentHostHealth) async throws {
         let plan = DepotPlan(depotID: 1, manifestGID: 1, key: Data(), manifest: DepotManifest(),
-                             hosts: ["https://a", "https://b"], auth: [:], declaredSize: 16, health: health)
+                             hosts: ["https://a", "https://b"], auth: [:], declaredSize: 16, health: health,
+                             installURL: URL(fileURLWithPath: "/nonexistent-depot"))
         try await fetchChunk(DepotManifest.ChunkEntry(), plan: plan, path: path, attempts: 3, seed: 0)
     }
 }

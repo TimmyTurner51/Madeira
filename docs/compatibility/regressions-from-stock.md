@@ -120,10 +120,8 @@ component-environment experiment after `ml1254` measured nothing.
 317 tests in `tests/host`; CI runs only an eleven-test subset of them. Running the whole
 directory gives **283 pass, 24 fail, 0 skipped**.
 
-Newest full sweep (2026-11-19, after `ml1217`): **287 pass, 23 fail**. The four-test gain is
-`check-d3d9-splitlock` (fixed, above) plus `check-edge-menu` and the two already-fixed
-`check-gog-galaxy` / `check-dock-components`. Every remaining failure is on the
-environmental list below; none is a behaviour regression.
+Newest full sweep (2026-11-19, after `ml1217`/`ml1218`): **292 pass, 18 fail**. Every
+remaining failure is on the environmental list below; none is a behaviour regression.
 
 Known flakiness: `check-hardware-input.py`, `check-hidpad.py` and
 `check-harmless-warnings.py` occasionally fail *inside* the full sweep and pass
@@ -157,6 +155,40 @@ itself. That mistake is what kept `check-wcp-component-env`'s two hidden failure
 | `check-frontend.py` | Its standalone Swift harness stubs every dependency of the code it extracts, and it never learned about `WCPLaunchEnvironmentStore`, so the harness did not compile: `cannot find 'WCPLaunchEnvironmentStore' in scope`. | Added the stub. The test then reported `FAIL` with no failing assertion, which is how this was found — the harness failure path appends to `failures` without printing a `FAIL:` line. |
 | `check-dock-installers.py` | `resolve()` returns the caller's casing on a case-insensitive volume (the `fileExists` branch) and the on-disk casing on Linux (`contentsOfDirectory` branch). The test asserted `== "Tool.EXE"`, so it could only pass on a case-sensitive filesystem. | Compares case-insensitively — the invariant is that the path resolves, not which casing the platform's first branch returns. |
 
+### Real drift found by the 2026-11-19 sweep — fixed, and what it says
+
+A full sweep was run and every failure inspected individually rather than accepted against
+the list below. Six tests were **not running their own checks**: they compiled, or started,
+and then died before asserting anything, and had been counted as "environmental" ever since.
+All six now run:
+
+| Test | Why it never ran | Fix |
+|---|---|---|
+| `check-d3d9-splitlock` | `-latomic` is a GCC/Linux library; Apple's `ld` has no `libatomic`. Both source pins printed PASS, then the C harness never built. | Pass `-latomic` only off Apple platforms; word-sized `std::atomic` inlines to LSE on arm64. |
+| `check-depot-write-failures` | The fixture had drifted from three product APIs: `SteamPeerChunkSource`, `ChunkEntry.sha`/`shaHex`, and `DepotPlan.installURL`. Swift failed on `cannot find type` and the sanitized harness never built. | Added the peer stub (`serves`/`fetch`/`recordFailure`/`recordSuccess`, `SteamLANPeer.ChunkResponse`), `CommonCrypto`, the `sha`+`shaHex` pair, and `installURL`. |
+| `check-swap-coverage` | `ios_donor_system_free` moved *into* the marked `swap-tier core` slice, so the prelude's stub became a redefinition and `swap.c` did not compile. | Emit the stub only when the core does not already define it; the real one uses `host_statistics64` and works on macOS. |
+| `check-tls-jit-sync` | A new comment inside `arm64ec_init_dispatch` names `arm64ec_update_hybrid_metadata`, so `sig.index(name)` found the comment *before* `update_hybrid_pointer` and the slice came out backwards. | Bound the slice at the function's definition (`\nvoid arm64ec_update_hybrid_metadata(`). |
+| `check-veh-registration-probe` | Pinned the log tag `[veh-add] ml1252`; the report is now `ml1254`. A tag bump for changes below the report turned the test into `substring not found`. | Pin the report's *shape* and the stable `[veh-add] ml` prefix, not the number. |
+| `check-monitor-cadence` | Called `pthread_setname_np(thread, name)`, which is Linux's two-argument form; Darwin's takes the name only, so the harness did not compile. | `#if defined(__APPLE__)` for the one-argument call. |
+
+**`check-execreq-leave` is the one real product finding** (marked `ml1218`). The vendored
+`app/Madeira/arm64ec-windows/ntdll.dll` was refreshed from the component build in `4c2f80c`,
+and the memory-notify site it patched now calls `ios_map_gate_probe()` with eleven
+arguments. That changed the register allocation (`w25` → `w20`) and moved
+`pNotifyMemoryProtect` off `+0xea8`, so **not one word of the 17-word probe signature
+survives** (`0x72001f3f`: 0 occurrences; `0xf947550b`: 0 occurrences). `ios_patch_execreq_leave`
+is now a no-op on current images, which is correct — wine `38aa753f98b` (`ml1259`) fixed the
+probe in source, so there is nothing to patch. The test now asserts (a) nothing is
+recognised and nothing is written, and (b) structurally, in
+`wine/dlls/ntdll/signal_arm64ec.c`, that `NtProtectVirtualMemory` enters the callback once,
+returns the raw syscall on the not-entered path, and calls `leave_syscall_callback()` before
+each of its three entered exits. Restoring the byte-level refusal checks needs a signature
+re-derived from the current image.
+
+The lesson is the same one this document already learned about grepping for `skip`: a test
+that fails to *compile* and a test whose assertion *fails* look identical in a pass/fail
+count, and only the second one is news about the product.
+
 Seven of those eight are the same pattern: a branch commit improved the product, and a
 test that pinned the old shape failed loudly instead of silently passing. That is the right
 outcome, and nothing runs these automatically, which is why they accumulated.
@@ -169,6 +201,10 @@ The remaining 24 fail before reaching any assertion of ours:
   `memfd_create`, `MAP_FIXED_NOREPLACE`, or pass `--64` to clang: `check-aux-iat-heal`,
   `check-guest-ctx`, `check-sc-ipc-rebind`, `check-sc-ipc-split`, `check-sc-render-handler`,
   `check-sc-render-loop`, `check-sc-runstate`, `check-sc-ui-close`. Eight tests, none in CI.
+  `check-guest-instruction` belongs here for a related reason: it models the iOS 4 KB page
+  and asserts `sysconf(_SC_PAGESIZE) == 4096`, which is true on iOS and false on a 16 KB
+  Apple Silicon host. Learning LeakSanitizer is unavailable on Darwin (`detect_leaks=1`
+  aborts) was necessary but not sufficient — the page size is the real gate.
 - **Apple toolchain drift.** `-static-stdlib` is rejected for Apple platforms by the Xcode 27
   toolchain (`check-gog-galaxy`, now fixed by dropping the flag — a self-contained temp binary
   does not need a static stdlib). `check-d3d9-splitlock` had the same class of problem one

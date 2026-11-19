@@ -7,6 +7,7 @@ classification; data and ARM64 targets must still translate to their copies.
 from pathlib import Path
 import os
 import subprocess
+import sys
 import tempfile
 
 root = Path(__file__).resolve().parents[2]
@@ -160,6 +161,11 @@ static void reset_output(void) { output_size = reads = 0; output[0] = 0; }
 int main(int argc, char **argv)
 {
     assert(argc == 2);
+    /* A HOST requirement, stated up front: these mprotect calls act on host memory and the
+     * fault granularity is the host's. The model is the iOS target, which has 4 KB pages; on
+     * a 16 KB host the same protection spans four guest pages, so the cases below no longer
+     * test what they say. Aborting here is the honest outcome -- relaxed to 16 KB the
+     * 'targets' case passes and 'snapshot' then aborts with no explanation. */
     const size_t page = (size_t)sysconf(_SC_PAGESIZE);
     assert(page == 4096);
     unsigned char *pe = mmap(NULL, 0x8000, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
@@ -574,7 +580,11 @@ with tempfile.TemporaryDirectory(prefix='guest-instruction-') as directory:
     cc = os.environ.get('CC', 'cc')
     flags = ['-std=gnu11', '-O1', '-g', '-Wall', '-Wextra', '-Werror',
              '-fsanitize=address,undefined', '-fno-sanitize-recover=all']
-    env = dict(os.environ, ASAN_OPTIONS='detect_leaks=1', UBSAN_OPTIONS='halt_on_error=1')
+    # Apple's AddressSanitizer does not implement LeakSanitizer: detect_leaks=1 makes every
+    # run abort with "detect_leaks is not supported on this platform", so the harness died
+    # before asserting anything. The leak check is a Linux extra; the cases are the point.
+    leaks = '0' if sys.platform == 'darwin' else '1'
+    env = dict(os.environ, ASAN_OPTIONS=f'detect_leaks={leaks}', UBSAN_OPTIONS='halt_on_error=1')
     unit = folder / 'check.c'
     unit.write_text(code)
     binary = folder / 'check'

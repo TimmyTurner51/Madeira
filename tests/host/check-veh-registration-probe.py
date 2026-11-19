@@ -48,7 +48,11 @@ rem = body_of('static ULONG remove_vectored_handler(', src)
 
 # ------------------------------------------------------------------ add report
 
-check('[veh-add] ml1252 #%ld func=%p module=%p' in add,
+# The tag number is not the invariant: it has been bumped twice (ml1252 -> ml1254)
+# for changes below the report. Pin the report's shape instead, or a docs-only tag
+# bump turns this into "substring not found" and the wiring goes unchecked.
+MARKER = '[veh-add] ml'
+check(MARKER + '1254 #%ld func=%p module=%p' in add,
       'each registration must be reported with its resolved module')
 check('LdrFindEntryForAddress' in add,
       'the module name must come from the loader accessor; PEB.Ldr is not in the '
@@ -60,17 +64,17 @@ check('InterlockedIncrement( &add_n )' in add, 'adds must be rate limited')
 # The report must come after the list insert: a handler is only in the chain
 # from that point, and the log orders events by when they took effect.
 insert_at = add.index('InsertTailList')
-report_at = add.index('[veh-add] ml1252 #')
+report_at = add.index(MARKER)
 check(insert_at < report_at,
       'the add must be reported after the handler is linked into the chain')
 
 for banned in ('malloc(', 'HeapAlloc', 'RtlAllocateHeap('):
-    check(banned not in add[add.index('[veh-add] ml1252 #'):],
+    check(banned not in add[report_at:],
           'the add report must not allocate (%s) while holding the exchange lock' % banned)
 
 # ------------------------------------------------------------------ removals
 
-check('[veh-add] ml1252 REMOVED' in rem,
+check('[veh-add] ml' + '1254 REMOVED' in rem,
       'removals must be reported: a decryptor that is added then removed looks '
       'identical to one that was never added')
 
@@ -82,7 +86,7 @@ check('vectored_exception_handlers' in rem,
 
 # The removal report must run before the lock is dropped, or a concurrent dispatch
 # can interleave and make the log claim the wrong chain state.
-check(rem.index('[veh-add] ml1252 REMOVED') < rem.index('RtlLeaveCriticalSection'),
+check(rem.index('[veh-add] ml' + '1254 REMOVED') < rem.index('RtlLeaveCriticalSection'),
       'the removal report must run while the section is still held')
 
 if failures:

@@ -21,7 +21,12 @@ assert slot.index('*(DWORD *)dir->AddressOfIndex = i;') < slot.index('WINE_UNIX_
 # `ldr x16,[x8,#0x898]; blr x16` branches to pc=0 again.
 assert 'sizeof(ULONG) && p->size != sizeof(void *)' in fn, \
     'unixcall_ios_sync_pe_write must accept the pointer-sized request'
-hyb=sig[sig.index('static void update_hybrid_pointer('):sig.index('arm64ec_update_hybrid_metadata\n')]
+# The slice ends at the *definition* of the next function. A comment inside
+# arm64ec_init_dispatch now names arm64ec_update_hybrid_metadata, and a bare
+# sig.index(name) found that comment first -- before update_hybrid_pointer --
+# so the slice came out backwards (ValueError: substring not found).
+_next_def='\nvoid arm64ec_update_hybrid_metadata('
+hyb=sig[sig.index('static void update_hybrid_pointer('):sig.index(_next_def)]
 assert 'sizeof(void *)' in hyb and 'unix_ios_sync_pe_write' in hyb, \
     'update_hybrid_pointer must sync the pointer slot into the pool copy'
 assert 'ios_jit_translate_addr_for_owner' in fn, \

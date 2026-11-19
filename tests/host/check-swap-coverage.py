@@ -79,6 +79,13 @@ begin = virt.index('/* swap-tier core begin')
 end = virt.index('/* swap-tier core end */')
 core = virt[begin:end]
 
+# ml1218: the donor guard's host-free-RAM query now lives inside the marked core slice,
+# so the prelude's stub became a redefinition ("error: redefinition of
+# 'ios_donor_system_free'") and the whole harness stopped compiling. Keep a stub only
+# when the core does not already carry the real one; the real one uses host_statistics64
+# and works on macOS.
+_donor_stub = 'static uint64_t ios_donor_system_free( void ) { return 0; }'
+
 prelude = r'''
 #define _GNU_SOURCE
 #include <stdio.h>
@@ -614,7 +621,11 @@ int main( int argc, char **argv )
 with tempfile.TemporaryDirectory() as tmp:
     c = Path(tmp) / 'swap.c'
     exe = Path(tmp) / 'swap'
-    c.write_text(prelude + core + harness)
+    # The prelude's donor stub yields to the core's real definition when it has one.
+    assembled = prelude
+    if 'ios_donor_system_free( void )' in core:
+        assembled = assembled.replace(_donor_stub, '')
+    c.write_text(assembled + core + harness)
     subprocess.run(['cc', '-O1', '-Wall', '-Wno-unused-function', '-Werror', '-pthread', '-o', str(exe), str(c)], check=True)
     r = subprocess.run([str(exe)], capture_output=True, text=True, env=dict(os.environ))
     print(r.stdout.strip())
