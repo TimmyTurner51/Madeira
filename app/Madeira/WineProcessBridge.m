@@ -1733,6 +1733,16 @@ static void *wine_process_thread(void *arg) {
          * so the next log proves it arrived rather than leaving us to infer it. */
         setenv("FNA3D_FORCE_DRIVER", "D3D11", 0);
 
+        /* ml1219: MADEIRA_GL_DIR is the folder these come from, and the environment
+         * wins over the bundle, so a .wcp can supply them: Kind.library plus
+         * environment = { MADEIRA_GL_DIR = "${component}/files/lib" }, one package
+         * push instead of an app rebuild for Mesa, MoltenVK or KosmicKrisp. It used
+         * to be written with the bundle's path unconditionally (overwrite=1), so a
+         * component's file was never read; and the zink probe looked in the bundle
+         * only, so a component-supplied Mesa was reported as absent and the backend
+         * fell back to gles. This note is kept out of the block below because the
+         * config catalog takes its description from the comment nearest the read. */
+
         /* OpenGL backend for the winios GL driver (build/win32u-unix/opengl_ios.c):
          *   zink - desktop OpenGL 3.3-4.x: Mesa OSMesa + Zink on MoltenVK, from the
          *          bundle's gl/ folder (build/mesa-ios, build/moltenvk-ios)
@@ -1741,19 +1751,9 @@ static void *wine_process_thread(void *arg) {
          * dylibs are bundled. MADEIRA_GL_BACKEND in the environment wins over both.
          * The driver falls back to gles by itself if Zink cannot start. */
         {
-            /* ml1219: MADEIRA_GL_DIR wins over the bundle. It used to be overwritten with
-             * the bundle's gl/ folder unconditionally, so a .wcp could not supply these
-             * dylibs however carefully it set the variable -- the app replaced it before
-             * the driver ever read it. A component now ships files/lib/*.dylib and sets
-             *   environment = { MADEIRA_GL_DIR = "${component}/files/lib" }
-             * and one package push replaces an app rebuild for Mesa, MoltenVK or KosmicKrisp.
-             * The default is unchanged when nothing sets it. */
-            const char *envGL = getenv("MADEIRA_GL_DIR");
-            BOOL glFromEnv = envGL && envGL[0];
+            const char *envGL = getenv("MADEIRA_GL_DIR"); BOOL glFromEnv = envGL && envGL[0];
             NSString *glDir = glFromEnv ? [NSString stringWithUTF8String:envGL]
                                         : [[[NSBundle mainBundle] bundlePath] stringByAppendingPathComponent:@"gl"];
-            /* Probed in the resolved folder, so a component that supplies the dylibs is
-             * seen as having them (the choice below would otherwise fall back to gles). */
             BOOL haveZink = [[NSFileManager defaultManager] fileExistsAtPath:
                                 [glDir stringByAppendingPathComponent:@"libOSMesa.dylib"]];
             char glb[16] = "";

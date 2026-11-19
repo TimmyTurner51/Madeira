@@ -120,7 +120,7 @@ component-environment experiment after `ml1254` measured nothing.
 317 tests in `tests/host`; CI runs only an eleven-test subset of them. Running the whole
 directory gives **283 pass, 24 fail, 0 skipped**.
 
-Newest full sweep (2026-11-19, after `ml1217`/`ml1218`): **294 pass, 17 fail**. Every
+Newest full sweep (2026-11-19, after `ml1217`-`ml1219`): **296 pass, 16 fail**. Every
 remaining failure is on the environmental list below; none is a behaviour regression.
 
 Known flakiness: `check-hardware-input.py`, `check-hidpad.py` and
@@ -171,6 +171,15 @@ All six now run:
 | `check-veh-registration-probe` | Pinned the log tag `[veh-add] ml1252`; the report is now `ml1254`. A tag bump for changes below the report turned the test into `substring not found`. | Pin the report's *shape* and the stable `[veh-add] ml` prefix, not the number. |
 | `check-monitor-cadence` | Called `pthread_setname_np(thread, name)`, which is Linux's two-argument form; Darwin's takes the name only, so the harness did not compile. | `#if defined(__APPLE__)` for the one-argument call. |
 
+A second Darwin-only class turned up while classifying the rest: **Apple's AddressSanitizer does
+not implement LeakSanitizer**. `ASAN_OPTIONS=detect_leaks=1` makes every instrumented run abort
+with `detect_leaks is not supported on this platform`, which the harness sees as a failure of
+whatever that run was testing. `check-itch-7z` reported *275 damaged archives crashed* — all
+275 of its real assertions — and `check-wg-parser` and `check-guest-instruction` died after
+their pins had already printed PASS. All now set `detect_leaks` only off Apple platforms; the
+leak check is a Linux extra, and the archives, the call tables and the instruction cases are
+the point. `check-wg-parser` and `check-itch-7z` pass as a result.
+
 **`check-execreq-leave` is the one real product finding** (marked `ml1218`). The vendored
 `app/Madeira/arm64ec-windows/ntdll.dll` was refreshed from the component build in `4c2f80c`,
 and the memory-notify site it patched now calls `ios_map_gate_probe()` with eleven
@@ -196,43 +205,41 @@ accumulated.
 
 ### Environmental, not this branch
 
-The remaining 17 fail before reaching any assertion of ours:
+The remaining 16 fail before reaching any assertion of ours:
 
 - **Linux-only host tests.** They compile harnesses that call `process_vm_readv`,
   `memfd_create`, `MAP_FIXED_NOREPLACE`, or pass `--64` to clang: `check-aux-iat-heal`,
   `check-guest-ctx`, `check-sc-ipc-rebind`, `check-sc-ipc-split`, `check-sc-render-handler`,
   `check-sc-render-loop`, `check-sc-runstate`, `check-sc-ui-close`. Eight tests, none in CI.
-  `check-guest-instruction` belongs here for a related reason: it models the iOS 4 KB page
-  and asserts `sysconf(_SC_PAGESIZE) == 4096`, which is true on iOS and false on a 16 KB
-  Apple Silicon host. Learning LeakSanitizer is unavailable on Darwin (`detect_leaks=1`
-  aborts) was necessary but not sufficient — the page size is the real gate.
-- **Apple toolchain drift.** `-static-stdlib` is rejected for Apple platforms by the Xcode 27
-  toolchain (`check-gog-galaxy`, now fixed by dropping the flag — a self-contained temp binary
-  does not need a static stdlib). `check-d3d9-splitlock` had the same class of problem one
-  layer down: it linked with `-latomic`, a GCC/Linux library Apple's clang does not ship, so
-  `ld` failed *after* both of its source-pinning assertions had printed PASS and the
-  worth-having C harness never ran. Passing `-latomic` only off Apple platforms fixes it;
-  `std::atomic` on word-sized types inlines to LSE instructions on arm64 and needs no
-  `libatomic`. The test now runs its harness. Found by the 2026-11-19 sweep as the one
-  failure name not already on this list.
-- **SDK header and snippet compiles.** `check-band-census`, `check-bg-qos`, `check-swap-coverage`,
-  `check-native-unaligned` (typedef redefinition), `check-desktop-mode` (undeclared
-  `madeira_japanese_*`), `check-monitor-cadence` (arity change), `check-execreq-leave`,
-  `check-guest-instruction`, `check-tls-jit-sync`, `check-wg-parser`,
-  `check-veh-registration-probe`, `check-vcruntime`, `check-vulkan-static`
-  (`vulkan/vulkan.h` absent), `check-depot-write-failures` (ASan swiftc build).
-  These fail on this Mac's SDK/compiler, not on the code under test.
+- **The host's page size.** `check-guest-instruction` models the iOS 4 KB page and asserts
+  `sysconf(_SC_PAGESIZE) == 4096`. That is true on iOS and false on a 16 KB Apple Silicon
+  host, where the same `mprotect` spans four guest pages and the cases stop testing what they
+  say. Its LeakSanitizer problem is handled, but the page size is the real gate, so it stays
+  here rather than being "fixed" into passing a weaker test.
+- **Missing local payloads.** `check-vcruntime` needs `mfc140.dll` / `mfc140u.dll`, and
+  `check-vulkan-static` needs `vulkan/vulkan.h`; neither is present on this Mac.
+- **SDK typedef redefinitions.** `check-band-census`, `check-bg-qos` and
+  `check-native-unaligned` each build a snippet that redeclares a Darwin type
+  (`mach_port_t`, `QOS_CLASS_*`, `ucontext_t`) against the current SDK header. These fail on
+  the SDK, not on the code under test.
+- **`check-desktop-mode`.** Its harness calls `madeira_japanese_on`, which the C side of the
+  app no longer exposes; the test's snippet is stale rather than the product being wrong.
+  Worth repairing the next time desktop mode is touched.
 - **`check-dock-components`'s zlib modulemap.** It declared
   `module zlib [system] { header "/usr/include/zlib.h" … }`; the SDK already ships a `zlib`
   module, so this is a hard "redefinition of module 'zlib'", and `/usr/include/zlib.h` does
   not exist on an Apple Silicon macOS anyway. Dropped the local modulemap and stubbed the
   three `WineProcessBridge` C entry points the harness cannot link.
-- **ASan options.** `check-itch-7z` reports all 275 damaged archives "crashed" because
-  `detect_leaks` is unsupported by this platform's ASan, which the harness treats as a crash.
+- **ASan options.** Handled: `detect_leaks` is unsupported by this platform's ASan and every
+  instrumented run aborted, which `check-itch-7z` saw as 275 crashed archives. The four tests
+  that set it now set it only off Apple platforms, and `check-itch-7z`, `check-wg-parser` and
+  `check-guest-instruction` reach their own assertions (the last of those still stops at the
+  page-size check above, as it should).
 
-None of the 24 is a behaviour regression. They mean the host suite is not a reliable gate on
+None of the 16 is a behaviour regression. They mean the host suite is not a reliable gate on
 macOS: only the eleven CI tests plus the source-pinning tests that do not compile C are
-meaningful here. The eight real ones above are the drift the sweep found, and the lesson worth
-keeping is the measurement one — a triage that greps for `skip` in a failure message will
-report fewer failures than there are.
+meaningful here. The tests listed in the two tables above were the drift the sweep found, and
+the lesson worth keeping is the measurement one — a triage that greps for `skip` in a failure
+message will report fewer failures than there are, and a test that fails to *build* is not a
+test that ran.
 

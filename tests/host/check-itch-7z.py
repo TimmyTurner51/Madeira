@@ -139,7 +139,12 @@ try:
         if out.exists():
             shutil.rmtree(out)
         out.mkdir(parents=True)
-        env = dict(os.environ, ASAN_OPTIONS="detect_leaks=1:abort_on_error=0", UBSAN_OPTIONS="halt_on_error=1:print_stacktrace=1")
+        # Apple's AddressSanitizer does not implement LeakSanitizer: detect_leaks=1 makes
+        # every run abort with "detect_leaks is not supported on this platform", which this
+        # test saw as 275 crashed archives. The leak check is a Linux extra; the archives are
+        # the point. abort_on_error stays, so a real ASan finding still fails the run.
+        leaks = "0" if sys.platform == "darwin" else "1"
+        env = dict(os.environ, ASAN_OPTIONS=f"detect_leaks={leaks}:abort_on_error=0", UBSAN_OPTIONS="halt_on_error=1:print_stacktrace=1")
         return subprocess.run([str(exe), str(archive), str(out)], capture_output=True, text=True, env=env, timeout=120)
 
     def same(a, b):
