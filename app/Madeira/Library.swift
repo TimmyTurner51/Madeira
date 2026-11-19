@@ -5686,6 +5686,10 @@ struct LibraryHUD: View {
     /// A Madeira Dock start: its status, failure and Show desktop (DockStartScreen).
     @ObservedObject private var dockStart = DockStartScreen.shared
     private let sessionTools = MadeiraConfig.flag("MADEIRA_SESSION_TOOLS")
+    /// The edge-swipe menu's second way in (LibraryEdgeMenu). Read once, like the
+    /// switches beside it: a body that is rebuilt on every poll must not re-read
+    /// madeira.cfg.
+    private let edgeMenu = MadeiraConfig.flag("MADEIRA_EDGE_MENU")
     /// The in-game menu's Diagnostics (frame capture, GPU sync), for testing: off
     /// unless madeira.cfg sets env.MADEIRA_SESSION_DIAGNOSTICS = 1. A capture
     /// writes render-target pixels to Documents/capture, which Files shows.
@@ -5732,7 +5736,7 @@ struct LibraryHUD: View {
                 // An edge swipe is the menu's second way in, for after the floating button
                 // above has faded (ml1312). Above the game surface, so it is added here
                 // rather than in the game view; absent while the menu is already open.
-                if !model.startingScreen && !model.menu && MadeiraConfig.flag("MADEIRA_EDGE_MENU") {
+                if !model.startingScreen && !model.menu && edgeMenu {
                     LibraryEdgeMenu(viewport: geo.size)
                 }
                 if model.menu {
