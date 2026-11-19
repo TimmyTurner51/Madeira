@@ -3658,3 +3658,51 @@ the `#UD` outcome is worth reading. If it still says "no enabled component
 exports an environment" with a non-zero count, the export is happening after FEX
 has already read the process environment, which is a different bug and the count
 in that line says so.
+
+### Why `full` is not a preference here: `mtrack` needs a write trap iOS keeps losing
+
+`Source/Windows/Common/InvalidationTracker.cpp` already carries the chain, written
+down during earlier sessions without the connection being made:
+
+```
+DroidDeck: one mapping, mprotect in place, SMCChecks=full. iOS has a PE
+view plus a pool copy; a host mprotect without EXEC is reported here and
+used to drop the SMC interval the guest just armed with
+VirtualProtect(PAGE_EXECUTE_READWRITE). FH6 17:20: Add SMC on ntdll .data
+71F3372000-71F3374000 then via=protect of the same 8 KB ..., then empty VEH
+at the still-encrypted EA prologue.
+```
+
+Mechanically, the two modes observe a guest's in-place code write in completely
+different ways:
+
+* **`mtrack`** write-protects the translated code page (`RWXIntervals`, 16 KB trap
+  pages on iOS) and relies on the write faulting so `HandleRWXAccessViolation` can
+  invalidate the block and unprotect the page. It is the only thing that
+  invalidates.
+* **`full`** leaves the page writable and has every block compiled from writable
+  code validate its own bytes before running (`Core.cpp`: `CONFIG_SMC_FULL ||
+  Block.ForceFullSMCDetection` → per-block check). No trap, nothing to lose.
+
+So `mtrack` is correct only while the trap is intact. The comment above records a
+path where it is not: our iOS split of a guest RWX region into a PE view plus a
+pool copy makes a host `mprotect` without `EXEC` report a protection change that
+the guest did not make, and that notification **removes the very SMC interval the
+guest armed a moment earlier**. `ml1267` saw it, a 64 KB keep-guard was added, and
+the same 8 KB range still lost its interval.
+
+Losing the interval is silent and one-way: the protector's write no longer faults,
+`HandleRWXAccessViolation` never runs, no block is invalidated, and FEX keeps
+executing the translation it built from the ciphertext. That is a `#UD` on bytes
+that are not valid x86 — and if the protector re-encrypts after each attempt, the
+page reads as ciphertext again at fault time, which is what `eae96be61448897c` is.
+The "decryption never ran" framing and this one are the same observation seen from
+two sides; `full` makes the question moot because the bytes are checked, not trapped.
+
+This is squarely platform fidelity: our own memory-split bookkeeping, on a code
+path that the working reference does not exercise at all. It is not a verdict about
+emulation and nothing about it is evasion.
+
+**The decisive test is the one `ml1214` just made possible**: one launch with the
+component's `FEX_SMCCHECKS=full` and `FEX_MULTIBLOCK=1` actually in the
+environment, which has never happened on iOS.
