@@ -100,7 +100,7 @@ survives.
 ## Host-test triage (run on this Mac, 2026-11-18)
 
 317 tests in `tests/host`; CI runs only an eleven-test subset of them. Running the whole
-directory gives **281 pass, 24 fail, 0 skipped**.
+directory gives **282 pass, 24 fail, 0 skipped**.
 
 Known flakiness: `check-hardware-input.py`, `check-hidpad.py` and
 `check-harmless-warnings.py` occasionally fail *inside* the full sweep and pass

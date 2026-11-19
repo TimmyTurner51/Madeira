@@ -60,7 +60,9 @@ check('getenv( "MADEIRA_WOW_AREA_BY_REQUEST" )' in body('static int ios_wow_area
 inner = src[src.index('static void *map_reserved_area_inner('):src.index('static NTSTATUS map_fixed_area(')]
 check(inner.count('if (!ios_wow_reserved_area_open( start, end, limit_low, limit_high )) continue;') == 2,
       'both scan directions of map_reserved_area_inner skip a window that is not the caller\'s')
-fixed = src[src.index('static NTSTATUS map_fixed_area('):src.index('static NTSTATUS map_fixed_area(') + 1500]
+# The whole function body, not a fixed 1500-byte slice: an unrelated comment above the
+# guard used to push it out of the window and fail this check for no behavioural reason.
+fixed = body('static NTSTATUS map_fixed_area(')
 check('if (ios_wow_fixed_map_refused( start, end )) return STATUS_CONFLICTING_ADDRESSES;' in fixed,
       'map_fixed_area refuses a fixed map into another process\'s window or placeholder')
 ref = body('static int ios_wow_fixed_map_refused(')

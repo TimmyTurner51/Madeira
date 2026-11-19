@@ -3185,3 +3185,109 @@ Also worth recording: `Reference/forzahorizon6.exe` (sha256 `b8c18ec8…`,
 RVA in this document is specific to the reference build; if the owner's device
 copy and `Reference/` ever diverge, `0x537099c` and the offsets in
 `check-fh6-arena-hunt.py` move with it.
+
+## 2026-11-19 — the 28,416 refusals are ours, not the kernel's (ml1211)
+
+This is the first divergence from the DroidDeck reference that is a bug in our
+own code rather than in the game's expectations. It was found without the phone,
+from the existing logs plus the binary.
+
+### Step 1 — the arena hunt starts exactly where Windows starts it
+
+The hunt's step is `0x1001000` and the march is exact arithmetic, so the first
+request can be recovered from any two counter samples. The logs have two:
+
+```
+ml814 #27648 status=c0000018 hint=0x6d50fc1000 size=0x1001000 ... STAGE=fixed-map err=3
+ml814 #28416 status=c0000018 hint=0x70512c1000 size=0x1001000 ... STAGE=fixed-map err=3
+```
+
+The hint delta is `0x300300000`, and `(28416-27648) * 0x1001000` is exactly
+`0x300300000` — so the two samples are consecutive members of one march, and
+
+```
+hint(#k) = 0x14b3c2000 + (k-1) * 0x1001000
+```
+
+`0x14b3c2000` is `image base 0x140000000 + 0x2000 + image size 0xb3c0000`, which
+is precisely the `(mbi.BaseAddress + 0x2000 + mbi.RegionSize)` expression read out
+of the binary — and `0xb3c0000` is the image extent the control run reports
+(`map_image_into_view ... at 0x140000000-0x14b3c0000`).
+
+**So the `MEMORY_BASIC_INFORMATION` we return is correct.** Case 1 is falsified:
+the protector is not marching from a wrong, host-region base. The `ml1210` probe
+built earlier in this session is therefore diagnostic only — it would only
+confirm a value we can now derive from the logs. No rebuild is needed to settle
+that question, which is what it was for.
+
+### Step 2 — but 3 of every 4 hints were refused by our own guard
+
+`map_fixed_area` opened with
+
+```c
+if ((UINT_PTR)base & host_page_mask) return STATUS_CONFLICTING_ADDRESSES;
+```
+
+On iOS `host_page_mask` is `0x3fff` (16 KB pages). The protector's hint is
+aligned to the **guest** page (4 KB), never to the host page — and the retry step
+`0x1001000` is *not* a multiple of `0x4000`, so the low 14 bits rotate through
+`0x2000, 0x3000, 0x0000, 0x1000, ...`:
+
+| attempt | hint | `& 0x3fff` | old guard |
+|---|---|---|---|
+| 1 | `0x14b3c2000` | `0x2000` | refused |
+| 2 | `0x14c3c3000` | `0x3000` | refused |
+| 3 | `0x14d3c4000` | `0x0000` | passed |
+| 4 | `0x14e3c5000` | `0x1000` | refused |
+
+On a 4 KB-page host the same expression is always zero, so **this guard never
+fires on Windows, on x86-64 Wine, or on Android/DroidDeck.** That is the whole
+divergence: the identical request is legal everywhere else and refused here for
+three attempts out of four, before any Mach call is made.
+
+The control run corroborates the "legal elsewhere" half: stock Wine granted the
+request at `0x14c3c3000` — the same second hint — on its first logged attempt.
+
+### Step 3 — what that costs
+
+28,416 refusals instead of a handful, and a march of
+`28416 * 0x1001000` ≈ **444 GiB**. (The earlier note in this document that said
+the hunt spanned "~1 GB" was wrong; the arithmetic is now pinned by
+`tests/host/check-fh6-arena-hunt.py`.) The arena did eventually get placed, at
+`0x706f2d0000` — roughly 480 GB above the image, instead of immediately beside it
+as on Windows.
+
+That relocation is the plausible reason the decryptor still never runs: code that
+Windows would place a few hundred KB from the image ends up ~480 GB away, where
+any `rel32` reach between the staging block and the image is out of range. That
+last step is a **hypothesis**, and it is the thing to check next; it is not
+claimed as established.
+
+### Step 4 — the fix
+
+`map_fixed_area` no longer refuses an unaligned base. When the base is not
+host-page aligned it pads the span out to host pages, so the guest's range is the
+interior of the mapping, and it runs the conflict checks (views, reservations,
+thin arenas, the WoW window guard) against the padded span rather than the guest
+range. The padding is at most 12 KB per side; those pages are not tracked by the
+view and stay mapped after `unmap_area()`, which is bounded and deliberate.
+
+The invariant is asserted, not assumed: `tests/host/check-fixed-base-alignment.py`
+models the arithmetic and checks `mapped_start <= guest_base && guest_end <=
+mapped_end` over 64 consecutive hints of the real march, that padding stays
+bounded, and that the old guard would have refused exactly 3 of every 4.
+
+### The predicted next observation (one device run)
+
+The arena should now be granted within one or two attempts, at `0x14b3c0000`
+(the hint padded down one host page) instead of `0x706f2d0000`, and the
+`STAGE=fixed-map err=3` storm should be gone. Two outcomes are then possible and
+they are easy to tell apart:
+
+- **the game gets further** — the far-arena `rel32` hypothesis is confirmed and
+  the next fault is a real step forward;
+- **the fault at `image+0x537099c` is unchanged** — then the arena location was
+  never the problem, this whole line of reasoning is falsified, and the remaining
+  differences to chase are the ones the control run already isolated (what the
+  protector asks *after* the arena: two `MemoryBasicInformation` queries on
+  itself, then a read-only map of its own 184 MB file).

@@ -22019,9 +22019,40 @@ static NTSTATUS map_fixed_area( void *base, size_t size, int unix_prot )
     struct reserved_area *area;
     NTSTATUS status;
     char *start = base, *end = (char *)base + ROUND_SIZE( 0, size, host_page_mask );
+    char *map_begin;
 
-    if ((UINT_PTR)base & host_page_mask) return STATUS_CONFLICTING_ADDRESSES;
-    if (find_view_range( base, size )) return STATUS_CONFLICTING_ADDRESSES;
+    if ((UINT_PTR)base & host_page_mask)
+    {
+        /* ml1211: accept a base aligned to the GUEST page but not to the host page.
+         *
+         * Windows, x86-64 Wine and Android/FEX all run 4 KB host pages, so a
+         * 4 KB-aligned fixed base is legal there and this refusal never fires. On
+         * iOS the host page is 16 KB, and the Forza Horizon 6 protector asks for a
+         * base that is only 4 KB-aligned: its arena hint is
+         * (mbi.BaseAddress + 0x2000 + mbi.RegionSize) and the retry step is
+         * 0x1001000, which is not a multiple of 0x4000. So 3 of every 4 hints used
+         * to be refused here, before any Mach call, and the hunt marched 28,416
+         * steps (~444 GiB) past the image instead of succeeding beside it -- the
+         * single largest divergence from the DroidDeck reference, where the same
+         * request passes because its host page is 4 KB.
+         *
+         * Padding the span out to host pages keeps every guest byte mapped (the
+         * guest's range becomes the interior). The cost is at most 12 KB on each
+         * side; those padding pages are not tracked by the view, so they stay
+         * mapped after unmap_area(). That is bounded and deliberate -- correctness
+         * of the guest's bytes comes first.
+         *
+         * The padded span, not the guest's range, is what must be checked for
+         * conflicts: mapping over an existing view or reservation at the head or
+         * tail is exactly as wrong as mapping over one in the middle. */
+        start = (char *)((UINT_PTR)start & ~(UINT_PTR)host_page_mask);
+        end = (char *)(((UINT_PTR)end + host_page_mask) & ~(UINT_PTR)host_page_mask);
+    }
+    /* The mapping now begins at `start`, which may be below `base`; the failure
+     * path must unmap from here, not from the guest's base (start - base would
+     * be negative and become an enormous size). */
+    map_begin = start;
+    if (find_view_range( start, end - start )) return STATUS_CONFLICTING_ADDRESSES;
 #ifdef WINE_IOS
     /* ml2020: a guest window or placeholder is its own process's (see ios_wow_fixed_map_refused) */
     if (ios_wow_fixed_map_refused( start, end )) return STATUS_CONFLICTING_ADDRESSES;
@@ -22080,7 +22111,7 @@ failed:
              strerror(errno), base, (char *)base + size, unix_prot );
         status = STATUS_INVALID_PARAMETER;
     }
-    unmap_area( base, start - (char *)base );
+    unmap_area( map_begin, start - map_begin );
     return status;
 }
 
