@@ -6062,6 +6062,12 @@ Recorded so they are not retried:
   automated `x/16xb <addr>` at the fault requires the GUI.
 * `winedbg`'s `minidump` command was issued after `cont` and never wrote a file;
   the session stalled at the first prompt and the dump never materialised.
+* `set $CanDeferOnBPByAddr = 1` does make winedbg accept the breakpoint
+  (`Unable to add breakpoint, will check again any time a new DLL is loaded`),
+  but no hit was reported within a 100 s run, and that run also produced **no**
+  fault message in the same window where direct loads fault in 30-50 s. Running
+  under winedbg therefore changes the timing enough that this is inconclusive
+  rather than negative — it is recorded as unresolved, not as evidence.
 * `lldb -p <pid>` hangs. The likely cause is the macOS developer-tools
   authorisation prompt, which cannot be approved while the owner is away.
 
