@@ -14,8 +14,11 @@ Documents/Components/
   state.json                 enabled packages and their file mappings
   <id>/
     profile.json             the package's own profile, kept for reference
-    payload/...              its files, unpacked
+    ...                      its files, unpacked
 ```
+
+The staging `payload/` directory is moved to `<id>/`, so files sit directly under the
+component's folder, not under a `payload/` prefix.
 
 The same button row also has **Import DLL or folder**, for a FEX module or a
 set of Wine libraries that was not wrapped in a `.wcp`. Pick
@@ -47,7 +50,7 @@ Wine files are mapped by the architecture folder in their path:
 | Path contains | Destination |
 |---|---|
 | `arm64ec-windows`, `x86_64-windows` | `drive_c/windows/system32` |
-| `aarch64-windows` | `system32` in an ARM64EC-native session, `sysaa64` in an ARM64EC one |
+| `aarch64-windows` | `system32` in an aarch64 session, `sysaa64` in an ARM64EC one |
 | `i386-windows` | `drive_c/windows/syswow64` |
 | no architecture folder | `system32` |
 

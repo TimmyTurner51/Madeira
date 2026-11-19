@@ -2023,9 +2023,11 @@ Components/FH6-iOS-1.4-fex-fex   name=ml1289  versionCode=41  enabled=true
   layout: ${system32}/xtajit64.dll <- files/lib/wine/aarch64-windows/libarm64ecfex.dll
 ```
 
-`madeira_wcp_apply` links that file over `${system32}/xtajit64.dll` *after* the bundle's own
-pass, replacing it — `push-fex-to-device.sh` documents this explicitly. The session log
-confirms it fires: `[wcp] 2 enabled package(s): 8 links, 0 failed` (1 FEX link + 7 wine links).
+`madeira_apply_wcp_components` links that file over `${system32}/xtajit64.dll` *after* the
+bundle's own pass, replacing it — `push-fex-to-device.sh` documents this explicitly, and also
+writes the LiveContainer bundle copy because that is the file that actually loads. The session
+log confirms the link fires: `[wcp] 2 enabled package(s): 8 links, 0 failed` (1 FEX link + 7
+wine links).
 
 That component held `cc91eff8`, a **14 Nov** build whose `strings` contain none of
 `area-state`, `dispatcher-patch`, or `init-post-crt`. So:

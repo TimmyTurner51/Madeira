@@ -60,6 +60,24 @@ done
 DEST="${OUTFILE:-$ROOT/dist/$VERSION-wine.wcp}"
 mkdir -p "$(dirname "$DEST")"
 
+# ntdll.dll is the one module this cannot deliver. The loader opens it by absolute
+# path from the app binary's own <arch>-windows folder (build/ntdll-unix/loader_ios.c,
+# load_ntdll and load_ec_child_ntdll), so a ${system32}/ntdll.dll link is never read
+# and a package carrying it changes nothing at runtime. That was learned the hard way
+# in commit 486d167, after a dozen builds tested a stale ntdll. Say so instead of
+# producing a package that looks like it works.
+for dll in "${DLLS[@]}"; do
+    case "$(printf '%s' "$(basename "$dll")" | tr '[:upper:]' '[:lower:]')" in
+        ntdll.dll)
+            echo "note: $(basename "$dll") cannot be delivered by a .wcp -- the loader reads it" >&2
+            echo "      from the app bundle, not through the prefix. Use tools/wcp/push-wine-to-device.sh," >&2
+            echo "      which writes Documents/Applications/<appid>/arm64ec-windows/ntdll.dll directly." >&2
+            echo "      Packaging it here would install a link that nothing loads." >&2
+            exit 1
+            ;;
+    esac
+done
+
 python3 - "$WORK/profile.json" "$VERSION" "${ENTRIES[@]}" <<'PY'
 import json, sys
 

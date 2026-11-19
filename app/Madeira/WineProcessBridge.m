@@ -821,7 +821,9 @@ static void madeira_overlay_vcruntime32(NSFileManager *fm, NSString *prefix)
 }
 
 /* Imported .wcp components (WCPComponents.swift). The package's files live in
- * Documents/Components/<id>/payload; state.json lists the enabled packages and
+ * Documents/Components/<id>/ -- the staging payload/ directory is MOVED there, so
+ * there is no payload/ prefix (older entries that recorded one are still read).
+ * state.json lists the enabled packages and
  * each package's layout, whose destinations carry one of the folder tokens
  * below. Runs after every bundle link and the VC++ overlays, so an imported
  * file wins for this session. Removing or disabling a package brings the

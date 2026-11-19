@@ -11,7 +11,7 @@
 # The FEX loop is then build -> push -> relaunch -> read the log, with no file
 # picker, no screen automation and no IPA: Madeira links
 # Documents/Components/<id>/files/... over drive_c/windows/system32/xtajit64.dll
-# at the start of the next session (WineProcessBridge.m, madeira_wcp_apply), which
+# at the start of the next session (WineProcessBridge.m, madeira_apply_wcp_components), which
 # happens after the bundle's own pass, and the component's symlink replaces it.
 #
 # state.json is the list WineProcessBridge.m reads, so this rewrites the entry in

@@ -917,9 +917,15 @@ final class WCPComponentsModel: ObservableObject {
     /// proof it was never exported: no `[madeira-env]` line for any of the keys.
     ///
     /// Ordered by id so two runs merge the same way, and so a later-id package
-    /// deterministically wins a key two of them set. Everything here is a
-    /// baseline: this game's own choices and its config lines are written after
-    /// it and win, which is the rule the DroidDeck preset documents.
+    /// deterministically wins a key two of them set.
+    ///
+    /// NOTE on precedence, which differs between the two passes that export this.
+    /// Through THIS pass a component's value is a baseline: the game's own choices
+    /// and its config lines are written after it and win. The ObjC pass in
+    /// WineProcessBridge.m (madeira_apply_wcp_components) runs at session setup,
+    /// after madeira.cfg's env.* lines and the game's, so there the component is the
+    /// LAST writer and wins. Both are true at once; a key that matters should be set
+    /// in one place.
     var launchEnvironment: [(name: String, value: String)] {
         var merged: [String: String] = [:]
         for component in components.filter(\.enabled).sorted(by: { $0.id < $1.id }) {

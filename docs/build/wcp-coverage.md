@@ -31,15 +31,50 @@ its own switches.
 
 | Surface | How |
 |---|---|
-| Every DLL in `arm64ec-windows/`, `aarch64-windows/`, `i386-windows/` | `${system32}` / `${aarch64}` / `${syswow64}` entries; `make-wine-wcp.sh` builds this from rebuilt DLLs |
+| Any DLL in `arm64ec-windows/`, `aarch64-windows/`, `i386-windows/` **except `ntdll.dll`** (see the trap below) | `${system32}` / `${aarch64}` / `${syswow64}` entries; `make-wine-wcp.sh` builds this from rebuilt DLLs |
 | `xtajit64.dll` — the ARM64EC FEX module | `${system32}/xtajit64.dll`; `make-fex-wcp.sh` plus `push-fex-to-device.sh` |
 | `libwow64fex.dll` — the WOW64 FEX module | same package |
 | Any extra PE DLL a component wants to add | any of the four tokens |
 | FEX/vkd3d/Wine environment | the component's `environment` dictionary |
-| The PE half of ntdll (`wine/dlls/ntdll/*.c`) | `${system32}/ntdll.dll` — this is where the `[dec-map]`, `[game-iat]`, `[ud-stub]` and `[ki-path]` probes live |
 
-So the Forza work's FEX changes, Wine PE DLL changes and every decryption probe are all
-pushable. The loop `edit → build → push .wcp → relaunch → read log` already exists for them.
+## The trap: a prefix link is not always the file that loads
+
+The trap has two grades, and the difference matters:
+
+- **`ntdll.dll` — the prefix link is definitively inert.** Both the session image and the
+  32-bit child's are opened by absolute path `dll_dir/<arch>-windows/ntdll.dll`, where
+  `dll_dir` is the app binary's own directory (`build/ntdll-unix/loader_ios.c`: `load_ntdll`,
+  `load_ec_child_ntdll`). Nothing reads the link. `docs/COMPONENTS.md` states this correctly;
+  this document previously did not, and that was wrong.
+- **`xtajit64.dll` — contested, so the push script writes both.** `wine/dlls/ntdll/loader.c`
+  asks for the *Windows* path `C:\windows\system32\xtajit64.dll`, which is the prefix link,
+  and the FH6 record's `[wcp] 2 enabled package(s): 8 links` line shows that path being taken.
+  But commit `486d167` measured the bundle's stale copy winning instead, and later `ec51242`
+  measured the component overriding the bundle. Both observations are in the history because
+  the answer is not stable — so `push-fex-to-device.sh` writes the component *and*
+  `Documents/Applications/<appid>/arm64ec-windows/`, and a test that matters should confirm
+  which file loaded (`rev=` / hash in the log) rather than assume.
+
+The consequence is the important part. **Any iteration on the PE half of ntdll**
+(`wine/dlls/ntdll/*.c`, where `[dec-map]`, `[game-iat]`, `[ud-stub]` and `[ki-path]` live)
+goes through `tools/wcp/push-wine-to-device.sh`, which skips the prefix link for ntdll
+entirely and writes
+
+```
+Documents/Applications/com.willfaust.madeora.app/arm64ec-windows/ntdll.dll
+```
+
+instead. That path only exists because LiveContainer keeps the whole guest app writable; on a
+normal install it does not, and then ntdll is an app rebuild.
+
+`make-wine-wcp.sh` now refuses an ntdll with an explanation, because it used to package one
+into `${system32}/ntdll.dll` where it did nothing — which is how a dozen builds came to test a
+stale loader. Use the push script for ntdll; use a `.wcp` for everything else.
+
+Consequence for how experiments are shaped: the decryption probes are ntdll, so they are
+cheaper than an app rebuild only because of the LiveContainer channel, not because of the
+component system.
+
 
 ## Not replaceable, and why
 
@@ -70,4 +105,5 @@ The remaining Forza Horizon 6 question spans both halves:
 
 So experiments should be shaped to land on the PE side where possible. The KiUser path, the
 `#UD` classification and the decrypt-map probes are all PE-side already, which is why the
-last several runs could be turned around quickly.
+last several runs could be turned around quickly — but through the push script's bundle
+write, not through a `.wcp`.
