@@ -5607,6 +5607,66 @@ struct LibraryFloatingItem: View {
     }
 }
 
+/// An edge swipe opens the in-game menu (ml1312).
+///
+/// The menu's only other way in is `LibraryFloatingItem`'s floating button, which fades
+/// to 30% three seconds after the session starts and is easy to miss on a screen full of
+/// game. Android has a system back button underneath that button; iOS has none, so once
+/// it has faded a player who does not know about it can be stuck with no way back to the
+/// menu at all. This restores the gesture people already use on Android for the same job.
+///
+/// Two invisible strips, one per screen edge, each taking a drag that STARTS inside it and
+/// travels inward: at least `travel` horizontally and further horizontally than
+/// vertically, so a game that scrolls or looks by dragging near an edge still works
+/// (vertical drags are ignored, outward drags are ignored). Because the strips sit above
+/// the game surface, a touch that begins in that margin belongs to the menu and not to the
+/// game — which is why they are narrow, and why they can be narrowed further or removed:
+///
+///   env.MADEIRA_EDGE_MENU       1 (default) or 0 to remove the strips entirely
+///   env.MADEIRA_EDGE_MENU_WIDTH the margin in points, default 18, clamped to a quarter of
+///                               the screen's width
+///
+/// Nothing here runs while the starting screen or the menu itself is up: the starting
+/// screen has its own controls and the menu is already open.
+struct LibraryEdgeMenu: View {
+    let viewport: CGSize
+    /// How far inward the finger must travel before the menu opens. Long enough that a
+    /// stray touch in the margin is not a gesture, short enough to feel like a swipe.
+    private static let travel: CGFloat = 44
+
+    private static var margin: CGFloat {
+        /// The strip's width in points. Default 18: narrow enough that a game's own
+        /// edge controls still get the rest of the margin, wide enough to hit with a
+        /// thumb without aiming.
+        let configured = Int(MadeiraConfig.get("edge-menu-width") ?? "") ?? 18
+        return CGFloat(max(0, configured))
+    }
+
+    var body: some View {
+        let width = min(Self.margin, max(0, viewport.width / 4))
+        HStack(spacing: 0) {
+            strip(inward: width, fromLeadingEdge: true)
+            Spacer(minLength: 0)
+            strip(inward: width, fromLeadingEdge: false)
+        }
+        .frame(width: viewport.width, height: viewport.height)
+    }
+
+    @ViewBuilder private func strip(inward width: CGFloat, fromLeadingEdge: Bool) -> some View {
+        Color.clear
+            .frame(width: width)
+            .contentShape(Rectangle())
+            .highPriorityGesture(
+                DragGesture(minimumDistance: 12, coordinateSpace: .local).onEnded { value in
+                    let dx = value.translation.width, dy = value.translation.height
+                    guard abs(dx) >= Self.travel, abs(dx) > abs(dy) else { return }
+                    guard fromLeadingEdge ? dx > 0 : dx < 0 else { return }
+                    LibraryModel.shared.showMenu()
+                }
+            )
+    }
+}
+
 /// Everything the library draws over a running session: the starting screen,
 /// the menu button, the performance overlay, live logs and the in-game menu.
 /// It lives in TouchControlsOverlay's window, which is above the game surface.
@@ -5669,6 +5729,12 @@ struct LibraryHUD: View {
                 if model.liveLogs && !model.startingScreen { LibraryLiveLogs().frame(maxWidth: 550, maxHeight: 140).padding(.top, Self.topInset(geo) + 60).padding(.horizontal, 12).allowsHitTesting(false) }
                 if !model.sessionMessage.isEmpty && !model.startingScreen { Text(model.sessionMessage).font(.caption).padding(10).background(.regularMaterial, in: Capsule()).frame(maxWidth: .infinity).padding(.top, Self.topInset(geo) + 12).allowsHitTesting(false) }
                 if !model.startingScreen { LibraryFloatingItem(isMenu: true, viewport: geo.size, insets: geo.safeAreaInsets) }
+                // An edge swipe is the menu's second way in, for after the floating button
+                // above has faded (ml1312). Above the game surface, so it is added here
+                // rather than in the game view; absent while the menu is already open.
+                if !model.startingScreen && !model.menu && MadeiraConfig.flag("MADEIRA_EDGE_MENU") {
+                    LibraryEdgeMenu(viewport: geo.size)
+                }
                 if model.menu {
                     Color.black.opacity(SessionMenuBackground.blur ? 0.3 : 0.5).ignoresSafeArea().onTapGesture { model.menu = false }.transition(.opacity)
                     (bindsPage ? AnyView(bindsMenu) : assistPage ? AnyView(assistMenu) : AnyView(menu))
