@@ -2946,6 +2946,104 @@ The two files also share a byte-identical 0x28-byte marker tail, including
 `m[+0x10] = 0xfe273a55909090c4`, so the marker is a **format constant**, not
 per-file authentication: only `m[+8]` varies, and `m[-8]` is its checksum.
 
+### The patch decryption is an integer-only LCG, and its seed is the KEY
+
+This is the link that was missing between "the initialiser enumerates code sections"
+and "the entry stops being ciphertext". It is now decoded, and it is short.
+`0x53cc212` looks up **directory entry 3**, loads the multiplier as a literal, and
+walks the records:
+
+```
+0x53cc22c  mov  edx, 3                       ; directory entry 3
+0x53cc238  call 0x145510334                  ; -> pointer, count
+0x53cc23d  movabs rbx, 0xda942043da942043    ; MULT, a compile-time literal
+```
+
+Per record `r` (0x15 handled at `0x53cc26c`, 0x16 at `0x53cc480`):
+
+| field | meaning |
+|---|---|
+| `r[+0x30]` | record type, must be `0x15` or `0x16` |
+| `r[+0x08]` | length |
+| `r[+0x10]` | destination RVA, made absolute by `+ [rva 0xab885f0]` |
+| `r[+0x18]` | integrity value, must equal `~r[+0x20]` |
+| `r[+0x20]` | the value that is inverted for that comparison |
+| `r[+0x31]` | the payload, `length` bytes |
+
+Then:
+
+```
+memcpy(module_base + rva, r + 0x31, length)      ; 0x53cc28d
+acc = (length ^ KEY) * MULT                      ; 0x53cc2b8 / 0x53cc4b9
+for each whole qword of the destination:         ; 0x53cc2d2
+    dest ^= acc ; dest += 8 ; acc *= MULT
+for each remaining byte:                         ; 0x53cc2ec
+    dest ^= acc & 0xff ; acc >>= 8
+```
+
+**The three globals are one address**, which is the cleanest possible confirmation
+that this is a single mechanism rather than three coincidences:
+
+```
+0x53cbf7e  mov [rip+0x57bc5cb], rax   -> rva 0xab88550   stores directory entry 2
+0x53cc2b8  xor rax, [rip+0x57bc291]   -> rva 0xab88550   seed for type 0x15
+0x53cc4b9  xor rax, [rip+0x57bc090]   -> rva 0xab88550   seed for type 0x16
+```
+
+So the `KEY` published from directory entry 2 **is** the patch-decryption key. The
+model that had to be inferred from structure is now an equation:
+`plaintext = record_data XOR LCG(length ^ KEY)`, and the only unknown left is the
+container contents.
+
+Two consequences, both important:
+
+1. **This is platform-independent arithmetic.** 64-bit multiply, xor, shift, and a
+   `memcpy`. No AES, no dispatch, no protection subtlety in the keystream. Given the
+   same record data the phone and Windows produce identical bytes, so this step
+   cannot fail because of an emulated instruction or a CPU-feature difference.
+2. **The on-disk `.text` bytes are a tripwire, not ciphertext.** `memcpy` runs
+   before the XOR, so the record data replaces whatever was at the destination. The
+   `ea e9 6b e6 14` at the faulting entry is never decrypted; it is overwritten.
+   Testing `LCG(on_disk_stub, len)` and expecting a prologue is a category error.
+   It was made once here and is now pinned as a test so it is not made again — and
+   the prologue the earlier revision quoted (`48 89 7c 24 10`) is simply the
+   *untouched original bytes at +5*, which the 5-byte tripwire displaces.
+
+`tools/fh6-patch-decrypt.py` implements the loop exactly and validates 25 of its own
+properties, including the three-site identity, that the seed mixes in the length (so
+a stream is not a prefix of a longer one), and that the cipher round-trips.
+`tests/host/check-fh6-patch-decrypt.py` pins the record layout and the loop against
+the instruction bytes.
+
+### The complete chain, and what it means for the fault
+
+Putting the three sections above together, the failure is not mysterious any more:
+
+```
+Fanatec.Devices.bin
+   -> marker scan (0x1455103ac), Salsa20 body decode (0x1454fb85c)
+   -> directory table (payload base = table+0x308)
+        entry 0 : gate -- if missing, the object is destroyed at 0x53cc015
+        entry 2 : first qword -> global rva 0xab88550  = KEY
+        entry 3 : patch records
+   -> for each record: memcpy(base+rva) + LCG(length ^ KEY, MULT)
+   -> the 0xEA 0xE9 tripwires in .text are replaced by real code
+   -> 0x536d6f1 calls 0x537099c, which now executes
+```
+
+Every step is integer-only and driven by file bytes. There is no step here that can
+differ between Android and iOS *given the same inputs*. That narrows the remaining
+causes to the ones that are about inputs and reachability rather than arithmetic:
+
+* the container is not reached, or not reached with the file's real bytes;
+* **parse #1 (`0x53cbbe8`) succeeds first and pre-empts the file entirely**;
+* the destination pages are not writable when the `memcpy` and `xor` run
+  (`0x53cc28d` writes to `module_base + rva` with no `VirtualProtect` of its own).
+
+The third is the one that looks most like a platform-fidelity bug and is the next
+thing to check, because it is the only step whose success depends on our memory
+protection semantics rather than on arithmetic.
+
 ### The directory accessor is decoded exactly
 
 `0x145510334(obj, index, &ptr, &len, &third)`:
