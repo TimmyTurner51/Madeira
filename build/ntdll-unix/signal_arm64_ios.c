@@ -7318,41 +7318,75 @@ dispatch_guest_fault:
                             else
                                 dprintf( STDERR_FILENO, "[rsp-trunc]   x86 @rip UNREADABLE\n" );
 
-                            /* iOS-Madeira ml333: is the guest code we EXECUTE the guest code that was
-                             * LOADED?
+                            /* ml1215: the ml333 question, asked properly.
                              *
-                             * ml332's fatal was c000001d with the bytes at guest RIP reading
-                             * `cc 0f 0b` = int3; ud2 -- Chromium's IMMEDIATE_CRASH(). But the device's
-                             * own libcef.dll has completely different bytes at that RVA (verified
-                             * offline against the file pulled from the container; single libcef load,
-                             * base confirmed). So in-memory guest code != on-disk guest code, and the
-                             * three explanations need separating rather than guessing:
-                             *   (a) the PE mapping is fine and only the POOL COPY we execute is wrong
-                             *       -- a mapping/copy bug on our side,
-                             *   (b) both differ from the file -- something overwrote guest code,
-                             *   (c) the RIP is bogus and neither is meaningful.
-                             * Print the same 16 bytes from the pool copy next to the PE mapping. If
-                             * they differ, it is (a); if they agree but both differ from the file,
-                             * it is (b). Either answer names the bug; silence is impossible because
-                             * the translate result is printed even when it is an identity. */
+                             * FEX decodes guest code through the ml1270 fetch alias
+                             * (IosJitSMCFetch -> the pool copy), because iOS cannot grant
+                             * W+X on a PE image page: a store to such a page is
+                             * Mach-emulated into that copy. The bytes FEX decodes are
+                             * therefore the POOL copy's, and a protector that decrypts in
+                             * place only becomes visible if its store reached the copy.
+                             *
+                             * ml333 printed the pool copy ALONE, so it could not show a
+                             * split between the two views: identical ciphertext on both
+                             * sides is indistinguishable from "the PE view was decrypted
+                             * and the copy was not". Print both and state whether they
+                             * agree. Differ = the store landed in one view only -- our
+                             * bug, and exactly the way FEX would keep decoding ciphertext
+                             * with the decryption having run. Agree = the split is not
+                             * the answer and the protector really has not written yet. */
                             {
                                 extern void *ios_jit_translate_addr( void *addr );
-                                unsigned char pcode[16];
+                                unsigned char pe_code[16], pool_code[16];
                                 void *pool_rip = ios_jit_translate_addr( (void *)cs[0] );
+                                mach_vm_size_t got_pe = 0, got_pool = 0;
+                                static uint32_t SplitCount = 0;
 
-                                g = 0;
+                                got_pe = 0;
+                                if (cs[0] && mach_vm_read_overwrite( mach_task_self(),
+                                        (mach_vm_address_t)cs[0], sizeof(pe_code),
+                                        (mach_vm_address_t)pe_code, &got_pe ) != KERN_SUCCESS)
+                                    got_pe = 0;
+
+                                got_pool = 0;
                                 if (pool_rip && pool_rip != (void *)cs[0] &&
                                     mach_vm_read_overwrite( mach_task_self(),
-                                        (mach_vm_address_t)pool_rip, sizeof(pcode),
-                                        (mach_vm_address_t)pcode, &g ) == KERN_SUCCESS &&
-                                    g == sizeof(pcode))
+                                        (mach_vm_address_t)pool_rip, sizeof(pool_code),
+                                        (mach_vm_address_t)pool_code, &got_pool ) == KERN_SUCCESS &&
+                                    got_pool != sizeof(pool_code))
+                                    got_pool = 0;
+
+                                if (SplitCount < 4) {
+                                    ++SplitCount;
+                                    dprintf( STDERR_FILENO,
+                                             "[code-split] ml1215 guest=%p pool=%p pe=%s pool=%s agree=%s\n",
+                                             (void *)cs[0], pool_rip,
+                                             got_pe ? "yes" : "unreadable",
+                                             got_pool ? "yes" : (pool_rip == (void *)cs[0] ? "identity" : "unreadable"),
+                                             (!got_pe || !got_pool) ? "n/a"
+                                                 : (memcmp( pe_code, pool_code, sizeof(pe_code) ) ? "NO" : "yes") );
+                                    if (got_pe)
+                                        dprintf( STDERR_FILENO,
+                                                 "[code-split]   PE  : %02x %02x %02x %02x %02x %02x %02x %02x"
+                                                 " %02x %02x %02x %02x %02x %02x %02x %02x\n",
+                                                 pe_code[0],pe_code[1],pe_code[2],pe_code[3],pe_code[4],pe_code[5],pe_code[6],pe_code[7],
+                                                 pe_code[8],pe_code[9],pe_code[10],pe_code[11],pe_code[12],pe_code[13],pe_code[14],pe_code[15] );
+                                    if (got_pool)
+                                        dprintf( STDERR_FILENO,
+                                                 "[code-split]   POOL: %02x %02x %02x %02x %02x %02x %02x %02x"
+                                                 " %02x %02x %02x %02x %02x %02x %02x %02x\n",
+                                                 pool_code[0],pool_code[1],pool_code[2],pool_code[3],pool_code[4],pool_code[5],pool_code[6],pool_code[7],
+                                                 pool_code[8],pool_code[9],pool_code[10],pool_code[11],pool_code[12],pool_code[13],pool_code[14],pool_code[15] );
+                                }
+
+                                if (pool_rip && pool_rip != (void *)cs[0] && got_pool)
                                     dprintf( STDERR_FILENO,
                                              "[guest-code] rev=ml333 pool_rip=%p (PE %p): "
                                              "%02x %02x %02x %02x %02x %02x %02x %02x"
                                              " %02x %02x %02x %02x %02x %02x %02x %02x\n",
                                              pool_rip, (void *)cs[0],
-                                             pcode[0],pcode[1],pcode[2],pcode[3],pcode[4],pcode[5],pcode[6],pcode[7],
-                                             pcode[8],pcode[9],pcode[10],pcode[11],pcode[12],pcode[13],pcode[14],pcode[15] );
+                                             pool_code[0],pool_code[1],pool_code[2],pool_code[3],pool_code[4],pool_code[5],pool_code[6],pool_code[7],
+                                             pool_code[8],pool_code[9],pool_code[10],pool_code[11],pool_code[12],pool_code[13],pool_code[14],pool_code[15] );
                                 else
                                     dprintf( STDERR_FILENO,
                                              "[guest-code] rev=ml333 pool_rip=%p (PE %p) -- %s\n",
