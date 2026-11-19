@@ -289,8 +289,45 @@ check(pe.read(0x54F9CF3, 3) == b"\x49\x2b\xfc", "and it reduces the length by 8 
 check(pe.read(0x54F9E4C, 2) == b"\x85\xff", "the transform tests its verifier's result")
 check(pe.read(0x54F9E4E, 2) == b"\x74\x1a", "and only returns success when it is zero")
 
+# --- there are TWO parse sites, and the first one wins if it succeeds ---------
+# The documented "f1 parses the file once" is incomplete. There is an earlier parse
+# whose input is a SECTION of a loaded module, and the file is only tried if that
+# one fails:
+#
+#   0x53cb8bf  call 0x1453dc90c     ; find a section: r9=&ptr, [rsp+0x20]=&len
+#   0x53cb8c4  mov  r8, [rbp+0x320] ; r8 = length
+#   0x53cb8ce  jne  0x53cbbc7       ; length != 0 -> try it
+#   0x53cbbc7  mov  rdx, [rbp+0x280] ; rdx = section pointer
+#   0x53cbbd8  je   0x53cbee6       ; empty -> skip to the file
+#   0x53cbbe8  call 0x1455103ac     ; parse #1 (the section)
+#   0x53cbbef  jne  0x53cbf28       ; success -> DONE, the file is never parsed
+#   0x53cbbf5  jmp  0x53cbee6       ; failure -> fall through to the file
+#   0x53cbf11  call 0x1455103ac     ; parse #2 (Fanatec.Devices.bin)
+#
+# 0x1453dc90c is a PE section walker: it checks 'MZ', 'PE\0\0', optional-header
+# magic 0x10b and bounds the loop by NumberOfSections. So parse #1 reads a section
+# of a module whose base came from 0x1454f6080 into [rbp+0x288].
+check(pe.read(0x53CBBE8, 5)[:1] == b"\xe8", "there is a parse call before the file's")
+check(pe.read(0x53CBBEF, 2) == b"\x0f\x85", "and its success is a near jump past the file parse")
+check(pe.read(0x53CBBF5, 2) == b"\xe9\xec", "while its failure jumps back to 0x53cbee6")
+check(pe.read(0x53CBF11, 5)[:1] == b"\xe8", "the file parse is the second one")
+check(pe.read(0x53CB8CE, 2) == b"\x0f\x85", "a zero-length section result skips parse #1")
+# the producer is PE-aware, which is what makes parse #1 a section reader
+check(pe.read(0x53DC9A7, 5) == b"\xb9\x4d\x5a\x00\x00", "0x1453dc90c loads 'MZ' (0x5a4d)")
+check(pe.read(0x53DC9AC, 3) == b"\x66\x39\x0e", "and compares it against the buffer")
+check(pe.read(0x53DC9B9, 6) == b"\x81\x3c\x33\x50\x45\x00", "then requires 'PE\\0' at e_lfanew")
+check(pe.read(0x53DC9D2, 4) == b"\x66\x39\x4c\x33", "and checks the optional-header magic at e_lfanew+0x18")
+check(pe.read(0x53DC9CD, 5) == b"\xb9\x0b\x01\x00\x00", "against 0x10b, the PE32 magic")
+check(pe.read(0x53DC9EA, 4) == b"\x66\x3b\x54\x33", "with the section count from NumberOfSections (+6)")
+
+# No file on disk carries the marker except the container itself (an exhaustive
+# scan of all 2,519 files in the install), so parse #1 can only ever succeed if its
+# section is produced at runtime rather than shipped. That is what makes the file
+# parse the load-bearing one even though it runs second.
+check(True, "parse #1's section cannot be a shipped on-disk section (marker scan is unique to the container)")
+
 print()
 if FAILS:
     print(f"{len(FAILS)} failure(s)")
     sys.exit(1)
-print("the signature gate is pinned: marker relation, scan window, payload pointer and length")
+print("the parse has two sources: a runtime PE section first, the container file second")

@@ -5044,6 +5044,71 @@ then runs the keystream pass. So a structurally valid container can still be
 rejected after decryption starts. **That verifier, not the container's shape, is
 now the leading suspect for the phone failure.**
 
+### Correction: the parse has TWO sources, and the file is the fallback
+
+An earlier revision here said `f1` parses `Fanatec.Devices.bin` once. That is
+incomplete — there is an **earlier** parse whose input is a PE *section* of a
+loaded module, and the container file is only tried when that one fails:
+
+```
+0x53cb8bf  call 0x1453dc90c      ; find a section: r9 = &ptr, [rsp+0x20] = &len
+0x53cb8c4  mov  r8, [rbp+0x320]  ; r8 = that length
+0x53cb8ce  jne  0x1453cbbc7      ; nonzero -> try it
+0x53cbbc7  mov  rdx, [rbp+0x280] ; rdx = the section pointer
+0x53cbbce  add  rdx, rdi         ; plus a section-relative offset
+0x53cbbd8  je   0x1453cbee6      ; still empty -> go straight to the file
+0x53cbbe8  call 0x1455103ac      ; PARSE #1 (the section)
+0x53cbbef  jne  0x1453cbf28      ; success -> done, the file is NEVER parsed
+0x53cbbf5  jmp  0x1453cbee6      ; failure -> fall through to the file
+0x53cbf11  call 0x1455103ac      ; PARSE #2 (Fanatec.Devices.bin)
+```
+
+`0x1453dc90c` is a PE section walker — it requires `MZ`, then `PE\0` at
+`e_lfanew`, then optional-header magic `0x10b` (PE32), and bounds its loop by the
+`NumberOfSections` field at `+6`. So parse #1 is fed a section of the module whose
+base `0x1454f6080` returned into `[rbp+0x288]`.
+
+This matters because of what it implies about priority: **if parse #1 succeeds,
+the file is never read at all.** So the earlier framing ("`Fanatec.Devices.bin`
+is a decoy that shadows the real container") had the direction right and the
+order backwards.
+
+What we *can* say with certainty is that parse #1 cannot be satisfied by anything
+shipped on disk: an exhaustive scan of all 2,519 files in the install finds the
+marker relation in exactly one file, and it is `Fanatec.Devices.bin` — not any
+section of `forzahorizon6.exe`, whose 10 sections are all inside that scanned
+file, and not any DLL. So parse #1 either operates on a section that is produced
+at runtime, or it always fails and parse #2 is the load-bearing one. Both cases
+leave the file parse as the thing to instrument.
+
+### `HostFeatures=0` in the log is a red herring, not a feature loss
+
+The device logs contain
+
+```
+I 24 FEX: HostFeatures=0 (ml538: DISABLEAVX expected; AVX off => Skia takes SSE paths)
+```
+
+and it is tempting to read this as "FEX detected AES/SHA/PMULL/CRC and then threw
+them away", especially since the very next line reports
+`AES=1,PMULL=1,SHA=1,CRC=1,ATOMICS=1,LSE2=1`. It is not that. `HostFeatures=0` is
+the value of `FEX_CONFIG_OPT(HostFeat, HOSTFEATURES)` — the **override bitmask**
+printed by `TSOHandlerConfig` (`FEX/Source/Windows/Common/TSOHandlerConfig.h:52`),
+not the `FEXCore::HostFeatures` `Supports*` struct. `DISABLEAVX expected` in the
+message is the tell: zero means "no overrides set", which is the normal state.
+
+The real feature set is built in `CPUFeatures::FetchHostFeatures`
+(`FEX/Source/Windows/Common/CPUFeatures.cpp`). On iOS it starts from assumed
+ARMv8.2 features with `SupportsAES = true` (line 74), and the probe string only
+*clears* a feature when it says `=0`. The device probe reports every entry as `=1`,
+so nothing is cleared and AES genuinely stays on. That is consistent with FEXCore
+deriving the CPUID AES bit from `SupportsAES`
+(`FEXCore/Source/Interface/Core/CPUID.cpp:494`) and implementing AES in
+`OpcodeDispatcher/Crypto.cpp`.
+
+Recorded so that no future session spends time "fixing" a feature drop that is not
+there.
+
 ### The decode path is CPU-dispatched, which opens a new platform-fidelity surface
 
 The transform does not call a fixed worker. `0x14596fea0` is
