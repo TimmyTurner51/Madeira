@@ -189,13 +189,14 @@ The lesson is the same one this document already learned about grepping for `ski
 that fails to *compile* and a test whose assertion *fails* look identical in a pass/fail
 count, and only the second one is news about the product.
 
-Seven of those eight are the same pattern: a branch commit improved the product, and a
-test that pinned the old shape failed loudly instead of silently passing. That is the right
-outcome, and nothing runs these automatically, which is why they accumulated.
+The older entries in the table above follow the same pattern: a branch commit improved the
+product, and a test that pinned the old shape failed loudly instead of silently passing.
+That is the right outcome, and nothing runs these automatically, which is why they
+accumulated.
 
 ### Environmental, not this branch
 
-The remaining 24 fail before reaching any assertion of ours:
+The remaining 17 fail before reaching any assertion of ours:
 
 - **Linux-only host tests.** They compile harnesses that call `process_vm_readv`,
   `memfd_create`, `MAP_FIXED_NOREPLACE`, or pass `--64` to clang: `check-aux-iat-heal`,
