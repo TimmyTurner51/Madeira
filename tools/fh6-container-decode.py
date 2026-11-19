@@ -34,11 +34,9 @@ and init #2 writes `ctx+0x270 <- buf[0x20:0x40]`, argument 5, the nonce/input.
 
 So, entirely from the file:
 
-    KEY32   = file[0x00:0x20]
-    NONCE32 = file[0x20:0x40]
-    block32 = Salsa20Block(key=KEY32, input=NONCE32[0:16])   0x145983840
-    stream  = HSalsa20(input16=NONCE32[0x10:0x18]||0^8, key32=block32)  0x145970010
-    plain   = ct[0x10:] XOR Salsa20Stream(stream, nonce=file[-8:])
+    Ko      = X25519(scalar=file[0x00:0x20], u=file[0x20:0x40])   0x597a470
+    K       = HSalsa20(key32=Ko, input16=file[-8:] || Ko[8:16])   0x145983840
+    plain   = ct[0x10:] XOR Salsa20Stream(K, iv8=Ko[16:24])        0x597be10
 
 There is no runtime secret and no per-process randomisation anywhere in that chain,
 which is consistent with 0x14553a900 being memset rather than an RNG.

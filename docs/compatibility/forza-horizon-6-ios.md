@@ -3165,12 +3165,97 @@ when it is only the *input* to the derivation, used a zero IV, and skipped the 0
 `[rcx]=s0, +4=s5, +8=s10, +0xc=s15, +0x10=s6, +0x14=s7, +0x18=s8, +0x1c=s9` — the
 HSalsa20 extraction order, with no feed-forward add.
 
-**Status: the schedule is fully specified but not yet reproducing.** The variant sweep
-in `tools/fh6-container-decode.py` still scores 0/32 descriptors, so the counter/nonce
-assembly inside the stream cipher (`0x597f690`) is not right yet. That function builds
-a 32-byte input from a 16-byte nonce at `[r15]` plus a counter at `[r15+0x10]` that
-advances by 0x20 per block, and the exact split between its two halves is the remaining
-unknown. Everything above it is resolved.
+### The derive is X25519, not a Salsa20 KDF
+
+Tracing the dispatch chain all the way down corrects the earlier reading. There are two
+separate dispatch tables, and the earlier note pointed at the wrong one:
+
+| pointer at | vtable | slot 0 |
+|---|---|---|
+| rva `0x900f2c0` | `0x900f3b0` | **`0x597a470` — the derive** |
+| rva `0x900f2c8` | `0x900f3c0` | `0x597be10` — the Salsa20 **keystream generator** |
+
+`0x597be10` is not the derive. Reading its body shows what it really is: it copies 8
+bytes from its input pointer, zero-fills the next 8, copies a 32-byte key, then emits
+64-byte blocks and increments an 8-byte counter, i.e. `keystream(out, len, iv8, key32)`.
+
+`0x597a470` is the derive, and its body is unmistakably **curve25519**:
+
+```
+0x597a4e5  and  al, 0xf8          ; scalar clamp, byte 0
+0x597a511  byte [rbp+0x9f] = al   ; byte 31 = (b & 0x3f) | 0x40
+0x597a52d  mov  ecx, 0xfe         ; 254 -- the ladder walks bits 254..0
+0x597a591  movzx edi, [rbp+rax+0x80] ; extract ladder bit
+0x597a987  jns  loop
+...
+0x597a799  imul rdi, rax, 0x1db42 ; 121666, curve25519's (a-2)/4 constant
+0x597a9f5  call 0x145984700       ; x2 * z2^-1 -> the 32-byte output
+```
+
+The clamp (`k[0] &= 0xf8`, `k[31] = (k[31] & 0x3f) | 0x40`) is the standard X25519
+clamp; the `0x3f` mask clears bit 255 and the `| 0x40` sets bit 254, which is identical
+in effect to RFC 7748's `& 127 | 64`. The `0x1db42` = 121666 literal is the giveaway.
+
+So, with `scalar = file[0:0x20]` and `u = file[0x20:0x40]`:
+
+```
+Ko = X25519(clamp(file[0x00:0x20]), file[0x20:0x40])
+```
+
+That answers the question the marker scan could not: the "KEY" is a **curve scalar**,
+so no encoding of it could ever appear in the image. It is still fully data-supplied
+and fully deterministic, so the offline decode remains possible.
+
+### init #2 is what fills the IV slots
+
+An earlier note said `ctx+0x2b0` is written only by the file tail. The order is richer:
+
+```
+init #2 (0x1454fb708):
+  ctx+0x270..0x28f <- file[0x20:0x40]        ; via the caller's buffer
+  ctx+0x2b0..0x2cf <- 0                      ; 32 bytes cleared
+  derive(rcx=ctx+0x290, rdx=ctx+0x270, r8=ctx+0x230)   ; 0x14596e110
+  ctx+0x2b0..0x2bf <- ctx+0x290[0:16]        ; on success
+  ctx+0x2c0..0x2cf <- ctx+0x290[16:32]
+```
+
+and only then does the decode wrapper overwrite the first 8 bytes:
+
+```
+0x54f9d5e  lea r13, [rbx+0x2b0]
+0x54f9d75  ; source = ct + ct_len - 8, dest = ctx+0x2b0, count = 8
+```
+
+So the 16-byte HSalsa20 input is `file[-8:] || Ko[8:16]`, and the keystream's 8-byte
+IV is `ctx+0x2c0` = `Ko[16:24]`. That is a much tighter constraint than "the tail is
+the nonce", and it is what the tool now implements.
+
+### Status: still not reproducing, and the remaining gap is localised
+
+`tools/fh6-container-decode.py` and a 36-combination sweep (scalar direction, HSalsa20
+input, HSalsa20 output permutation, stream IV, and nonce/counter order) all land on the
+ciphertext's own zero-fraction, i.e. no signal. So one link is still wrong. The
+remaining suspect is the state assembly inside the 20-round core, `0x14598c200`, which
+`0x14598c570` calls after writing the round count as its 5th argument:
+
+```
+0x598c570  sub  rsp, 0x38
+0x598c574  mov  dword [rsp+0x20], 0x14    ; rounds = 20, forwarded as arg 5
+0x598c57c  call 0x14598c200
+```
+
+`0x14598c200` also takes an optional 16-byte constant override in `r9` (the
+`test r9,r9 / mov ebx,0x79622d32` pattern seen in `0x145983840`). The next step is to
+read where it places `[rdx]` (input) and `[r8]` (key) in the 16-word state -- that
+placement, not the algorithm, is what is still unmeasured.
+
+**Negative result, recorded so it is not retried:** executing the code under Unicorn is
+not available on this machine. `import unicorn` gives 2.1.4, but *every* emulation
+fails with `UC_ERR_FETCH_UNMAPPED` -- including a three-byte `xor eax,eax / ret` in a
+freshly mapped page -- so it is a broken JIT build, not a mapping error on our side.
+`pip install unicorn==2.0.1` fails to build a wheel. `tools/fh6-emulate.py` is left in
+the tree with the harness complete so it works if a fixed unicorn appears, but it is
+not evidence today.
 
 ### The byte budget closes exactly, and the key is derived through a dispatch
 
