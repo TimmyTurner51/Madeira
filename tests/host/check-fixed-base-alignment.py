@@ -159,6 +159,37 @@ _mfa = src[_mfa:src.find("\n}\n", _mfa)]
 check("28,416" not in _mfa or "do not claim" in _mfa,
       "map_fixed_area does not claim to explain the 28,416 Mach refusals")
 
+# --- 8. the model constants come from the real binary ----------------------
+# BASE0 was derived from the hunt expression, and this recomputes it from the PE
+# header of the reference image so a wrong constant cannot silently pass.
+ref = ROOT / "Reference/forzahorizon6.exe"
+if ref.exists():
+    import struct
+    img = ref.read_bytes()
+    _pe = struct.unpack_from("<I", img, 0x3C)[0]
+    _opt = _pe + 24
+    image_base = struct.unpack_from("<Q", img, _opt + 24)[0]
+    size_of_image = struct.unpack_from("<I", img, _opt + 56)[0]
+    derived = image_base + 0x2000 + size_of_image
+    check(derived == BASE0,
+          "image base + 0x2000 + SizeOfImage reproduces BASE0 from the PE header",
+          "derived %#x vs BASE0 %#x" % (derived, BASE0))
+    check((derived & GM) == 0, "the hint is 4 KB aligned (a legal Windows request)")
+    check((derived & HM) != 0, "the hint is NOT 16 KB aligned (what the old guard refused)")
+    # the padded span must not overlap the image itself
+    pad_start, pad_end = padded(derived, SIZE)
+    image_end = image_base + size_of_image
+    check(pad_start >= image_end,
+          "the padding does not reach back into the image",
+          "pad_start %#x, image_end %#x" % (pad_start, image_end))
+    check(pad_start == image_end,
+          "here the padding lands exactly on the image end (one host page is free)",
+          "pad_start %#x, image_end %#x" % (pad_start, image_end))
+    check(image_end % 0x4000 == 0,
+          "the image ends on a host page boundary, which is why padding is safe here")
+else:
+    print("SKIP: Reference/forzahorizon6.exe absent, cannot verify BASE0 against it")
+
 print()
 if failures:
     print("check-fixed-base-alignment: FAIL (%d)" % len(failures))

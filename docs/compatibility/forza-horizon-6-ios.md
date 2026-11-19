@@ -3372,3 +3372,29 @@ refusals that made the sample unrepresentative in the first place.
 first 12 Mach outcomes, then every 4096th of each. The next run therefore answers
 in a handful of lines: whether the hunt starts at `0x14b3c2000`, how many
 requests were padded, and where the arena finally landed.
+
+### The first request, computed from the PE header (no log, no device)
+
+`tests/host/check-fixed-base-alignment.py` now derives the first request from
+`Reference/forzahorizon6.exe` instead of asserting it:
+
+```
+SizeOfImage            0xb3c0000
+image base             0x140000000
+base + 0x2000 + SizeOfImage = 0x14b3c2000
+   & 0xfff  (4 KB)  = 0x0     -> a legal Windows request
+   & 0x3fff (16 KB) = 0x2000  -> what the old guard refused
+```
+
+and the padded span starts at `0x14b3c0000`, which is exactly the image end, one
+free host page above the image. So:
+
+- the request is legal and Windows honours it;
+- the old guard refused it, because the host cannot express 4 KB granularity;
+- padding is safe here for a structural reason (the image ends on a host page
+  boundary), not by luck, and the test asserts that boundary;
+- if the arena is granted at `0x14b3c0000` on the next run, the hunt ends on its
+  first attempt instead of ~28,000.
+
+The test also verifies that `0x14b3c0000` does not reach back into the image,
+which is the failure mode the original guard was written to prevent.
