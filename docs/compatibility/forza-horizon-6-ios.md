@@ -3044,6 +3044,34 @@ The third is the one that looks most like a platform-fidelity bug and is the nex
 thing to check, because it is the only step whose success depends on our memory
 protection semantics rather than on arithmetic.
 
+**Corrected while checking it:** an earlier working note in this session claimed the
+gadget write at `0x53cafe7` "runs even when VirtualProtect fails". That is backwards,
+and the code is worth stating correctly because it decides whether a protection
+failure is silent. `0x1454f6530` converts an NTSTATUS with `setns`
+(`0x54f6568`: `test eax,eax` / `setns cl` / `mov eax,ecx`), so it returns **1 on
+success**, matching the note at `0x1453caf8e` above. The sequence is therefore:
+
+```
+0x53cafa4  ebx = 3                     ; three attempts
+0x53cafae  sub rbx, 1
+0x53cafc9  call protect(rva, 0x2000, 0x40, &old)
+0x53cafce  test eax, eax
+0x53cafd0  jne  0x53cafe2              ; SUCCESS jumps straight to the write
+0x53cafd2  flush instruction cache     ; only reached on FAILURE
+0x53cafda  if (rbx > 0) retry
+0x53cafdf  sub rbx, 1                  ; exhausted -> rbx = -1
+0x53cafe2  if (rbx <= 0) skip the write
+0x53cafe7  mov [page], gadget          ; the decrypt-map pointer
+```
+
+So the write is gated on the protect **succeeding**: a failure is retried three times
+and then the patch is *skipped*, and the instruction cache is never flushed for it.
+If our `NtProtectVirtualMemory` returns a failure for these pages, the protector
+silently does nothing and the entry stays ciphertext — which would look exactly like
+the `#UD` we have. That makes "does our protect succeed at these addresses" the
+sharpest remaining device question, and it is answerable by logging the return value
+at `0x53cafd0` rather than by inferring from the fault.
+
 ### The directory accessor is decoded exactly
 
 `0x145510334(obj, index, &ptr, &len, &third)`:
