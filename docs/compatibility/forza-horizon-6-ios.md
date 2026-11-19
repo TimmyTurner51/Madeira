@@ -3043,3 +3043,81 @@ tools/local/fh6-control.sh --keep   # leaves the harness dir in the bottle
 
 The script removes its files from the bottle afterwards; a scratch bottle created while
 developing this was deleted, so the bottle list is back to `Steam` only.
+## 2026-11-19 — the arena hunt, read out of the code
+
+The control run left one question: where does the 16 MB + 64 KB arena hint come from?
+It is answerable statically, and the answer is tighter than expected.
+
+`0x1001000` appears **exactly once** in every executable section of the image, at
+`0x53cb27a` — inside the same initialiser group that writes the redirect-map globals
+(`0x53cb0b9`, `0x53cb115`). The surrounding code is the allocator:
+
+```
+0x53cb253  mov  rbx, [rip + 0x57bd396]     ; global 0xab885f0
+0x53cb25a  add  rbx, 0x2000
+0x53cb261  add  rbx, [rip + 0x57bd390]     ; global 0xab885f8
+0x53cb268  and  rbx, rdi                   ; round to the allocation mask
+0x53cb26b  cmp  [rip + 0x57bd326], r13     ; one-shot guard (global 0xab88598)
+0x53cb272  jne  0x1453cb35f
+0x53cb278  mov  r14d, 0x1001000            ; size = 16 MB + 64 KB
+0x53cb27e  add  rbx, r14                   ; <-- retry target: hint += size
+0x53cb281  mov  r9d, 0x40                  ; PAGE_EXECUTE_READWRITE
+0x53cb287  mov  r8d, 0x3000                ; MEM_COMMIT|MEM_RESERVE
+0x53cb28d  mov  rdx, r14                   ; size
+0x53cb290  mov  rcx, rbx                   ; base = the hint
+0x53cb293  call 0x1454f64d4                ; attempt the allocation
+0x53cb298  mov  rdi, rax
+0x53cb2a2  test rax, rax
+0x53cb2a5  je   0x1453cb27e                ; FAILED -> add size and try again
+```
+
+and the two globals are not allocator leftovers — they are a `MEMORY_BASIC_INFORMATION`:
+
+```
+0x53cb193  call 0x1454f6080                ; fill MBI at [rbp+0x2c8]
+0x53cb198  mov  rax, [rbp+0x2c8]           ; MBI.BaseAddress
+0x53cb19f  mov  [rip + 0x57bd44a], rax     ; -> 0xab885f0   (written once)
+0x53cb1a6  mov  eax, [rbp+0x2d0]           ; MBI.RegionSize   (BaseAddress + 8)
+0x53cb1ac  mov  [rip + 0x57bd445], rax     ; -> 0xab885f8   (written once)
+```
+
+`0xab885f8` has **nine** references in the whole image and exactly **one** write, at
+`0x53cb1ac`. So the hunt is, verbatim:
+
+```c
+hint = (mbi.BaseAddress + 0x2000 + mbi.RegionSize) & alloc_mask;
+for (;;) {
+    if (VirtualAlloc(hint, 0x1001000, 0x3000 /*commit|reserve*/, 0x40 /*RWX*/))
+        break;
+    hint += 0x1001000;                    /* 0x53cb27e, jumped back to on failure */
+}
+```
+
+### What that settles, and what it does not
+
+- The start address is **image-derived** (a memory-basic-information query), not a
+  side effect of the allocator. On Windows/CrossOver the first attempt therefore
+  lands at `0x14c3c3000` and succeeds immediately, exactly as the control run shows.
+- The march step is fixed at `0x1001000`. Note the arithmetic this forces: 28,416
+  steps × 16 MB + 64 KB is ~456 GB, far more than the "~1 GB" an earlier note
+  claimed. So either that count included other requests, or the loop restarts from a
+  re-queried base. The "~1 GB" figure should not be quoted again without re-measuring.
+- The hint values actually observed on iOS (`0x70512c1000`, `0x6d50fc1000`,
+  `0x70732e3000`) sit in the host region, which is **not** what an image-derived
+  start produces. So on iOS one of two things is true, and they are cleanly
+  distinguishable:
+
+  1. **the start address differs** — the `MEMORY_BASIC_INFORMATION` returned for the
+     module is not what Windows returns, and the protector starts marching from the
+     wrong place. ml1101 rewrote `VirtualQuery`'s answers on purpose, so this is a
+     prime suspect and would be a divergence *we* introduced; or
+  2. **the start address is right and the first attempt is refused** — then the bug is
+     in our fixed-map path for a 16 MB + 64 KB RWX request just past the image, and
+     the march is just how the failure becomes visible.
+
+### The next experiment (needs the device)
+
+Log the two globals (`0xab885f0`, `0xab885f8`) — or equivalently the first `rcx`
+passed at `0x53cb290` — on the first entry to this loop, and compare with
+`0x14c3c3000`. That single value selects case 1 or case 2 above and costs one run.
+It is the cheapest decisive test left in the whole investigation.
