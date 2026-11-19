@@ -3318,3 +3318,57 @@ settles which binary ran:
 ```
 [build] v0.2.0 (31)
 ```
+
+### Correction (2026-11-19, same day): what the counter arithmetic does NOT prove
+
+The entry above reconstructs the hunt's first hint from two counter samples and
+concludes the MBI is correct. Half of that argument is unsound and is withdrawn:
+
+- The unaligned-base check in `map_fixed_area` returned **before any Mach call and
+  logged nothing**, so only attempts whose hint happened to be host-page aligned
+  ever produced a `STAGE=fixed-map` record. The logged hints are therefore a
+  one-in-four sample, and the `#N` counter cannot be read as the attempt index of
+  a march that starts at the image.
+- Directly: `0x6d50fc1000 & 0x3fff == 0x1000`, which the guard would refuse. It
+  cannot have reached Mach, yet that line carries a Mach `kern_return`. So it is
+  not the 27,648th attempt of a march beginning at `0x14b3c2000`. The two samples
+  may even be from different boot sessions.
+- "Case 1 (our MBI is wrong) is falsified" is therefore **not established**. What
+  survives is weaker and still useful: the hint expression is image-derived, so a
+  *correct* MBI would produce exactly `0x14b3c2000`, and that value is what the
+  arena hunt must be tested against on the next run rather than assumed.
+
+What IS established, independently of the logs:
+
+1. **Measured on this Mac (16 KB pages), `mach_vm_map` with `VM_FLAGS_FIXED`
+   silently rounds an unaligned address DOWN to the host page and succeeds**
+   (`res` came back as the page base for wants at `+0x1000`, `+0x2000`, `+0x3000`
+   and even `+0x1200`). So the kernel does not enforce 4 KB granularity; it
+   imposes 16 KB granularity and ignores the low bits.
+2. Because of that, the unaligned-base check was there for a good reason: without
+   it, a base 8 KB above the image end would map one host page DOWN and land on
+   the image's own last page. Refusing was the safe response to a real hazard.
+3. But refusing makes the guest march away instead of getting what it asked for,
+   which is what a 4 KB-page host (Windows, x86-64 Wine, Android/DroidDeck) hands
+   it immediately. For this binary the first request is
+   `image_end + 0x2000 == 0x14b3c2000`, `low14 = 0x2000`, so it is refused and the
+   earliest host-aligned hint is the third, `0x14d3c4000`.
+4. Padding instead of refusing is safe **here** because the image ends on a host
+   page boundary: `0x14b3c0000 & 0x3fff == 0`, so the padding page
+   `[0x14b3c0000, 0x14b3c2000)` sits entirely above the image and overlaps nothing.
+   The general case is covered by running the conflict checks against the padded
+   span, which is what ml1211 does.
+
+So `ml1211` is still the right change, but for the narrower reason in (3)--(4),
+not because it explains the 28,416 lines. Whether it also ends the march is what
+the next run has to measure -- and it can, because `ml1212` now logs the quiet
+refusals that made the sample unrepresentative in the first place.
+
+### ml1212: the silent refusals are logged
+
+`[fixed-map] #n guest base=... low14=... is not host-page aligned -> mapping
+... instead (ml1211)` for the first 8 padded requests, and
+`[fixed-map] #n mach <nospace|failed|success> base=... size=... res=...` for the
+first 12 Mach outcomes, then every 4096th of each. The next run therefore answers
+in a handful of lines: whether the hunt starts at `0x14b3c2000`, how many
+requests were padded, and where the arena finally landed.

@@ -22012,6 +22012,49 @@ static void *map_reserved_area_once( void *limit_low, void *limit_high, void *ct
 /* Madeira: set by ios_thin_reserve, with virtual_mutex held, while it maps a
  * head inside a thin arena. */
 static int ios_thin_placing;
+
+/* ml1212: make the fixed-map decisions visible.
+ *
+ * A fixed map used to be refused in two places that looked completely different
+ * in the logs, and the quiet one was invisible:
+ *
+ *   - map_fixed_area's unaligned-base check returned before any Mach call and
+ *     recorded nothing at all, so three attempts in four left no trace;
+ *   - anon_mmap_tryfixed records the raw kern_return as STAGE=fixed-map err=N.
+ *
+ * Every conclusion about the Forza Horizon 6 arena hunt drawn from 'STAGE=
+ * fixed-map err=3' was therefore a sample of only the attempts that happened to
+ * be host-page aligned, and the count of logged failures was read as the count
+ * of attempts. Log both, with the alignment verdict, so one run answers which
+ * check refused and how far the hunt actually went.
+ *
+ * Volume: the first 8 of each kind, then every 4096th, because a hunt can be
+ * tens of thousands of iterations and the shape matters, not every line. */
+static void ios_fixed_trace( const char *kind, const void *base, size_t size,
+                             unsigned long long detail )
+{
+    static unsigned long padded_n, mach_n;
+
+    if (!strcmp( kind, "padded" ))
+    {
+        if (++padded_n <= 8)
+            dprintf( 2, "[fixed-map] #%lu guest base=%p size=0x%lx low14=0x%llx is not "
+                     "host-page aligned -> mapping %p..%p instead (ml1211)\n",
+                     padded_n, base, (unsigned long)size,
+                     (unsigned long long)((UINT_PTR)base & host_page_mask),
+                     (void *)((UINT_PTR)base & ~(UINT_PTR)host_page_mask),
+                     (void *)(((UINT_PTR)base + size + host_page_mask) & ~(UINT_PTR)host_page_mask) );
+        else if (!(padded_n % 4096))
+            dprintf( 2, "[fixed-map] #%lu padded ...\n", padded_n );
+        return;
+    }
+    /* kind is the Mach outcome: norefused / nosapce / success */
+    if (++mach_n <= 12)
+        dprintf( 2, "[fixed-map] #%lu mach %s base=%p size=0x%lx res=%lld\n",
+                 mach_n, kind, base, (unsigned long)size, detail );
+    else if (!(mach_n % 4096))
+        dprintf( 2, "[fixed-map] #%lu mach ...\n", mach_n );
+}
 #endif
 
 static NTSTATUS map_fixed_area( void *base, size_t size, int unix_prot )
@@ -22025,28 +22068,38 @@ static NTSTATUS map_fixed_area( void *base, size_t size, int unix_prot )
     {
         /* ml1211: accept a base aligned to the GUEST page but not to the host page.
          *
+         * mach_vm_map with VM_FLAGS_FIXED rounds an unaligned address DOWN to the
+         * host page and succeeds (measured on a 16 KB-page host: wants at +0x1000,
+         * +0x2000, +0x3000 and +0x1200 all came back as the page base). So without
+         * a guard, a base 8 KB above an image would map one host page down and
+         * land on the image's own last page -- refusing was the safe answer to a
+         * real hazard, but it is not the answer Windows gives.
+         *
          * Windows, x86-64 Wine and Android/FEX all run 4 KB host pages, so a
-         * 4 KB-aligned fixed base is legal there and this refusal never fires. On
-         * iOS the host page is 16 KB, and the Forza Horizon 6 protector asks for a
-         * base that is only 4 KB-aligned: its arena hint is
-         * (mbi.BaseAddress + 0x2000 + mbi.RegionSize) and the retry step is
-         * 0x1001000, which is not a multiple of 0x4000. So 3 of every 4 hints used
-         * to be refused here, before any Mach call, and the hunt marched 28,416
-         * steps (~444 GiB) past the image instead of succeeding beside it -- the
-         * single largest divergence from the DroidDeck reference, where the same
-         * request passes because its host page is 4 KB.
+         * 4 KB-aligned fixed base is legal there and this refusal never fires.
+         * The Forza Horizon 6 protector asks for exactly such a base: its arena
+         * hint is (mbi.BaseAddress + 0x2000 + mbi.RegionSize), which for this
+         * image is 0x14b3c2000, low14 = 0x2000. Here that means the request is
+         * refused and the earliest host-aligned hint is the third.
          *
          * Padding the span out to host pages keeps every guest byte mapped (the
-         * guest's range becomes the interior). The cost is at most 12 KB on each
-         * side; those padding pages are not tracked by the view, so they stay
-         * mapped after unmap_area(). That is bounded and deliberate -- correctness
-         * of the guest's bytes comes first.
+         * guest's range becomes the interior). It is safe for the arena because
+         * the image ends on a host page boundary (0x14b3c0000 & 0x3fff == 0), so
+         * the padding page sits entirely above it; the general case is handled by
+         * running the conflict checks below against the padded span.
          *
-         * The padded span, not the guest's range, is what must be checked for
-         * conflicts: mapping over an existing view or reservation at the head or
-         * tail is exactly as wrong as mapping over one in the middle. */
+         * The cost is at most 12 KB on each side; those padding pages are not
+         * tracked by the view, so they stay mapped after unmap_area(). That is
+         * bounded and deliberate -- correctness of the guest's bytes comes first.
+         *
+         * NOTE: do not claim this explains the 28,416 logged refusals. Those are
+         * Mach KERN_NO_SPACE on attempts that WERE aligned; this check left no
+         * trace at all, so the logged ones were a one-in-four sample. See the
+         * correction in docs/compatibility/forza-horizon-6-ios.md and ml1212,
+         * which now logs both. */
         start = (char *)((UINT_PTR)start & ~(UINT_PTR)host_page_mask);
         end = (char *)(((UINT_PTR)end + host_page_mask) & ~(UINT_PTR)host_page_mask);
+        ios_fixed_trace( "padded", base, size, 0 );
     }
     /* The mapping now begins at `start`, which may be below `base`; the failure
      * path must unmap from here, not from the guest's base (start - base would
@@ -22092,6 +22145,7 @@ static NTSTATUS map_fixed_area( void *base, size_t size, int unix_prot )
     }
 
     if (anon_mmap_tryfixed( start, end - start, unix_prot, 0 ) == MAP_FAILED) goto failed;
+    ios_fixed_trace( "success", base, size, (unsigned long long)(UINT_PTR)map_begin );
     return STATUS_SUCCESS;
 
 failed:
@@ -22099,6 +22153,7 @@ failed:
      * anon_mmap_tryfixed's own record, with its Mach result, stays). Lets a c0000017 for a fixed base be told from
      * create_view's (vprot-table / view-struct). */
     ios_af_set( 6, errno, base, size );
+    ios_fixed_trace( errno == EEXIST ? "nospace" : "failed", base, size, (unsigned long long)errno );
     if (errno == ENOMEM)
     {
         ERR( "out of memory for %p-%p\n", base, (char *)base + size );

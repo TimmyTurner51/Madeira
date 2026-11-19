@@ -131,14 +131,33 @@ check(all((padded(BASE0 + k * STEP, SIZE)[1] - padded(BASE0 + k * STEP, SIZE)[0]
 # --- 4. and record WHY it mattered -----------------------------------------
 rejected = sum(1 for k in range(4) if old_guard_rejected(BASE0 + k * STEP))
 check(rejected == 3,
-      "the old guard rejected 3 of every 4 hints (the measured divergence)",
-      "rejected %d of 4" % rejected)
+      "the old guard would have refused 3 of every 4 hints of this formula",
+      "refused %d of 4" % rejected)
 check(all((BASE0 + k * STEP) & GM == 0 for k in range(4)),
       "every hint is guest-page (4 KB) aligned, so all are legal requests",
       "a hint was not 4 KB aligned")
 
 # --- 5. the guest size is unaffected ---------------------------------------
 check(all(SIZE % 0x1000 == 0 for _ in [0]), "the request size is guest-page sized")
+
+# --- 6. ml1212: the refusal that used to be silent is now logged -----------
+# The one-in-four sample is why the logged count was misread as the attempt
+# count, so logging both kinds is a requirement, not a nicety.
+check("ml1212" in src, "the tracing change is labelled ml1212")
+check('ios_fixed_trace( "padded", base, size, 0 );' in src,
+      "a padded (previously silent) request is logged")
+check('ios_fixed_trace( "success"' in src, "a successful fixed map is logged")
+check('"nospace"' in src, "a Mach refusal is logged with its errno")
+_trace = src[src.index("static void ios_fixed_trace("):]
+_trace = _trace[:_trace.index("\n}\n")]
+check("4096" in _trace and "<= 8" in _trace,
+      "the trace is capped (first few, then every 4096th) so a hunt cannot flood the log")
+
+# --- 7. the code must not re-assert the claim this test disproves ----------
+_mfa = src.find("static NTSTATUS map_fixed_area(")
+_mfa = src[_mfa:src.find("\n}\n", _mfa)]
+check("28,416" not in _mfa or "do not claim" in _mfa,
+      "map_fixed_area does not claim to explain the 28,416 Mach refusals")
 
 print()
 if failures:
