@@ -6220,3 +6220,76 @@ Machine-local leftovers stay in `fh6-probe/` (outside the repo): `machread.py`
 (blocked, `kr=5`), `probe5.py`, `sample.sh`, `analyze2.py`, and the captured
 `ks_recovered.bin`. Note `/tmp` is swept on this host, so scripts must live
 outside it.
+
+## Launching through Steam changes the failure (19 Nov, third pass)
+
+The CrossOver null-pointer crash has a specific, non-emulation cause, and the
+launch method is what triggers it.
+
+### Direct `forzahorizon6.exe` launch: the crash is a missing Steam API
+
+The faulting sequence in the local build is:
+
+```
+0x142534930  call r10                      ; a virtual call, returns rdi
+0x142534936  lea  rcx, [rbx+0xaf8]
+0x142534941  mov  edx, 0x10
+0x142534946  call qword ptr [rip+0x3e9079c]   ; <-- returns rax = 1
+0x14253494c  mov  rsi, rax
+0x14253494f  mov  qword ptr [rax+8], r15      ; <-- FAULT, writes 0x9
+```
+
+`0x142534946` returns **1**, a failure sentinel, and the caller stores into
+`[rax+8]` without checking. That is why the fault address is exactly `0x9`.
+The run's own output explains the sentinel:
+
+```
+SteamInternal_SetMinidumpSteamID: Caching Steam ID: ... [API loaded no]
+```
+
+Running the exe directly from a shell means `steam_api64.dll` is never injected,
+the object creation fails, and the game dereferences the error code. This is a
+game-side robustness bug reached by a legitimate environment difference; it is
+not the protector misbehaving and not evidence about emulation.
+
+### Launch through the Steam client: no crash, a persistent window
+
+Launching the way a user would —
+
+```
+WINEPREFIX=<bottle> wine "C:\Program Files (x86)\Steam\steam.exe" -applaunch 2483190
+```
+
+— starts the game from `M:\SteamLibrary\steamapps\common\ForzaHorizon6` (the
+bottle's mapping of the external volume). In this mode:
+
+* **no page fault is reported** and no new `winedbg` is attached to that pid
+* the process stays alive for **4 min 46 s** and climbing, at 0% CPU, state `Ss`
+* it owns exactly **one window**, title `Forza Horizon 6`, size **622 x 302**
+  at (424, 327)
+
+So the Steam path removes the null-pointer crash entirely. That is a real change
+in behaviour, not a timing artifact.
+
+### What this is not
+
+The 622x302 window is **not** proven to be the game rendering. Its size and the
+0% CPU/blocked state are consistent with a modal Wine dialog or a splash waiting
+on input. Confirming which requires either:
+
+* Screen Recording permission for Cursor Computer Use (currently refused:
+  "Computer Use requires Accessibility and Screen Recording"), or
+* `screencapture`, which also fails without that permission, or
+* the owner simply looking at the screen.
+
+Wine windows expose no accessibility children here (`static text`, `button` and
+`UI element` queries all return empty), so the dialog text cannot be read
+through the AX API.
+
+### Next step for local boot
+
+Identify that window. If it is a modal dialog, dismissing it (or supplying what
+it wants) is likely the difference between "process alive with a window" and
+"in-game window". Everything needed is now in place: the protector decrypts
+correctly under CrossOver, the Steam API loads, and the process no longer
+crashes.
