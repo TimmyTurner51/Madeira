@@ -2870,6 +2870,39 @@ The direction of causation therefore reverses. The `#UD` at `0x537099c` is the
 `tests/host/check-fh6-decrypt-chain.py` pins every joint of this chain with the
 instruction bytes, so the claim cannot drift again.
 
+### CORRECTED: the two parse sites are one parser run twice, and a failure is silent
+
+An earlier revision of this doc described `0x53cbbe8` as "parse #1, a PE section of a
+loaded module" and `0x53cbf11` as "parse #2, the file", with the first able to
+pre-empt the container. The bytes do not support that framing:
+
+* **both** call sites resolve to the same function, `0x1455103ac` (verified by
+  decoding both rel32s, not by eye);
+* **both** pass the same object, `rcx = &obj` at `rbp+0x360`;
+* **both** take their success branch to the same label, `0x53cbf28`.
+
+So this is one container parser invoked on two different *buffers* — first a
+module-resident buffer obtained via `0x1454f6080`, and then, if that yields nothing,
+the file at `[rbp+0x970]`. There is no rival parser.
+
+The second correction matters more for diagnosis. A failed **file** parse does not
+stop anything:
+
+```
+0x53cbf16  test al, al
+0x53cbf18  jne  0x1453cbf28      ; success
+0x53cbf1a  mov  edx, 0xffffff9d  ; failure: a status code
+0x53cbf1f  or   rcx, -1
+0x53cbf23  call 0x1454f4818      ; a reporter -- which simply returns
+0x53cbf28  ...                   ; execution arrives here either way
+```
+
+`0x1454f4818` ends in a plain `ret`, so a failed parse is **completely silent**: no
+distinct exception, no different exit code, no log line the fault can be attributed
+to. That is the third silent failure in this function, alongside the section-decrypt
+`VirtualProtect` skip and the tag rejection, and it closes off "the fault proves the
+parse failed" as an inference. Only the state at rva `0xab88550` can tell them apart.
+
 ### The call is unconditional, so the decrypt has to be a synchronous side effect
 
 One more joint decides how the whole failure should be read, and it is easy to get
@@ -3071,6 +3104,74 @@ silently does nothing and the entry stays ciphertext — which would look exactl
 the `#UD` we have. That makes "does our protect succeed at these addresses" the
 sharpest remaining device question, and it is answerable by logging the return value
 at `0x53cafd0` rather than by inferring from the fault.
+
+### The body's first 0x18 bytes are PARAMETERS, not plaintext, and the IV is at the file tail
+
+Reading `0x1454f9ca4` settles the container's shape by instruction rather than by
+inference, and it corrects two things this session had wrong.
+
+```
+0x54f9cf3  sub  rdi, r12            ; r12 = 8  ->  rdi = ct_len - 8
+0x54f9cf9  lea  rax, [rdi - 0x10]   ; ct_len - 0x18
+0x54f9d05  call operator new        ; the output buffer is ct_len - 0x18
+0x54f9d7d  al = [r14 + rcx]         ; loops 8x: the LAST 8 bytes of the input
+                                    ; are copied into ctx+0x2b0, the nonce slot
+```
+
+`ct_len = file_len - 0x40`, so the output is `file_len - 0x58` — the formula the doc
+had already derived from two other functions, now confirmed a third time from the
+allocation itself. Two consequences:
+
+1. **The 0x18 bytes at file offset `0x40` are consumed, never emitted.** The output
+   is 0x18 shorter than the input, so those bytes are parameters. Decrypting "from
+   0x40" and reading a descriptor at plaintext offset 0 decrypts the wrong bytes —
+   which is what this session's failed attempts were doing.
+2. **The stream's IV is anchored to the end of the file.** The last 8 bytes are
+   folded into the nonce slot at `ctx+0x2b0`, so the keystream is not simply
+   position-from-start. That is why XOR-ing the two installed containers gives pure
+   noise (7.997 bits/byte, longest zero run 16 bytes, and that run is just the
+   plaintext marker tail they share) even though both are the same format.
+
+### The cipher state is fully determined by the header, and decoding is authenticated
+
+`0x1454f8748` builds the 0x310-byte cipher object, and its seeding is now readable
+without guessing:
+
+* it **zeroes** `ctx+0x10..0x20f`, `ctx+0x210..0x2df`, `ctx+0x270..0x2af` and
+  `ctx+0x2b0..0x2cf`;
+* the `r8b` argument is **0** in the constructor call from `0x1454f887c`, so the
+  further derivation block at `0x54f881e..0x54f8853` is skipped entirely;
+* init #2 (`0x1454fb708`) then writes `hdr[0x20:0x40]` to `ctx+0x270` and zeroes
+  `ctx+0x2b0`/`ctx+0x2c0` (`0x54fb739`, `0x54fb747`, `0x54fb74e`).
+
+So the key slot is header-derived and the nonce slot starts zeroed before the file
+tail is folded in. **`0x14553a900` is `memset(ptr, 0, n)`** — `xor eax,eax` /
+`rep stosb` / `ret`, with no entropy source in it anywhere. An earlier working note
+in this session read it as a random-byte generator and briefly concluded the key was
+randomised per process, which would have made the container undecryptable by anyone.
+That is now falsified: the state is deterministic.
+
+The significant new fact is at the core, `0x1459704e0`:
+
+```
+0x5970529  call 0x145983840      ; the Salsa20/20 block function
+0x5970544  call 0x145970010      ; a derive step
+0x5970557  call 0x14596fea0      ; <-- a verification call
+0x597055c  test eax, eax
+0x597055e  je   0x145970579      ; zero -> accept
+0x5970560  mov  edx, 0x20        ; nonzero -> select 0x20 bytes of key material
+0x597056a  call memset           ; wipe them
+0x597056f  mov  eax, -1          ; and return failure
+```
+
+**Decoding is authenticated.** `0x14596fea0` is a tag verdict, and a rejection wipes
+key material rather than emitting garbage. That changes what a failure means: a
+failed decode is a *verification* failure, not a silent mis-decryption. Which in turn
+means a **successful parse proves the key derivation was correct** — so "did the
+directory lookup return a table" is a complete proof of the whole crypto chain, not
+just a hint, and it is the single most valuable number to read on a device.
+
+`tests/host/check-fh6-container-shape.py` pins every instruction quoted above.
 
 ### The directory accessor is decoded exactly
 

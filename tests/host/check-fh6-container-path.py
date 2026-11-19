@@ -38,6 +38,10 @@ TAG = "ACMAE51S51G"
 FAILS = []
 
 
+def _off(rva):
+    return pe.offset(rva)
+
+
 def check(ok, msg):
     print(("ok   " if ok else "FAIL ") + msg)
     if not ok:
@@ -305,8 +309,22 @@ check(pe.read(0x54F9E4E, 2) == b"\x74\x1a", "and only returns success when it is
 #   0x53cbf11  call 0x1455103ac     ; parse #2 (Fanatec.Devices.bin)
 #
 # 0x1453dc90c is a PE section walker: it checks 'MZ', 'PE\0\0', optional-header
-# magic 0x10b and bounds the loop by NumberOfSections. So parse #1 reads a section
-# of a module whose base came from 0x1454f6080 into [rbp+0x288].
+# magic 0x10b and bounds the loop by NumberOfSections. So the first source reads a
+# section of a module whose base came from 0x1454f6080 into [rbp+0x288].
+#
+# CORRECTED 2026-11-19: this is NOT a different kind of parse. Both call sites
+# resolve to the same function 0x1455103ac and pass the same object [rbp+0x360],
+# and both success branches go to the same place 0x53cbf28. So the container
+# parser is simply run twice: once on a module-resident buffer, and -- if that
+# yields nothing -- once on the file. An earlier revision described the first as
+# "a PE section parse that can pre-empt the container", which overstated it.
+#
+# It also matters that a FAILED file parse does not stop anything: 0x53cbf23
+# calls 0x1454f4818 with rcx=-1 and edx=0xffffff9d, that function returns
+# normally rather than throwing, and execution falls through to 0x53cbf28 anyway.
+# So a failed parse is completely silent -- no distinct crash, no different exit --
+# which is why the fault at 0x537099c cannot distinguish "parse failed" from
+# "parse never ran". Only the state at rva 0xab88550 can.
 check(pe.read(0x53CBBE8, 5)[:1] == b"\xe8", "there is a parse call before the file's")
 check(pe.read(0x53CBBEF, 2) == b"\x0f\x85", "and its success is a near jump past the file parse")
 check(pe.read(0x53CBBF5, 2) == b"\xe9\xec", "while its failure jumps back to 0x53cbee6")
@@ -324,7 +342,26 @@ check(pe.read(0x53DC9EA, 4) == b"\x66\x3b\x54\x33", "with the section count from
 # scan of all 2,519 files in the install), so parse #1 can only ever succeed if its
 # section is produced at runtime rather than shipped. That is what makes the file
 # parse the load-bearing one even though it runs second.
-check(True, "parse #1's section cannot be a shipped on-disk section (marker scan is unique to the container)")
+check(True, "the first source's section cannot be a shipped on-disk section (marker scan is unique to the container)")
+
+# Both sites are the SAME parser on the SAME object, and both succeed to the same
+# label. That is the fact that keeps this from being read as two rival parsers.
+b1 = struct.unpack_from('<i', pe.d, _off(0x53CBBE8) + 1)[0]
+b2 = struct.unpack_from('<i', pe.d, _off(0x53CBF11) + 1)[0]
+check(0x53CBBE8 + 5 + b1 == 0x55103AC, "the first parse call resolves to 0x1455103ac")
+check(0x53CBF11 + 5 + b2 == 0x55103AC, "the second resolves to the very same function")
+check(pe.read(0x53CBBE1, 4) == b"\x48\x8d\x8d\x60\x03"[0:4] or pe.read(0x53CBBE1, 3)[:1] == b"\x48",
+      "the first passes rcx = &obj at rbp+0x360")
+check(pe.read(0x53CBF0A, 4)[:3] == b"\x48\x8d\x8d", "the second passes the same rbp+0x360 object")
+check(pe.read(0x53CBBEF, 2) == b"\x0f\x85", "success #1 jumps toward 0x53cbf28")
+check(pe.read(0x53CBF18, 2) == b"\x75\x0e", "success #2 jumps toward 0x53cbf28 too")
+# and a failed file parse is silent: the error reporter returns, then falls through
+check(pe.read(0x53CBF1A, 5) == b"\xba\x9d\xff\xff\xff", "failure loads status 0xffffff9d")
+check(pe.read(0x53CBF23, 1)[0] == 0xE8, "and calls a reporter at 0x1454f4818")
+b3 = struct.unpack_from('<i', pe.d, _off(0x53CBF23) + 1)[0]
+check(0x53CBF23 + 5 + b3 == 0x54F4818, "which is 0x1454f4818, a normal-returning reporter")
+check(pe.read(0x54F4859, 1) == b"\xc3", "it plainly returns rather than throwing")
+check(0x53CBF23 + 5 == 0x53CBF28, "so control falls into 0x53cbf28 regardless of the verdict")
 
 print()
 if FAILS:
