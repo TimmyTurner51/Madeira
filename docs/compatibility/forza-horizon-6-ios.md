@@ -4242,6 +4242,36 @@ investigation:
    arena hunt is no longer the leading suspect, and it was the leading suspect for
    several sessions. Demoted on evidence.
 
+### Export prologues: closed by measurement across the whole bundle
+
+The thunk question kept returning because each answer was a count in prose. Measured
+across every shipped PE instead (and pinned by
+`tests/host/check-export-prologues.py`, so it stays measured):
+
+| module | machine | exports | hotpatch prologue | bare `ff 25` |
+|---|---|---|---|---|
+| `arm64ec-windows/kernel32.dll` | `0x8664` | 1358 | 795 | **0** |
+| `arm64ec-windows/user32.dll` | `0x8664` | 1303 | 206 | **0** |
+| `arm64ec-windows/imagehlp.dll` | `0x8664` | 107 | 3 | 69 |
+| `x86_64-opengl/opengl32.dll` | `0x8664` | 381 | 0 | 19 |
+
+Two things follow. First, the DroidDeck patch's target is ARM64X (`machine == 0xAA64`,
+`fixup_arm64x_import_thunks` returns early otherwise), and the modules this game runs
+under are plain `0x8664` with **no bare thunks at all** -- so the patch's absence from a
+build would not change Forza's view of `kernel32`/`user32` even if it were absent (it is
+in fact present in `wine/tools/winebuild/spec32.c`, and the test asserts that).
+
+Second, the two modules that *do* carry bare thunks are both exonerated, but for
+different reasons, and the difference matters for future titles:
+
+- `imagehlp.dll`'s 69 are real, but the game imports only `MapAndLoad` and
+  `UnMapAndLoad`, and both are genuine `48 8b c4` bodies. Re-measured this session
+  rather than taken from the earlier note.
+- `opengl32.dll`'s 19 hit a *different* situation: they are the imports of a title that
+  opens GL through Wine. Forza is Direct3D 12 and never loads it, so it is not a Forza
+  finding -- but it is a latent one for any protected GL title, and it is recorded here
+  so a later session does not rediscover it as a Forza cause.
+
 ### Re-checked: the ARM64EC export-thunk prologue is already correct (795/797)
 
 The DroidDeck reference's own README says the one Wine fix its anti-tamper needs is
