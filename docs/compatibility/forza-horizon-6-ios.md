@@ -4908,3 +4908,131 @@ site falls in a function whose head byte is a plausible prologue *and* whose bod
 entropy is near 5, not 7.5+. Anything found inside a high-entropy body must be
 decrypted first or discarded. Two scans in this document were misled by this and
 one of them produced a false lead; both are corrected above.
+
+## The causal chain is now closed, and it ends in an empty container
+
+Every step below is evidence from the image bytes plus the container files, and
+each one is pinned by a test. This is the first end-to-end account of why the
+protected call faults that does not depend on any unverified assumption.
+
+**1. `f1` builds `<exe dir>\Fanatec.Devices.bin` and opens it.** Pinned in
+`check-fh6-container-path.py`.
+
+**2. It maps the file and calls the signature parse at `0x1455103ac`.** The parse
+scans back from `buf+size-0x20` for `m[-8] == ~((m[+8] * m[0]) ^ m[+0x10])`, then
+takes `offset = m[+8]`, `length = (m-8) - m[+8]`.
+
+**3. In both containers we hold, that parse finds exactly one marker and the
+computed length is zero.** 120 bytes from the end, `m[+8] == m-8`, in the local
+Nov‑3 file *and* the device's Sep‑28 file. `tools/fh6-container-check.py`
+reproduces this.
+
+**4. Zero length means the decoder at `0x1454fb85c` fails, and the parse returns
+false — leaving `obj[+0x10]` NULL.**
+
+```
+0x5510478  call decode
+0x551047d  mov  [rbx+0x10], rax    ; rax = 0
+0x5510481  test rax, rax
+0x5510484  jne  success
+0x5510486  ...zero obj+0x5e0..0x608...
+0x551049e  jmp  0x145510425        ; return false
+```
+
+This is a refinement worth stating exactly: the header pointer is **NULL**, not a
+non-null table whose counts happen to be zero. So `lookup` fails at its very first
+real test — `test rdx, rdx; je fail` on `obj[+0x10]` — for *every* directory,
+before it ever looks at a count.
+
+**5. `f1` does not branch on that failure.** The `-99` path falls through:
+
+```
+0x53cbf16  test al, al
+0x53cbf18  jne  0x1453cbf28   ; success
+0x53cbf1a  mov  edx, 0xffffff9d
+0x53cbf23  call 0x1454f4818   ; report -99
+0x53cbf28  ...                ; <- BOTH paths converge here
+```
+
+So the signature check is **advisory**: it can never change control flow, and its
+result is not what stops the decryption. That also explains why no `-99` appears in
+the device's 29,637-line log — whether and where it is recorded does not matter,
+because it changes nothing.
+
+**6. With `obj[+0x10]` NULL, all five directory reads return false** (dirs 2, 4, 0,
+3, 1). Dir 2 never writes `KEY`, dir 0's failure skips its loop, and dir 3's walk
+never runs, so no region is `memcpy`'d or XOR'd.
+
+**7. The five protected bytes at `0x537099c` therefore remain `ea e9 6b e6 14`**,
+the first of which is an illegal instruction, and the thread dies with
+`0xc000001d`.
+
+This is fully consistent with the two runtime facts already on record — dir 0's
+count was zero, and the decrypted bytes were never written — and it subsumes them
+as consequences rather than coincidences.
+
+### What the 11 MB of high-entropy data is, and what it is not
+
+A statistical check of the blob in front of the shell cannot tell ciphertext from
+good filler, and this is recorded as a genuine negative result rather than a
+finding:
+
+* no duplicate 16-byte blocks (0 in 11.4 MB; the random expectation is ~1e‑15)
+* byte histogram flat: all 256 values used, min 43,822, max 45,115 against an
+  expected 44,488 ± 211
+* no autocorrelation: byte match rate 0.0036–0.0043 at lags 1, 2, 4, 8, 16, 4096
+  (random is 0.0039)
+
+So the blob is either real ciphertext or indistinguishable filler. Nothing here
+decides it, and no amount of further statistics will — which is precisely why the
+next test has to be behavioural.
+
+### The one experiment that decides it, and how to run it without a rename
+
+`f1` only builds its second candidate path when the *first open* fails:
+
+```
+0x53cb60e  call obj.open(path1)    ; <exe dir>\Fanatec.Devices.bin
+0x53cb616  jne  0x1453cb6ca        ; opened -> path2 is never built
+```
+
+`path2` is built into the `.bss` buffer at `image+0xab886c0`, which is all zero in
+the file — so it has never been read, and only a run can reveal it.
+
+**`iosdev` has `app-put` but no rename or delete, and `devicectl` exposes only
+`copy`.** So instead of renaming the file, *make the open fail*: push a
+**directory** named `Fanatec.Devices.bin` over it. `obj.open` on a directory
+cannot succeed, which is the same code path as a missing file.
+
+```
+# 1. keep a copy of the real file first
+~/bin/iosdev app-get "<game>/Fanatec.Devices.bin" /tmp/Fanatec.Devices.bin.orig
+# 2. push an empty directory of the same name
+mkdir -p /tmp/decoy/Fanatec.Devices.bin
+~/bin/iosdev app-put /tmp/decoy/Fanatec.Devices.bin "<game>/Fanatec.Devices.bin"
+# 3. relaunch and compare
+```
+
+Fallback if a directory copy is refused: push a **1-byte file**. That does not
+test `path2`, but it does exercise the neighbouring branch —
+
+```
+0x53cb6d1  call size
+0x53cb6d6  cmp  rax, 0x10
+0x53cb6da  jae  0x1453cb741      ; >= 0x10 -> proceed
+                                 ; else the failure exit at 0x53cd12c
+```
+
+— so it distinguishes "the open succeeded and `f1` proceeded" from "the open
+failed", which is still new information about which branch is running.
+
+Outcomes and what each means:
+
+| result | reading |
+|---|---|
+| behaviour changes, log shows a different path | `Fanatec.Devices.bin` is a decoy; the real container is `path2` and the fixture is what to chase |
+| identical `#UD`, no new path | the empty container is the only container; the parse/fixture is the wrong thread and the decryption decision lives elsewhere in `f1` |
+| a new `-99` or a different error appears | the parse *is* reached and reported — instrument `0x1455103ac`'s return next |
+
+This is a test of which file the game reads. It does not touch how the protector
+decides anything, so it stays inside the boundary.
