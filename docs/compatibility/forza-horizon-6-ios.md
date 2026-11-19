@@ -3133,14 +3133,22 @@ window (`build/ntdll-unix/virtual_ios.c`, `ml1210`, capped at 24 lines):
 ml1210: MBI q=0x140000000 base=... alloc=... size=... state=... prot=... type=...
 ```
 
-Then compute `base + 0x2000 + size`, mask it, and compare with `0x14c3c3000`:
+Then compute `base + 0x2000 + size`, mask it, and compare with `0x14b3c2000`:
+that is the value which, plus the `0x1001000` size added at `0x53cb27e`, yields the
+`0x14c3c3000` hint stock Wine asks for. (It reconstructs to within 4 KB rather than
+exactly — `0x14b3c2000 + 0x1001000` is `0x14c3c2100` — which is fine for this
+purpose: a run that prints the image base and a size near `0xb3c0000` is case 2, and
+one that prints a base or size pointing anywhere else is case 1.)
 
-- **matches `0x14c3c3000`** → the MBI is right and the first fixed map is being
+- **near `0x14b3c2000`** → the MBI is right and the first fixed map is being
   refused: look at our fixed-map path for a 16 MB + 64 KB RWX request just past
   the image (case 2);
 - **anything else** → the structure we return differs from Windows, the protector
   starts marching from the wrong place, and `ml1101`'s rewritten `VirtualQuery`
-  answers are the first thing to inspect (case 1).
+  answers are the first thing to inspect (case 1). One specific failure worth
+  ruling out first: `ml938`/`ml1201` translate the "sub-floor image", so if the MBI
+  reports the *real* host base instead of the guest-visible `0x140000000`, the hint
+  lands in the host region exactly as observed.
 
 Kill switch: `MADEIRA_NO_TRACE_MBI=1`. The probe is compiled into
 `app/Madeira/libntdll_unix.a` (verified by symbol and format string in
