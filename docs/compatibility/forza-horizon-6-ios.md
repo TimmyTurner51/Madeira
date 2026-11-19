@@ -3706,3 +3706,62 @@ emulation and nothing about it is evasion.
 **The decisive test is the one `ml1214` just made possible**: one launch with the
 component's `FEX_SMCCHECKS=full` and `FEX_MULTIBLOCK=1` actually in the
 environment, which has never happened on iOS.
+
+## 2026-11-19 — "the bytes are still ciphertext" never distinguished two bugs (ml1215)
+
+This corrects a claim that has been treated as settled since the first sessions.
+
+### What the diagnostic actually reads
+
+The fault report's `[guest-code]` line, written as `ml333`, has been the evidence
+for "decryption never runs":
+
+```
+[guest-code] rev=ml333 pool_rip=0x15cebc99c (PE 0x14537099c): ea e9 6b e6 14 48 89 7c ...
+```
+
+It reads **only the pool copy**. `pool_rip` is `ios_jit_translate_addr(guest_rip)`,
+the `ml1270` fetch alias: iOS cannot grant W+X on a PE image page, so a store to
+such a page is Mach-emulated into a copy, and `IosJitSMCFetch` hands the decoder
+that copy instead of the PE mapping (`Frontend.cpp`, `AdjustedInstStream`). The
+`[entry-invalid] bytes=` line that agrees with it reads the same
+`AdjustedInstStream`, i.e. the same copy.
+
+So the log has never shown the PE view at fault time. Two very different bugs
+produce this exact output:
+
+1. the protector has not written the plaintext yet — the original reading, and
+2. the protector wrote the PE view, the store never reached the pool copy, and
+   FEX keeps decoding the copy's ciphertext.
+
+Case 2 is the more interesting one, because it means the decryption *did* run,
+FEX never saw it, and no amount of control-flow archaeology on the protector will
+find the problem — it is ours.
+
+### The instrument
+
+The fault report now reads both views, prints both, and states a verdict:
+
+```
+[code-split] ml1215 guest=0x14537099c pool=0x15cebc99c pe=yes pool=yes agree=NO
+[code-split]   PE  : <16 bytes at the guest address>
+[code-split]   POOL: <16 bytes at the fetch alias>
+```
+
+`agree=NO` on a plaintext/ciphertext pair names the pool-coherency bug outright.
+`agree=yes` with ciphertext on both retires the split and leaves the protector's
+control flow as the only remaining explanation. Rate-capped at 4 because it runs
+on a fatal path. `tests/host/check-code-split.py` keeps it dual-sourced and
+explicit, and keeps the `ml333` line so older logs stay comparable.
+
+### What is still true
+
+The fault is unchanged and reproducible: `guest rip 0x14537099c`,
+`[entry-invalid] decoded=1 bytes=ea e9 6b e6 ...`, `kr=1(INVALID_ADDRESS)`
+`addr=0xd4400000`, `entryprot=5 nowprot=5`, on an `entry block` — a fresh decode,
+not a stale translation. That last part is why `SMCChecks=full` cannot be expected
+to fix this symptom on its own: a block validated against ciphertext is still
+ciphertext. `full` matters because the reference needs it and because `mtrack`'s
+trap is what iOS demonstrably loses on RWX pages (above), but the bytes-not-yet-
+written question is orthogonal, and the split is now the cheapest thing that could
+explain it.
