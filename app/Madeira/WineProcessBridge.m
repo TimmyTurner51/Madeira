@@ -1741,7 +1741,19 @@ static void *wine_process_thread(void *arg) {
          * dylibs are bundled. MADEIRA_GL_BACKEND in the environment wins over both.
          * The driver falls back to gles by itself if Zink cannot start. */
         {
-            NSString *glDir = [[[NSBundle mainBundle] bundlePath] stringByAppendingPathComponent:@"gl"];
+            /* ml1219: MADEIRA_GL_DIR wins over the bundle. It used to be overwritten with
+             * the bundle's gl/ folder unconditionally, so a .wcp could not supply these
+             * dylibs however carefully it set the variable -- the app replaced it before
+             * the driver ever read it. A component now ships files/lib/*.dylib and sets
+             *   environment = { MADEIRA_GL_DIR = "${component}/files/lib" }
+             * and one package push replaces an app rebuild for Mesa, MoltenVK or KosmicKrisp.
+             * The default is unchanged when nothing sets it. */
+            const char *envGL = getenv("MADEIRA_GL_DIR");
+            BOOL glFromEnv = envGL && envGL[0];
+            NSString *glDir = glFromEnv ? [NSString stringWithUTF8String:envGL]
+                                        : [[[NSBundle mainBundle] bundlePath] stringByAppendingPathComponent:@"gl"];
+            /* Probed in the resolved folder, so a component that supplies the dylibs is
+             * seen as having them (the choice below would otherwise fall back to gles). */
             BOOL haveZink = [[NSFileManager defaultManager] fileExistsAtPath:
                                 [glDir stringByAppendingPathComponent:@"libOSMesa.dylib"]];
             char glb[16] = "";
@@ -1749,7 +1761,8 @@ static void *wine_process_thread(void *arg) {
                 strlcpy(glb, haveZink ? "zink" : "gles", sizeof glb);
             setenv("MADEIRA_GL_BACKEND", glb, 0);
             setenv("MADEIRA_GL_DIR", glDir.UTF8String, 1);
-            LOG("OpenGL backend: %{public}s (zink bundled: %d)", getenv("MADEIRA_GL_BACKEND"), haveZink);
+            LOG("OpenGL backend: %{public}s (zink bundled: %d, dir from %s)",
+                getenv("MADEIRA_GL_BACKEND"), haveZink, glFromEnv ? "environment" : "bundle");
 
             /* With the GLES backend there is no desktop GL context, so make LOVE ask
              * for OpenGL ES first. LOVE 11 checks this SDL hint (read from the
