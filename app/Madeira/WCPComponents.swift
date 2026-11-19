@@ -52,11 +52,19 @@ struct WCPComponent: Identifiable, Codable, Equatable {
     enum Kind: String, Codable {
         case fex
         case wine
+        /// ml1216: a package whose payload is a host library the app loads, not a
+        /// PE module. Nothing is linked into the prefix -- the file stays in the
+        /// component's own folder and the package's `environment` map points at it
+        /// with `${component}` (e.g. MADEIRA_D3D12_CONVERTER). Adding this case is
+        /// what lets a 200 KB dylib be iterated by pushing one package instead of
+        /// rebuilding and reinstalling the app.
+        case library
 
         var label: String {
             switch self {
             case .fex: return "FEX"
             case .wine: return "Wine"
+            case .library: return "Library"
             }
         }
     }
@@ -283,6 +291,10 @@ enum WCPInstaller {
         let lower = type.lowercased()
         if lower.contains("fex") { return .fex }
         if lower.contains("wine") || lower.contains("proton") { return .wine }
+        // ml1216: a host library the app loads itself. Checked before the DLL
+        // inference because a library package may legitimately ship both (a
+        // converter plus a test binary), and because it needs no prefix layout.
+        if files.contains(where: { ($0 as NSString).pathExtension.lowercased() == "dylib" }) { return .library }
         // Unknown label: infer from what the package carries. A FEX package is
         // recognisable by its module's name, anything else with DLLs is Wine.
         if files.contains(where: { ($0 as NSString).lastPathComponent.lowercased() == "libarm64ecfex.dll" }) { return .fex }
@@ -342,6 +354,15 @@ enum WCPInstaller {
             }
             guard !items.isEmpty else {
                 throw WCPError.message("This Wine package has no Windows libraries (.dll) to link.")
+            }
+        case .library:
+            // Nothing is linked into the prefix. The payload stays at
+            // Documents/Components/<id>/files/... and the package's environment
+            // map reaches it through ${component}, which the launch resolves.
+            // The guard is not vacuous: a library package with no files could
+            // only ever export a path that does not exist.
+            guard files.contains(where: { ($0 as NSString).pathExtension.lowercased() == "dylib" }) else {
+                throw WCPError.message("This library package has no dylib payload.")
             }
         }
         return items
@@ -929,7 +950,7 @@ final class WCPComponentsModel: ObservableObject {
     var launchEnvironment: [(name: String, value: String)] {
         var merged: [String: String] = [:]
         for component in components.filter(\.enabled).sorted(by: { $0.id < $1.id }) {
-            for (name, value) in component.environment { merged[name] = value }
+            for (name, value) in component.environment { merged[name] = WCPLaunchEnvironmentStore.resolveComponentToken( value, component.id ) }
         }
         return merged.sorted { $0.key < $1.key }.map { (name: $0.key, value: $0.value) }
     }
@@ -1023,6 +1044,7 @@ final class WCPLaunchEnvironmentStore: @unchecked Sendable {
     /// spelled out, because that model is @MainActor and this runs on the launch
     /// worker. Keep the two in step; `tests/host/check-wcp-env-prime.py` fails if
     /// they drift.
+    ///
     /// Counts for the `[wcp-env]` line, so an empty answer says whether there was
     /// nothing installed or something installed and disabled.
     static func installedComponentCount() -> Int { componentFlags().count }
@@ -1052,9 +1074,29 @@ final class WCPLaunchEnvironmentStore: @unchecked Sendable {
 
         var merged: [String: String] = [:]
         for component in components.filter(\.enabled).sorted(by: { $0.id < $1.id }) {
-            for (name, value) in component.environment ?? [:] { merged[name] = value }
+            for (name, value) in component.environment ?? [:] { merged[name] = Self.resolveComponentToken( value, component.id ) }
         }
         return merged.sorted { $0.key < $1.key }.map { (name: $0.key, value: $0.value) }
+    }
+
+    /// ml1216: `${component}` in an environment value is that component's own
+    /// folder, so a package can point a library override at a file it ships
+    /// (`MADEIRA_D3D12_CONVERTER=${component}/files/libmetalirconverter.dylib`)
+    /// without hardcoding anything. It has to be a token: the data container's
+    /// path changes when the app is reinstalled and the component folder is
+    /// named by the package id, and a value the app cannot resolve is a package
+    /// that works on one install and not the next.
+    ///
+    /// Only this token is recognised. Everything else is copied verbatim, so a
+    /// value that legitimately contains a `$` is never rewritten.
+    static func resolveComponentToken(_ value: String, _ componentID: String) -> String {
+        guard value.contains("${component}") else { return value }
+        guard let documents = FileManager.default.urls(for: .documentDirectory,
+                                                       in: .userDomainMask).first else { return value }
+        let directory = documents
+            .appendingPathComponent("Components", isDirectory: true)
+            .appendingPathComponent(componentID, isDirectory: true)
+        return value.replacingOccurrences(of: "${component}", with: directory.path)
     }
 }
 

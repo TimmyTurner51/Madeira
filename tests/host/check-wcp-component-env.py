@@ -64,8 +64,12 @@ check("components.filter(\\.enabled)" in body,
       "only enabled components contribute", body)
 check("sorted(by: { $0.id < $1.id })" in body,
       "components merge in id order, not Dictionary order", body)
-check(re.search(r"merged\[name\] = value", body) is not None,
+check(re.search(r"merged\[name\] = \S", body) is not None,
       "a later component overrides an earlier one for the same key", body)
+# ml1216: the value is resolved through ${component} before it is merged, so
+# both merges (this one and the disk read) go through the same helper.
+check("resolveComponentToken" in body,
+      "the merged value must resolve ${component} for a library package", body)
 check(".sorted { $0.key < $1.key }" in body,
       "the result is key-sorted so the launch log is stable", body)
 

@@ -118,6 +118,35 @@ static void ir_load_once(void) {
     }
     if (g_ir.handle) goto bind;
 #endif
+    /* ml1216: a component may ship its own converter. The bundle copy is read
+     * only, so before this the only way to change DXIL conversion was to rebuild
+     * and reinstall the whole app -- for a file that is 200 KB and changes more
+     * often than anything else in the stack.
+     *
+     * The path comes from the process environment, which is set by a .wcp's
+     * `environment` map (WCPLaunchEnvironmentStore, ml1214). It is not a
+     * guest-chosen path: the guest cannot set this variable, and the value the
+     * component ships is resolved by the app to a directory under its own
+     * container. Whatever is loaded is named on stderr with [madeira-ir], so a
+     * log always says which converter ran. */
+    {
+        const char *override = getenv("MADEIRA_D3D12_CONVERTER");
+        if (override && override[0]) {
+            g_ir.handle = dlopen(override, RTLD_NOW | RTLD_LOCAL);
+            if (g_ir.handle) {
+                fprintf(stderr, "[madeira-ir] converter from component: %s\n", override);
+            } else {
+                /* Say so, then fall through to the bundle: a broken component
+                 * must not take the whole stack down with it. */
+                fprintf(stderr, "[madeira-ir] component converter %s not loadable (%s); "
+                                "using the bundle copy\n", override, dlerror());
+            }
+        }
+    }
+    /* ml1216: skip the bundle when a component supplied one. The `goto bind`
+     * above is host-only -- its label is compiled out of the device build -- so
+     * the condition is expressed as a plain `if` here. */
+    if (!g_ir.handle)
     @autoreleasepool {
         NSString *base = [[NSBundle mainBundle] bundlePath];
         NSString *p = [base stringByAppendingPathComponent:@"d3d12/libmetalirconverter.dylib"];
@@ -126,8 +155,7 @@ static void ir_load_once(void) {
             /* Also try a plain name: a development build may have it on the
              * loader path rather than in the bundle. Named either way. */
             g_ir.handle = dlopen("libmetalirconverter.dylib", RTLD_NOW | RTLD_LOCAL);
-        }
-        if (!g_ir.handle) {
+        }        if (!g_ir.handle) {
             fprintf(stderr, "[madeira-ir] converter not loadable at %s: %s\n",
                     [p UTF8String], dlerror());
             return;

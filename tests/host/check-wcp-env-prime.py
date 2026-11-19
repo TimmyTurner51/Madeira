@@ -74,19 +74,20 @@ def main() -> int:
     check("primed = true" in setter,
           "set() must mark the store primed, or an empty publish would re-read disk")
 
-    # 3. the merge rule: enabled filter, id ordering, later id wins.
+    # 3. the merge rule: enabled filter, id ordering, later id wins, and the
+    #    component token resolved identically on both paths.
     disk = body_of(store, "static func mergedEnvironmentFromDisk()")
     check("components.filter(\\.enabled)" in disk,
           "disk merge must filter to enabled components")
     check("sorted(by: { $0.id < $1.id })" in disk,
           "disk merge must order by id so a later id wins")
-    check("merged[name] = value" in disk,
+    check("merged[name] =" in disk,
           "disk merge must let a later id overwrite an earlier one")
 
     model_merge = body_of(components, "var launchEnvironment:")
 
     def merge_rule(text: str) -> list[str]:
-        """Just the merge statements, with the nil-coalesce difference removed."""
+        """Just the merge statements, with spelling differences removed."""
         keep = []
         for line in text.splitlines():
             statement = re.sub(r"\s+", "", line)
@@ -94,7 +95,12 @@ def main() -> int:
                     or statement.startswith("forcomponentin")
                     or statement.startswith("for(name,value)in")
                     or statement.startswith("returnmerged.")):
-                keep.append(statement.replace("??[:]", ""))
+                # `Self.` and the type name are the same thing in a static
+                # context; the nil-coalesce only exists on the Decodable side.
+                keep.append(statement
+                            .replace("??[:]", "")
+                            .replace("WCPLaunchEnvironmentStore.resolveComponentToken", "resolveComponentToken")
+                            .replace("Self.resolveComponentToken", "resolveComponentToken"))
         return keep
 
     check("components.filter(\\.enabled)" in model_merge,
@@ -104,6 +110,23 @@ def main() -> int:
     check(merge_rule(model_merge) == merge_rule(disk),
           "the two merges must be the same rule; they have drifted apart: "
           f"{merge_rule(model_merge)} vs {merge_rule(disk)}")
+
+    # ml1216: both merges resolve ${component}, or a package that points at its
+    # own payload works from one path and not the other.
+    check("resolveComponentToken" in model_merge,
+          "the model merge must resolve the ${component} token")
+    check("resolveComponentToken" in disk,
+          "the disk merge must resolve the ${component} token")
+
+    token = body_of(store, "static func resolveComponentToken(")
+    check(token != "", "resolveComponentToken not found")
+    check('value.contains("${component}")' in token,
+          "the token must be matched exactly")
+    check('replacingOccurrences(of: "${component}"' in token,
+          "the token must be replaced with the component folder")
+    check('appendingPathComponent("Components", isDirectory: true)' in token
+          and "appendingPathComponent(componentID, isDirectory: true)" in token,
+          "the token must expand to Documents/Components/<id>")
 
     # 4. the store reads the same file the model writes.
     model_path = body_of(components, "static var root:")
