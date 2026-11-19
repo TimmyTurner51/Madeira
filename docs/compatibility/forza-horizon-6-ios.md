@@ -2595,3 +2595,40 @@ The strongest remaining platform-fidelity suspect is the hint walk itself: on Wi
 that loop would succeed almost immediately, and here it rejects 28,416 consecutive
 hints before finding 16 MB. Whether the protector derives anything from where the arena
 lands is not yet known, but it is the one input that is wildly unlike Windows.
+
+### The 28,416 failed hints are normal Mach behaviour, not a Madeira bug (2026-11-18)
+
+The fragmented address space looked like the most Windows-unlike input in the trace, so it
+was measured directly on this Mac, which has the same 16 KB page size as the phone:
+
+```
+host page size = 16384 (0x4000)
+VM_FLAGS_FIXED  0x110000000  -> kr=0 ok
+VM_FLAGS_FIXED  0x140000000  -> kr=0 ok
+VM_FLAGS_FIXED  0x180000000  -> kr=3 KERN_NO_SPACE
+VM_FLAGS_FIXED  0x200000000  -> kr=3 KERN_NO_SPACE
+VM_FLAGS_FIXED  0x300000000  -> kr=3 KERN_NO_SPACE
+VM_FLAGS_FIXED  0x600000000  -> kr=3 KERN_NO_SPACE
+VM_FLAGS_FIXED  0x7c00000000 -> kr=0 ok
+```
+
+Every one of those rejected ranges is completely unoccupied, and
+`VM_FLAGS_FIXED|VM_FLAGS_OVERWRITE` succeeds at all of them. So XNU refuses fixed mappings
+across most of the address space on principle, and only a few bands are mapable. The
+protector's walk from ~5 GB upward is therefore doing exactly the right thing, and the
+platform's refusal pattern -- not a defect in `virtual_ios.c` -- is why it needs tens of
+thousands of attempts before it lands on a usable band.
+
+Two conclusions:
+
+- The hint walk is **not** the discriminator. It should not be chased further, and
+  `VirtualAlloc` must not be changed to "succeed at some other address" to shorten it: on
+  Windows a hinted `MEM_RESERVE` that is unavailable fails, and pretending otherwise would
+  be a lie the protector could notice.
+- What the protector does next is unaffected by how long the walk took, as far as anything
+  observed here can tell.
+
+This also removes the last mechanism-level hypothesis that could be tested without reading
+the protector. What remains is the protector's own decision, between a successful arena
+allocation and its first call into protected code -- and that is a decision made inside
+anti-tamper code, not in the platform shim.
