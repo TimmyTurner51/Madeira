@@ -143,7 +143,14 @@ entry.setdefault("notes", []).append("Pushed by tools/wcp/push-fex-to-device.sh"
 if env_json:
     package_env = json.load(open(env_json)).get("environment", {})
     previous = dict(entry.get("environment") or {})
-    merged = {k: v for k, v in previous.items() if k not in package_env and not k.startswith("FEX_")}
+    # MADEIRA_* is pruned alongside FEX_*: both are ours to drive from the package.
+    # Leaving MADEIRA_* behind kept a diagnostic switch alive after the test it
+    # belonged to had been falsified -- MADEIRA_GUEST_RWX_DATA=0 stayed deployed for
+    # three runs, routing every RWX allocation through the emulated-store pool and
+    # making Steam and the dock crawl. A key the package no longer mentions must
+    # mean "default", or a deleted option is not deleted.
+    merged = {k: v for k, v in previous.items()
+              if k not in package_env and not k.startswith(("FEX_", "MADEIRA_"))}
     merged.update(package_env)
     entry["environment"] = merged
     print(f"env    {len(merged)} keys from {env_json}")
