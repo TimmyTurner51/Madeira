@@ -96,3 +96,44 @@ survives.
   submodule pins. They are not independently reviewable; the pins are the reviewable unit.
 - No host test asserts that a stock stack still boots a non-FH6 ARM64EC program. That is
   the gap a sweep should close first, and it needs a device run rather than a test.
+
+## Host-test triage (run on this Mac, 2026-11-18)
+
+317 tests in `tests/host`; CI runs only an eleven-test subset of them. Running the whole
+directory gives **266 pass, 11 skipped, 22 fail**. Triaged, the 22 split cleanly:
+
+### Real drift, caused by this branch — fixed
+
+| Test | Why it failed | Fix |
+|---|---|---|
+| `check-pool-low.py` | Pinned region C's margin as the one-liner `… ? 0 : margin`. Commit `b6e9403` replaced it with a three-branch rule so a run yields its margin when the margin would starve region C below 160 MB. | The test now pins all three branches, `minUseful = 160 << 20`, and the grain rounding. |
+| `check-pool-startup-budget.py` | Same assertion, same cause. | Same fix. |
+| `check-aux-iat-heal.py` | Pinned `timeGetTime`'s first `BL` at RVA `0x2574c`. `0001-arm64ec-import-thunk-hotpatch-prologues.patch` gave that function a 3-instruction hotpatch prologue, moving its body and both `BL`s by `0x18`. | Re-derived: prologue at `0x25740`, the existing `udf #0xc1bd` ec marker at `0x2573c`, `BL`s at `0x25764` and `0x2576c`, call sites shifted to match. The other three fixture blocks (import stub, continuation, ntdll fast-forward) still hold — only the `.text` offset moved. |
+
+That third one is the interesting result: it is a *test* that the hotpatch change invalidated,
+not a product defect. Nothing about the aux-IAT heal itself is wrong. But it does confirm the
+hotpatch prologue is now emitted everywhere on ARM64EC, which is what `0001` intends.
+
+### Environmental, not this branch
+
+Nineteen of the 22 fail for reasons unrelated to any commit here:
+
+- **Linux host tests.** `check-aux-iat-heal` (and `check-guest-ctx`) compile a harness that
+  calls `process_vm_readv`, `memfd_create` and `MAP_FIXED_NOREPLACE`. None exist on macOS, so
+  these cannot pass here and are not in CI. `check-sc-ipc-*` and `check-sc-render-*` pass
+  GNU `--64` to `clang`. Six tests.
+- **Apple toolchain drift.** `check-gog-galaxy` fails on `-static-stdlib is no longer
+  supported for Apple platforms`.
+- **SDK header drift in snippet compiles.** `check-band-census` (typedef redefinition),
+  `check-bg-qos` (`QOS_CLASS_USER_INTERACTIVE` redefinition), `check-native-unaligned`
+  (typedef redefinition), `check-guest-ctx` (`MAP_FIXED_NOREPLACE`), `check-desktop-mode`
+  (undeclared `madeira_japanese_*`), `check-monitor-cadence` (arity change). These fail on
+  this Mac's SDK/compiler, not on the code under test.
+- **ASan options.** `check-itch-7z` reports all 275 damaged archives "crashed" because
+  `detect_leaks` is unsupported by this platform's ASan, which the harness treats as a crash.
+
+None of the nineteen is a behaviour regression. They mean the host suite is not a reliable
+gate on macOS: only the eleven CI tests plus the source-pinning tests that do not compile C
+are meaningful here. The three real ones above are the only drift the sweep found, and the
+two pool tests would not have caught their own staleness — they failed loudly, which is the
+right outcome, but nothing runs them automatically.

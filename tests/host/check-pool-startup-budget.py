@@ -241,7 +241,9 @@ low = function(swift, 'private static func takeLowRegion(', '\n    }')
 assert 'Int(marginText) ?? 128' in low
 assert 'let available = r.size > keep ? r.size - keep : 0' in low
 assert 'poolRunSize(available: available, wanted: available, pageFit: pageFit)' in low
-assert 'runs.contains(where: { $0.base < r.base && $0.size >= margin }) ? 0 : margin' in low
+assert 'if runs.contains(where: { $0.base < r.base && $0.size >= margin }) { return 0 }' in low
+assert 'if r.size >= minUseful && r.size - margin < minUseful {' in low
+assert 'return (r.size - minUseful) & ~(grain - 1)' in low
 assert 'guard let best = best, size >= 64 << 20' in low
 assert 'exeWindow: (exeWinBase, exeWinSize), pageFit: pageFit)' in swift
 allocator = (root / 'app/Madeira/JITAllocator.c').read_text()

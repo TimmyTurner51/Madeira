@@ -8,7 +8,7 @@ the pool is one memfd mapped twice (a read-only RX view and the RW alias, so a
 write through the wrong view faults), kernel32's copy holds its linker import
 stubs and AuxiliaryIAT, and its main IAT slots hold ntdll's x64 fast-forward
 thunks as the loader leaves them (ml943). Checks:
-  - kernel32!timeGetTime's two calls (RVA 0x2574c, 0x25754) fault at
+  - kernel32!timeGetTime's two calls (RVA 0x25764, 0x2576c) fault at
     ntdll!RtlQueryPerformanceCounter / RtlQueryPerformanceFrequency: each
     heal stores exactly the redirect's copy address in the stub's
     AuxiliaryIAT slot (+0x6d0e0, +0x6d0e8), through the RW view only;
@@ -58,7 +58,14 @@ k32_img, k32_size, k32_text = layout(k32)
 ntd_img, ntd_size, ntd_text = layout(ntd)
 
 # what the fixture relies on, read from the shipped files
-assert struct.unpack_from('<I', k32_img, 0x2574c)[0] >> 26 == 0x25, 'timeGetTime: BL'
+# The two BLs moved 0x18 bytes when winebuild started emitting the x86_64-style
+# hotpatch prologue on ARM64EC import thunks (build/wine-patches/0001): the same
+# function now begins at 0x25740 with `sub sp,sp,#0x20 / str x19 / str x30`, which
+# pushes its body down. 0x2573c still carries the ec hotspot marker (udf #0xc1bd).
+assert struct.unpack_from('<I', k32_img, 0x25740)[0] == 0xD10083FF, 'timeGetTime: hotpatch prologue'
+assert struct.unpack_from('<I', k32_img, 0x2573C)[0] == 0x0000C1BD, 'timeGetTime: ec hotspot marker'
+assert struct.unpack_from('<I', k32_img, 0x25764)[0] >> 26 == 0x25, 'timeGetTime: first BL'
+assert struct.unpack_from('<I', k32_img, 0x2576C)[0] >> 26 == 0x25, 'timeGetTime: second BL'
 s0, s1, s2 = struct.unpack_from('<III', k32_img, 0x2b2f4)
 assert (s0 & 0x9F00001F) == 0x90000010 and (s1 & 0xFFC003FF) == 0xF9400210 and s2 == 0xD61F0200, 'import stub shape'
 c0, c1 = struct.unpack_from('<II', k32_img, 0x2b300)
@@ -149,7 +156,7 @@ int main( int argc, char **argv )
     if (argc > 3)   /* MADEIRA_AUX_IAT_HEAL=0 run */
     {
         reset( k32, ntd, 0 );
-        CHECK( !ios_jit_heal_aux_iat( qpc, K32_COPY + 0x25750, PEB_A, NTD_COPY + 0x71aac ) );
+        CHECK( !ios_jit_heal_aux_iat( qpc, K32_COPY + 0x25768, PEB_A, NTD_COPY + 0x71aac ) );
         CHECK( rd64( K32_COPY + 0x6d0e0 ) == K32_COPY + 0x2b300 );
         if (!fails) puts( "PASS: MADEIRA_AUX_IAT_HEAL=0 leaves the slot" );
         return fails != 0;
@@ -157,44 +164,44 @@ int main( int argc, char **argv )
 
     reset( k32, ntd, 1 );
     CHECK( (uintptr_t)ios_jit_translate_addr_for_owner( (void *)qpc, PEB_A ) == NTD_COPY + 0x71aac );
-    CHECK( ios_jit_heal_aux_iat( qpc, K32_COPY + 0x25750, PEB_A, NTD_COPY + 0x71aac ) == 1 );
+    CHECK( ios_jit_heal_aux_iat( qpc, K32_COPY + 0x25768, PEB_A, NTD_COPY + 0x71aac ) == 1 );
     CHECK( rd64( K32_COPY + 0x6d0e0 ) == NTD_COPY + 0x71aac );
-    CHECK( ios_jit_heal_aux_iat( qpf, K32_COPY + 0x25758, PEB_A, NTD_COPY + 0x71d04 ) == 1 );
+    CHECK( ios_jit_heal_aux_iat( qpf, K32_COPY + 0x25770, PEB_A, NTD_COPY + 0x71d04 ) == 1 );
     CHECK( rd64( K32_COPY + 0x6d0e8 ) == NTD_COPY + 0x71d04 );
-    CHECK( !ios_jit_heal_aux_iat( qpc, K32_COPY + 0x25750, PEB_A, NTD_COPY + 0x71aac ) );   /* healed already */
+    CHECK( !ios_jit_heal_aux_iat( qpc, K32_COPY + 0x25768, PEB_A, NTD_COPY + 0x71aac ) );   /* healed already */
     CHECK( rd64( K32_COPY + 0x6d0e0 ) == NTD_COPY + 0x71aac );
 
     reset( k32, ntd, 1 );                                                                   /* another process's thread */
-    CHECK( !ios_jit_heal_aux_iat( qpc, K32_COPY + 0x25750, PEB_B, NTD_COPY + 0x71aac ) );
+    CHECK( !ios_jit_heal_aux_iat( qpc, K32_COPY + 0x25768, PEB_B, NTD_COPY + 0x71aac ) );
     reset( k32, ntd, 1 );                                                                   /* the image has a second copy */
     ios_jit_mappings[2] = ios_jit_mappings[0]; ios_jit_mappings[2].owner_peb = PEB_B;
     ios_jit_mappings[2].jit_base = (void *)(NTD_COPY + NTD_SIZE_ALIGNED); ios_jit_mapping_count = 3;
-    CHECK( !ios_jit_heal_aux_iat( qpc, K32_COPY + 0x25750, PEB_A, NTD_COPY + 0x71aac ) );
+    CHECK( !ios_jit_heal_aux_iat( qpc, K32_COPY + 0x25768, PEB_A, NTD_COPY + 0x71aac ) );
     reset( k32, ntd, 1 );                                                                   /* an owned copy of this process */
     ios_jit_mappings[0].owner_peb = PEB_A; ios_jit_mappings[0].map_peb = NULL;
-    CHECK( ios_jit_heal_aux_iat( qpc, K32_COPY + 0x25750, PEB_A, NTD_COPY + 0x71aac ) == 1 );
+    CHECK( ios_jit_heal_aux_iat( qpc, K32_COPY + 0x25768, PEB_A, NTD_COPY + 0x71aac ) == 1 );
     reset( k32, ntd, 1 );                                                                   /* main IAT decodes elsewhere */
-    CHECK( !ios_jit_heal_aux_iat( qpc + 4, K32_COPY + 0x25750, PEB_A, NTD_COPY + 0x71ab0 ) );
+    CHECK( !ios_jit_heal_aux_iat( qpc + 4, K32_COPY + 0x25768, PEB_A, NTD_COPY + 0x71ab0 ) );
     CHECK( rd64( K32_COPY + 0x6d0e0 ) == K32_COPY + 0x2b300 );
     reset( k32, ntd, 1 );                                                                   /* main IAT holds the target itself */
     wr64_rw( K32_COPY + 0x510e0, qpc );
-    CHECK( ios_jit_heal_aux_iat( qpc, K32_COPY + 0x25750, PEB_A, NTD_COPY + 0x71aac ) == 1 );
+    CHECK( ios_jit_heal_aux_iat( qpc, K32_COPY + 0x25768, PEB_A, NTD_COPY + 0x71aac ) == 1 );
     reset( k32, ntd, 1 );                                                                   /* slot holds something else */
     wr64_rw( K32_COPY + 0x6d0e0, NTD_COPY + 0x12340 );
-    CHECK( !ios_jit_heal_aux_iat( qpc, K32_COPY + 0x25750, PEB_A, NTD_COPY + 0x71aac ) );
+    CHECK( !ios_jit_heal_aux_iat( qpc, K32_COPY + 0x25768, PEB_A, NTD_COPY + 0x71aac ) );
     CHECK( rd64( K32_COPY + 0x6d0e0 ) == NTD_COPY + 0x12340 );
     reset( k32, ntd, 1 );                                                                   /* lr - 4 is not a BL */
-    CHECK( !ios_jit_heal_aux_iat( qpc, K32_COPY + 0x25748, PEB_A, NTD_COPY + 0x71aac ) );
+    CHECK( !ios_jit_heal_aux_iat( qpc, K32_COPY + 0x25760, PEB_A, NTD_COPY + 0x71aac ) );
     reset( k32, ntd, 1 );                                                                   /* redirect target is not the process's copy */
-    CHECK( !ios_jit_heal_aux_iat( qpc, K32_COPY + 0x25750, PEB_A, NTD_COPY + 0x71ab0 ) );
+    CHECK( !ios_jit_heal_aux_iat( qpc, K32_COPY + 0x25768, PEB_A, NTD_COPY + 0x71ab0 ) );
     CHECK( rd64( K32_COPY + 0x6d0e0 ) == K32_COPY + 0x2b300 );
     reset( k32, ntd, 1 );                                                                   /* a stale entry still claims the copy range */
     ios_jit_mappings[2] = ios_jit_mappings[0]; ios_jit_mappings[2].pe_base = (void *)(PE_NTD + NTD_SIZE_ALIGNED * 4);
     ios_jit_mapping_count = 3;
-    CHECK( !ios_jit_heal_aux_iat( qpc, K32_COPY + 0x25750, PEB_A, NTD_COPY + 0x71aac ) );
+    CHECK( !ios_jit_heal_aux_iat( qpc, K32_COPY + 0x25768, PEB_A, NTD_COPY + 0x71aac ) );
     reset( k32, ntd, 1 );                                                                   /* the caller's image is gone (unmapped PE) */
     ios_jit_mappings[0].pe_base = (void *)(PE_NTD + NTD_SIZE_ALIGNED * 4);
-    CHECK( !ios_jit_heal_aux_iat( qpc, K32_COPY + 0x25750, PEB_A, NTD_COPY + 0x71aac ) );
+    CHECK( !ios_jit_heal_aux_iat( qpc, K32_COPY + 0x25768, PEB_A, NTD_COPY + 0x71aac ) );
     CHECK( rd64( K32_COPY + 0x6d0e0 ) == K32_COPY + 0x2b300 );
     reset( k32, ntd, 1 );                                                                   /* main slot outside the IAT directory */
     {
@@ -202,11 +209,11 @@ int main( int argc, char **argv )
         uint32_t lf; memcpy( &lf, pe + 0x3c, 4 );
         uint32_t save; memcpy( &save, pe + lf + 24 + 112 + 8 * 12, 4 );
         uint32_t moved = save + 0x2000; memcpy( pe + lf + 24 + 112 + 8 * 12, &moved, 4 );
-        CHECK( !ios_jit_heal_aux_iat( qpc, K32_COPY + 0x25750, PEB_A, NTD_COPY + 0x71aac ) );
+        CHECK( !ios_jit_heal_aux_iat( qpc, K32_COPY + 0x25768, PEB_A, NTD_COPY + 0x71aac ) );
         memcpy( pe + lf + 24 + 112 + 8 * 12, &save, 4 );
     }
     reset( k32, ntd, 1 );                                                                   /* lr outside the pool */
-    CHECK( !ios_jit_heal_aux_iat( qpc, PE_K32 + 0x25750, PEB_A, NTD_COPY + 0x71aac ) );
+    CHECK( !ios_jit_heal_aux_iat( qpc, PE_K32 + 0x25768, PEB_A, NTD_COPY + 0x71aac ) );
     if (!fails) puts( "PASS: timeGetTime's QPC/QPF stubs healed to the process's ntdll copy through the RW view; "
                       "shared or foreign copies, other targets, other slot values and non-BL calls left alone" );
     return fails != 0;

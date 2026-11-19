@@ -143,8 +143,14 @@ assert 'MadeiraConfig.gameValue("pool-low-margin") ?? MadeiraConfig.get("pool-lo
 take = function(swift, 'private static func takeLowRegion(')
 assert 'Int(marginText) ?? 128' in take, 'the margin defaults to 128 MB'
 assert 'guard poolRx >= exeWindow.base + exeWindow.size else {' in take, 'C only with the pool above the window'
-assert 'runs.contains(where: { $0.base < r.base && $0.size >= margin }) ? 0 : margin' in take, \
-    'a run keeps the margin unless a lower run alone holds it'
+assert 'if runs.contains(where: { $0.base < r.base && $0.size >= margin }) { return 0 }' in take, \
+    'a run whose bottom is held by a lower run keeps no margin'
+assert 'let minUseful: vm_address_t = 160 << 20' in take, 'region C wants 160 MB to serve both carves'
+assert 'if r.size >= minUseful && r.size - margin < minUseful {' in take, \
+    'a run that can hold the useful size yields the margin to it'
+assert 'return (r.size - minUseful) & ~(grain - 1)' in take, \
+    'the yielded margin is what is left, rounded down to the region granule'
+assert 'return margin' in take, 'a run too small for 160 MB keeps its old behaviour'
 assert 'let available = r.size > keep ? r.size - keep : 0' in take
 assert 'let pick = fits.max(by: { $0.size < $1.size })' in take, 'the run that leaves the largest C'
 assert 'poolRunSize(available: available, wanted: available, pageFit: pageFit)' in take
