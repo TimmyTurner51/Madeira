@@ -2539,7 +2539,7 @@ err=3` lines before one succeeds.
 | `imagehlp.dll`'s 69 bare exports | the game imports only `MapAndLoad`/`UnMapAndLoad`, both genuine `48 8b c4` prologues |
 | Wine-only export names | 0 matches, unchanged |
 | ntdll import binding | both slots hold real ntdll addresses |
-| Wine detection inside the protector | `[dec-map] wine-flag value=00` |
+| Wine detection inside the protector | `[dec-map] wine-flag value=00` — **SUPERSEDED 2026-11-19, this is wrong**: the protector resolves `wine_get_unix_file_name` by FNV-1a over export names and branches on the result. It does detect Wine. See the 2026-11-19 section; it is still *not* the cause, because DroidDeck is Wine and takes the same branch |
 | Arena granted as `rw-` instead of `rwx` | `MADEIRA_GUEST_RWX_DATA=0` honours EXEC; maps byte-identical |
 | x64 debug registers (`Dr7`) | no VEH exists in this process to consult them |
 | our own IAT sync / re-healing | last `[iat-sync]` line predates the game's load |
@@ -2662,6 +2662,14 @@ Two conclusions:
   be a lie the protector could notice.
 - What the protector does next is unaffected by how long the walk took, as far as anything
   observed here can tell.
+
+> **Revised 2026-11-19.** The measurement below is right, the mechanism stated for it is
+> not: the refusing bands are *occupied* — a 1.8 GB and a 55 GB read-only system
+> reservation (`tag=32`), plus our own JIT pool immediately above the image and our RW
+> pool near the end of the walk. `0x70512c0000` accepts a plain fixed map; `0x180000000`
+> does not. So the space is not "refused on principle", and a large share of the walk is a
+> layout difference we create. The conclusion `VirtualAlloc` must not be changed still
+> holds. See the 2026-11-19 section.
 
 This also removes the last mechanism-level hypothesis that could be tested without reading
 the protector. What remains is the protector's own decision, between a successful arena
@@ -3897,3 +3905,209 @@ No app rebuild, no reinstall, prefix untouched.
 Build 35 deployed in place (`tools/deploy-app-dylib.sh`). Suite: 286 pass with
 the pre-existing environmental failures unchanged (`check-desktop-mode` cannot
 invoke local `cc`; the rest are the 24 long-standing host-only ones).
+
+## What the fault actually is, and the Wine probe nobody had looked for (2026-11-19)
+
+This round was done entirely offline against `Reference/forzahorizon6.exe`, so
+nothing below depends on a device being free. Four earlier statements were
+wrong or incomplete; each is corrected with the evidence that overturns it.
+
+### 1. The call order is not "arena, then protected code" — it is two initialisers
+
+`image+0x536d6b4` is the CRT initialiser array's entry that starts it all, and
+it is not a per-object initialiser stub:
+
+```asm
+0x536d6b8  cmp  byte ptr [rip+0x581aa56], 0   ; once-guard
+0x536d6bf  jne  0x536d6f6
+0x536d6c1  mov  byte ptr [rip+0x581aa4d], 1
+0x536d6c8  mov  ecx, 0x18
+0x536d6cd  call 0x54f24e4                     ; operator new(24)
+0x536d6da  je   0x536d6f1                     ; on failure, still call f2
+0x536d6e1  movups [rax], xmm0                 ; zero the object
+0x536d6e8  mov  rcx, rax
+0x536d6eb  call 0x53cadac                     ; f1: allocates the arena
+0x536d6f1  call 0x537099c                     ; f2: the function that #UDs
+```
+
+So `f1` is `image+0x53cadac` (the constructor the earlier notes already found)
+and `f2` is `image+0x537099c`. `f2` is **not** a decryptor: it is a second
+once-guarded initialiser of exactly the same shape, whose own entry guard is
+readable (`cmp byte [rip+0x5817775],0 / jne done / mov byte [rip+0x5817768],1`
+at `+0x28`). The fault is on `f2`'s **first byte**, not deep inside a function.
+
+### 2. The five faulting bytes are an encrypted entry head, and their plaintext is provable
+
+At `image+0x537099c` the file holds `ea e9 6b e6 14`, and the very next byte is
+the start of a textbook MSVC prologue:
+
+```
+image+0x537099c: ea e9 6b e6 14 | 48 89 7c 24 10 55 48 8b ec 48 83 ec 60 ...
+                                 mov [rsp+10h],rdi / push rbp / mov rbp,rsp / sub rsp,60h
+```
+
+Five bytes is exactly the width of a `jmp rel32`, so the natural reading is a
+detour slot. It is not: the function's **epilogue proves the missing bytes**.
+`+0x15a` has
+
+```
+48 8b 5c 24 70   mov rbx,[rsp+70h]
+48 8b 7c 24 78   mov rdi,[rsp+78h]
+48 83 c4 60      add rsp,60h
+5d c3            pop rbp / ret
+```
+
+With `push rbp` (rsp-=8) and `sub rsp,60h`, `[rsp+70h]` at the epilogue is
+`[entry_rsp+8]` and `[rsp+78h]` is `[entry_rsp+10h]` — precisely where
+`mov [rsp+8],rbx` and `mov [rsp+10h],rdi` save them. The prologue already
+contains the `rdi` save; the missing first instruction is therefore
+**`48 89 5c 24 08` (`mov [rsp+8],rbx`)**.
+
+The XOR of ciphertext and that plaintext gives the keystream for this address:
+`a2 60 37 c2 1c`. It is not reused: `ea e9 6b e6 14` occurs **once** in the
+whole image, so the stream is per-address.
+
+### 3. The body is not ciphertext, and "the decryptor never ran" is the wrong model
+
+Walking the PE exception directory (`.pdata`, 414,805 `RUNTIME_FUNCTION`
+entries) shows **4,538 functions whose first byte is `0xEA`**. Only one of them
+is `0x537099c`. Disassembling each from `BeginAddress+5` to `EndAddress` and
+asking what fraction decodes:
+
+* 4,521 bodies desynchronise immediately — genuinely encrypted.
+* `0x537099c` decodes **18%**: plaintext prologue and control flow with short
+  4–5 byte opaque runs between them. Its epilogue's opaque run `9a f5 59 41 7f`
+  sits exactly where a 5-byte `call rel32` (to `__security_check_cookie`,
+  whose `48 8b 4d f8 / 48 33 cc` is right before it) belongs.
+
+So the protection encrypts **entry heads and selected immediates**, not whole
+functions, and at `0x537099c` only five bytes are outstanding. That is a much
+narrower fault than "the whole function is still ciphertext", and it means a
+whole-image decrypt is not what is missing.
+
+### 4. There is no packer stub, and no relocation or overlay to explain it
+
+* `AddressOfEntryPoint` = `image+0x5a66394`, plain `sub rsp,28h / call / add rsp,28h / jmp`
+  — an untouched `mainCRTStartup` thunk.
+* Both TLS callbacks (`image+0x5a658c0`, `image+0x5a65e98`) are stock MSVC
+  `_tls_callback` destructor walkers, not the packer.
+* `.reloc` has **no** entries in `0x5370980..0x5370b20`, so the bytes are not a
+  rebasing artifact.
+* The 14,808-byte overlay after the last section is a PKCS#7 `signedData` blob
+  (Authenticode), entropy 7.58, not a key table.
+
+### 5. The protector detects Wine by hashing export names — `wine-flag=00` is wrong
+
+`image+0x53e2a50` is an export-presence probe. It walks the loaded-module list,
+parses each module's export directory from `e_lfanew`+`0x88`, and hashes every
+export name:
+
+```
+0x53e2aa2  mov  r13d, 0x811c9dc5          ; FNV-1a 32-bit basis
+0x53e2b1e  cmp  dil, 0x19                 ; tolower() of an ASCII letter
+0x53e2b2c  imul rsi, rdx, 0x1000193       ; 32-bit FNV prime, 64-bit accumulate
+0x53e2b3f  cmp  rsi, r14                  ; r14 = the name being looked for
+0x53e2bd0  cmp  eax, 2
+0x53e2bd3  sete al                        ; return 1 if found, 0 if not
+```
+
+With `r14 = 0x0b2dc38a8e4baecd` the hash resolves to
+**`wine_get_unix_file_name`** — a Wine-only kernel32 export. The caller then
+branches on it:
+
+```
+0x53caedb  cmp  byte ptr [rax], 0
+0x53caede  jne  0x53cb01b          ; found -> skip the detour/import-hook block
+```
+
+So the protector **positively detects Wine**, and the earlier `wine-flag=00`
+reading came from somewhere else. This is a detection verdict about emulation,
+so per the standing boundary it is reported and **not** worked around. Two
+reasons not to chase it:
+
+* The branch it controls is only the detour/import-hook install
+  (`0x53caee4..0x53caf89`), not any decryption.
+* **The working reference is Wine too.** DroidDeck runs the same Wine+FEX stack,
+  so it reports `wine_get_unix_file_name` present and takes the same branch.
+  A gate both platforms take cannot explain a difference between them.
+
+Scanning every `movabs` immediate in `.text`/`.rdata`/`.data` for a member of
+that hash space (`tools/fh6-hash-probes.py`) finds **91 distinct probes in 96
+sites**: `GetAdaptersInfo`, `BluetoothFindFirstRadio`, `EnumDisplayMonitors`,
+`FindFirstVolumeW`, `GetCurrentHwProfileW`, `GetConsoleWindow`,
+`GetComputerNameExW`, `WinVerifyTrust`, `LdrRegisterDllNotification`,
+`RtlDosPathNameToNtPathName_U`, and so on — a standard anti-VM/sandbox
+inventory, plus `wine_get_unix_file_name` at three sites. All of them are
+*presence* checks over the module list, and every one of those exports exists in
+Wine on both platforms, so none of them separates the two.
+
+`WinVerifyTrust` is worth noting because the file carries an Authenticode
+signature (section 4): a signature verdict under Wine is a plausible later
+suspect, and unlike the Wine probe it is a *value*, not a presence, check.
+
+### 6. The 28,416 refusals are real occupancy, not "XNU refuses on principle"
+
+The previous entry concluded the hunt was normal Mach behaviour because a fresh
+process refuses `VM_FLAGS_FIXED` at `0x180000000` while accepting
+`FIXED|OVERWRITE`. The measurement reproduces (`tests/host/probe-fixed-map.c`),
+but the conclusion does not:
+
+```
+0x14c3c0000  FIXED=ok                FIXED|OVERWRITE=ok
+0x70512c0000  FIXED=ok                FIXED|OVERWRITE=ok
+0x180000000  FIXED=KERN_NO_SPACE(3)   FIXED|OVERWRITE=ok
+0x200000000  FIXED=KERN_NO_SPACE(3)   FIXED|OVERWRITE=ok
+0x300000000  FIXED=KERN_NO_SPACE(3)   FIXED|OVERWRITE=KERN_PROTECTION_FAILURE(2)
+0x600000000  FIXED=KERN_NO_SPACE(3)   FIXED|OVERWRITE=ok
+```
+
+`0x70512c0000` (483 GB) accepts a plain fixed map; `0x180000000` (6 GB) does
+not. "Most of the space is refused" is therefore the wrong description.
+`tests/host/probe-fixed-map-regions.c` shows why — the refusing bands are
+occupied:
+
+```
+0x180000000: region [0x180000000,0x1f2000000)  tag=32 prot=1/1 share=5 resident=0
+0x300000000: region [0x2e8000000,0xfc0000000)  tag=32 prot=1/1 share=5 resident=0
+```
+
+Tag 32 is a read-only **system reservation**: 1.8 GB and 55 GB of it. Not ours,
+not remappable without `OVERWRITE`, and present on any iOS/macOS process.
+
+Within FH6's actual probe band the split is:
+
+| band | owner |
+|---|---|
+| first ~60 probes, `0x14c3c0000`..`0x180000000` | **our RX JIT pool** (`[0x14c000000,0x180000000)`, logged as `RX pool at 0x14c000000`) |
+| `0x180000000`.. and most of the middle | system tag-32 reservations |
+| last probes, `0x6fd1241000`, `0x7011281000`, `0x70512c1000` | **our RW pool** (`[0x7021250000,0x7055250000)`) |
+
+The hunt ends at `0x70732e0000`, which is the first free 16 MB span past our RW
+pool. So a large share of the walk is a layout difference **we** create: our JIT
+pool sits immediately above the image and the arena lands 478 GB away.
+
+`ios_fixed_trace` (ml1213) already names the refuser — `refuse:view`,
+`refuse:wow-window`, `refuse:thin-arena`, or the raw Mach result — for the first
+24 of each kind. The 22:44 log predates it, so the next run resolves "ours or
+Mach's" per probe for free, with no new code.
+
+### Reproducing all of the above
+
+```
+python3 tools/fh6-disasm.py 0x53cadac 0x53cb240      # f1, image-relative or full VA
+python3 tools/fh6-protected-entries.py               # the 0xEA population
+python3 tools/fh6-entry-bodies.py                    # encrypted vs plaintext bodies
+python3 tools/fh6-import-audit.py                    # imports, ordinals, ROR13 probes
+python3 tools/fh6-hash-probes.py                     # the 91 FNV-1a export probes
+cc -o /tmp/pf tests/host/probe-fixed-map.c && /tmp/pf
+cc -o /tmp/pr tests/host/probe-fixed-map-regions.c && /tmp/pr
+```
+
+### What this changes for the next attempt
+
+The fault is five bytes at `0x537099c`, in a function that is otherwise
+plaintext, called from a CRT initialiser whose identity and caller are now
+known. The protector is not a classic packer and does not need a whole-image
+decrypt. The open question is narrower than it was: **which step is supposed to
+write `48 89 5c 24 08` over those five bytes, and why does it not run here when
+it does under DroidDeck?** The Wine probe is explicitly *not* that step.

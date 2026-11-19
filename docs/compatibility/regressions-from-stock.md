@@ -123,6 +123,12 @@ directory gives **283 pass, 24 fail, 0 skipped**.
 Newest full sweep (2026-11-19, after `ml1217`-`ml1219`): **298 pass, 14 fail**. Every
 remaining failure is on the environmental list below; none is a behaviour regression.
 
+Newest full sweep (2026-11-19, after the entry-head work): **300 pass, 13 fail** — the
+`check-fh6-entry-head.py` addition, plus one flaky test passing this round. The 13 are
+exactly the environmental set (`check-aux-iat-heal`, `check-band-census`, `check-bg-qos`,
+`check-guest-ctx`, `check-guest-instruction`, `check-native-unaligned`, the six
+`check-sc-*`, `check-vulkan-static`); no new name appears.
+
 Known flakiness: `check-hardware-input.py`, `check-hidpad.py` and
 `check-harmless-warnings.py` occasionally fail *inside* the full sweep and pass
 standalone (measured 2026-11-19: one sweep reported 278/27, the very next reported
