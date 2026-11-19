@@ -17,7 +17,7 @@ StrictInProcessSplitLocks, which the WOW64 module turns on by default.
    exact count.
 """
 from pathlib import Path
-import subprocess, tempfile
+import subprocess, sys, tempfile
 
 root = Path(__file__).resolve().parents[2]
 d9 = (root / "dxmt/src/d3d9/d3d9_multithread.hpp").read_text()
@@ -132,7 +132,15 @@ int main() {
 with tempfile.TemporaryDirectory() as tmp:
     t = Path(tmp)
     (t / "cas.cpp").write_text(code)
-    subprocess.run(["c++", "-std=c++20", "-O1", "-g", "-pthread", "-fsanitize=address,undefined",
-                    "-o", str(t / "cas"), str(t / "cas.cpp"), "-latomic"], check=True)
+    # -latomic is a GCC/Linux library; Apple's clang does not ship it ("ld: library
+    # 'atomic' not found"), so the build failed before any test ran. It is not
+    # needed here either: the file uses only std::atomic on word-sized types,
+    # which is lock-free and inlines to LSE instructions on arm64. The same
+    # Apple-toolchain class as check-gog-galaxy's -static-stdlib.
+    link = ["c++", "-std=c++20", "-O1", "-g", "-pthread", "-fsanitize=address,undefined",
+            "-o", str(t / "cas"), str(t / "cas.cpp")]
+    if sys.platform != "darwin":
+        link.append("-latomic")
+    subprocess.run(link, check=True)
     subprocess.run([str(t / "cas")], check=True)
 print("PASS: D3D9 device lock / split-lock checks")

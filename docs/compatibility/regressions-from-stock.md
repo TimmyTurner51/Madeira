@@ -120,6 +120,11 @@ component-environment experiment after `ml1254` measured nothing.
 317 tests in `tests/host`; CI runs only an eleven-test subset of them. Running the whole
 directory gives **283 pass, 24 fail, 0 skipped**.
 
+Newest full sweep (2026-11-19, after `ml1217`): **287 pass, 23 fail**. The four-test gain is
+`check-d3d9-splitlock` (fixed, above) plus `check-edge-menu` and the two already-fixed
+`check-gog-galaxy` / `check-dock-components`. Every remaining failure is on the
+environmental list below; none is a behaviour regression.
+
 Known flakiness: `check-hardware-input.py`, `check-hidpad.py` and
 `check-harmless-warnings.py` occasionally fail *inside* the full sweep and pass
 standalone (measured 2026-11-19: one sweep reported 278/27, the very next reported
@@ -166,7 +171,13 @@ The remaining 24 fail before reaching any assertion of ours:
   `check-sc-render-loop`, `check-sc-runstate`, `check-sc-ui-close`. Eight tests, none in CI.
 - **Apple toolchain drift.** `-static-stdlib` is rejected for Apple platforms by the Xcode 27
   toolchain (`check-gog-galaxy`, now fixed by dropping the flag — a self-contained temp binary
-  does not need a static stdlib).
+  does not need a static stdlib). `check-d3d9-splitlock` had the same class of problem one
+  layer down: it linked with `-latomic`, a GCC/Linux library Apple's clang does not ship, so
+  `ld` failed *after* both of its source-pinning assertions had printed PASS and the
+  worth-having C harness never ran. Passing `-latomic` only off Apple platforms fixes it;
+  `std::atomic` on word-sized types inlines to LSE instructions on arm64 and needs no
+  `libatomic`. The test now runs its harness. Found by the 2026-11-19 sweep as the one
+  failure name not already on this list.
 - **SDK header and snippet compiles.** `check-band-census`, `check-bg-qos`, `check-swap-coverage`,
   `check-native-unaligned` (typedef redefinition), `check-desktop-mode` (undeclared
   `madeira_japanese_*`), `check-monitor-cadence` (arity change), `check-execreq-leave`,
