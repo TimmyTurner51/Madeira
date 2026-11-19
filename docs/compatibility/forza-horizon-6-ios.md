@@ -3196,10 +3196,29 @@ The clamp (`k[0] &= 0xf8`, `k[31] = (k[31] & 0x3f) | 0x40`) is the standard X255
 clamp; the `0x3f` mask clears bit 255 and the `| 0x40` sets bit 254, which is identical
 in effect to RFC 7748's `& 127 | 64`. The `0x1db42` = 121666 literal is the giveaway.
 
-So, with `scalar = file[0:0x20]` and `u = file[0x20:0x40]`:
+So, with `scalar = file[0:0x20]` and `u = file[0x20:0x40]`, step one is a curve
+multiplication. Step two is easy to miss and was missed at first: `0x145970250` does not
+return the ladder's output. It feeds it through **one more HSalsa20 over a 16-byte zero
+block**:
 
 ```
-Ko = X25519(clamp(file[0x00:0x20]), file[0x20:0x40])
+0x5970250  derive(out, key32, u32):
+0x5970276    call [table A]      ; 0x597a470:  temp32 = curve(ladder)(key32, u32)
+0x597029f    lea  rdx, [rip+0x18b4a9a]   ; -> rva 0x7224d40, SIXTEEN ZERO BYTES
+0x59702a6    mov  rcx, rbx       ; out
+0x59702a9    call 0x145983840    ; Ko = HSalsa20(key=temp32, input16 = 0^16)
+```
+
+(rva `0x7224d40` really is 16 zero bytes -- an earlier note resolved this displacement
+wrongly and landed in `.text`, which is what made it look like a missing constant.)
+
+So the derivation is:
+
+```
+T32 = curve25519(clamp(file[0x00:0x20]), file[0x20:0x40])    0x597a470
+Ko  = HSalsa20(key=T32, input16 = 0^16)                      0x145970250
+K   = HSalsa20(key=Ko,  input16 = file[-8:] || Ko[8:16])     0x1459704e0
+plaintext = ct[0x10:] XOR Salsa20Stream(K, iv8 = Ko[16:24])  0x597be10
 ```
 
 That answers the question the marker scan could not: the "KEY" is a **curve scalar**,
@@ -3232,22 +3251,24 @@ the nonce", and it is what the tool now implements.
 
 ### Status: still not reproducing, and the remaining gap is localised
 
-`tools/fh6-container-decode.py` and a 36-combination sweep (scalar direction, HSalsa20
-input, HSalsa20 output permutation, stream IV, and nonce/counter order) all land on the
-ciphertext's own zero-fraction, i.e. no signal. So one link is still wrong. The
-remaining suspect is the state assembly inside the 20-round core, `0x14598c200`, which
-`0x14598c570` calls after writing the round count as its 5th argument:
+The full chain above, plus a 36-combination sweep over every remaining degree of
+freedom (scalar direction, HSalsa20 input choice, HSalsa20 output permutation, stream
+IV, nonce/counter order) and four byte-order transforms of the curve output, all land on
+the ciphertext's own zero-fraction (~0.4%). So the chain as written does not reproduce
+the plaintext, and the wrong link is probably the **curve output convention**, not the
+cipher: the Salsa20 and HSalsa20 primitives are textbook and their sigma words are read
+literally out of the code (`0x61707865`, `0x3320646e`, `0x79622d32`, `0x6b206574`), while
+the ladder's final `call 0x145984700` could emit x/z scaled or byte-ordered in a way
+this analysis has not measured. Reconstructing the field helpers
+(`0x14597ad80` add, `0x14597b680` square, `0x14597bbc0` mul, `0x145984700` final) is the
+way to close it, or executing the code -- see the negative result below.
 
-```
-0x598c570  sub  rsp, 0x38
-0x598c574  mov  dword [rsp+0x20], 0x14    ; rounds = 20, forwarded as arg 5
-0x598c57c  call 0x14598c200
-```
-
-`0x14598c200` also takes an optional 16-byte constant override in `r9` (the
-`test r9,r9 / mov ebx,0x79622d32` pattern seen in `0x145983840`). The next step is to
-read where it places `[rdx]` (input) and `[r8]` (key) in the 16-word state -- that
-placement, not the algorithm, is what is still unmeasured.
+What is measured, and therefore safe to build on: the shape of the chain, the 20-round
+core (`0x14598c570` writes `rounds = 0x14` as its 5th argument and forwards to
+`0x14598c200`, which accepts an optional 16-byte sigma override in `r9`), and that the
+keystream is generated 64 bytes at a time with an 8-byte IV followed by an 8-byte
+counter -- the standard Salsa20 input order, which an earlier draft of the Python tool
+had reversed.
 
 **Negative result, recorded so it is not retried:** executing the code under Unicorn is
 not available on this machine. `import unicorn` gives 2.1.4, but *every* emulation

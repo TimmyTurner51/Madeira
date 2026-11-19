@@ -34,7 +34,8 @@ and init #2 writes `ctx+0x270 <- buf[0x20:0x40]`, argument 5, the nonce/input.
 
 So, entirely from the file:
 
-    Ko      = X25519(scalar=file[0x00:0x20], u=file[0x20:0x40])   0x597a470
+    T32     = curve25519(clamp(file[0x00:0x20]), file[0x20:0x40])  0x597a470
+    Ko      = HSalsa20(key=T32, input16=0^16)                     0x145970250
     K       = HSalsa20(key32=Ko, input16=file[-8:] || Ko[8:16])   0x145983840
     plain   = ct[0x10:] XOR Salsa20Stream(K, iv8=Ko[16:24])        0x597be10
 
