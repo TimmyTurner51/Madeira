@@ -3765,3 +3765,44 @@ ciphertext. `full` matters because the reference needs it and because `mtrack`'s
 trap is what iOS demonstrably loses on RWX pages (above), but the bytes-not-yet-
 written question is orthogonal, and the split is now the cheapest thing that could
 explain it.
+
+## 2026-11-19 — the dylib iteration loop (ml1216)
+
+Not FH6-specific, but it is what the next FH6 experiment costs.
+
+Every library the app loads lived only in the bundle, and the bundle is read-only
+at runtime, so changing one meant rebuilding and reinstalling the app:
+
+```
+d3d12/libmetalirconverter.dylib     DXIL/DXBC -> Metal
+gl/libMoltenVK.dylib                Vulkan (already overridable via madeira.cfg)
+gl/libOSMesa.dylib
+gl/libvulkan_kosmickrisp.dylib
+```
+
+The converter is the worst case: ~200 KB, it changes more often than anything else
+in the stack, and nothing about it needs the app rebuilt. Now:
+
+* `tools/wcp/make-library-wcp.sh <name> <env-var> <dylib>` packages it as a
+  `.wcp` whose `environment` maps that variable to `${component}/files/lib/...`;
+* the importer infers `Kind.library` from the `.dylib`, links nothing into the
+  prefix, and leaves the payload in the component's own folder;
+* `${component}` resolves to that folder at launch (`resolveComponentToken`), so a
+  package is not tied to an install's data-container path or a reinstall;
+* `MADEIRA_D3D12_CONVERTER` is honoured by `ir_load_once`, which names the file it
+  loaded (`[madeira-ir] converter from component: ...`) and falls back to the
+  bundle if the component's copy will not load.
+
+That last line is the one to check in a log: it is the difference between "the
+converter is wrong" and "the converter I pushed was never used", which is the same
+class of mistake as `[wcp-env]` printing the same sentence for two different
+causes.
+
+The loop is now: edit, build the dylib, push one `.wcp`, relaunch, read the log.
+No app rebuild, no reinstall, prefix untouched.
+
+### State
+
+Build 35 deployed in place (`tools/deploy-app-dylib.sh`). Suite: 286 pass with
+the pre-existing environmental failures unchanged (`check-desktop-mode` cannot
+invoke local `cc`; the rest are the 24 long-standing host-only ones).
