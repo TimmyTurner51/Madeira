@@ -4870,3 +4870,41 @@ protector decides anything, so it stays well inside the scope boundary.
 
 If the rename changes nothing, the next step is the hook this map points at:
 `0x1455103ac`'s return value, and `lookup` at `0x5510334`, both logged once.
+
+### Correction: `0xea`-headed is a *lower bound* on the encrypted set
+
+Scanning `.text` for references to the protection's own `.data` cells produced an
+apparent lead — the container's suffix cell `image+0xab88140` seemed to be read at
+`0x5370491`, `0x5370533` and `0x5370542`, all inside the function immediately
+*above* the fault site. That would have connected the container path to the
+faulting code, so it was checked before being believed. It is false.
+
+Those three sites sit inside `0x537031c..0x537099a`, and measuring that function's
+own body settles it:
+
+| range | first byte | entropy |
+|---|---|---|
+| `0x536fd88..0x536fdf8` | `48` | 5.04 — real code |
+| `0x537000c..0x5370058` | `48` | 5.08 — real code |
+| **`0x537031c..0x537099a`** | **`06`** | **7.52 — ciphertext** |
+| `0x537099c..0x5370b0d` | `ea` | 6.11 — the fault site |
+| `0x5370b10..0x5370cf9` | `9c` | 7.54 — ciphertext |
+| `0x5370ef0..0x5371668` | `2f` | 7.90 — ciphertext |
+| `0x53cadac..0x53cd18a` (`f1`) | `48` | 6.22 — real code |
+
+`0x537031c..0x537099a` is encrypted, so its bytes are noise and the `48 8b 0d …`
+matches are coincidence. The lead is withdrawn.
+
+The general point matters more than the retraction: **`0xea` is not a reliable
+test for "this function is encrypted."** Heads of `06`, `0x9c`, `0x2f`, `0xa8`,
+`0xc2` and `0x0d` are not plausible MSVC prologues, yet all of them appear on
+ciphertext bodies here. So the set of 4,538 `0xea`-headed functions used
+throughout this document is a **lower bound**, not the protected set — the cipher
+statistics (`4,242 of 4,538` heads agreeing) remain valid as a sample, but they do
+not describe every encrypted function.
+
+Practical rule for any future scan: a RIP-relative reference is only real if the
+site falls in a function whose head byte is a plausible prologue *and* whose body
+entropy is near 5, not 7.5+. Anything found inside a high-entropy body must be
+decrypted first or discarded. Two scans in this document were misled by this and
+one of them produced a false lead; both are corrected above.
