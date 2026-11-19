@@ -8,21 +8,54 @@ compatibility report and makes no performance claim.
 Device: iPhone 17 Pro, game through LiveContainer inside Madeira, Steam build
 `forzahorizon6.exe` (app `2483190`), ARM64EC under FEX.
 
-## The `#UD` on a function entry is the protection's own mechanism
+## Read this first — where the investigation actually stands
 
-This is the single most important thing to get right, because it inverts the
-obvious reading. `build/wine-patches/README.md` already records the same shape
-at RVA `0x537099C`:
+**Everything under the heading "Historical: the `#UD` on a function entry is the protection's
+own mechanism" was written before the mechanism was measured, and its reading is wrong.**
+It is kept because the measurements under it are still valid evidence; the interpretation is
+not. The dated sections from `2026-11-15 10:33` onward are the live record — jump to
+[The decryptor is not exception-based](#the-decryptor-is-not-exception-based-and-the-fault-is-damage-2026-11-18)
+near the end for the current state.
+
+What is established now, and not in dispute:
+
+- The protector allocates a 16 MB arena and then calls `image+0x537099C`.
+- The first five bytes there are still ciphertext at fault time (`ea e9 6b e6 14`),
+  followed by an intact MSVC prologue. They are **damage, not work in progress**.
+- The binary cannot register a vectored exception handler under any name — the strings
+  are absent, so `[veh-chain] EMPTY` is the only state that can exist. `#UD`-triggered
+  decryption is therefore impossible in this process, and that whole model is retracted.
+- `init-exit flag=01` is not a tamper verdict; `r15` is scratch there.
+- The 28,416 rejected `VirtualAlloc` hints are XNU's own `VM_FLAGS_FIXED` refusal pattern,
+  measured on a 16 KB-page host, and are **not** the discriminator.
+- Ruled out, with evidence, and not to be retried: import thunk prologues, `imagehlp`
+  exports, Wine-only export names, ntdll IAT binding, in-protector Wine detection, the
+  arena's granted protection, x64 debug registers, exception delivery, our own IAT sync,
+  the DroidDeck FEX binary, and the `FEX_*` environment.
+
+The open question is the protector's own decision between a successful arena allocation and
+its first call into protected code. It is inside anti-tamper code, and it has to be found by
+reading the initialiser at `0x53cadac` (real setup at `0x53cae94` → `0x535ae50`), not by
+instrumenting the emulator.
+
+## Historical: the `#UD` on a function entry is the protection's own mechanism
+
+> **Retracted as a model.** The `#UD` is not a decrypt trigger here, because nothing in the
+> process can catch it. What follows is kept for its measurements only.
+
+`build/wine-patches/README.md` records this shape at RVA `0x537099C`, and it is what the
+earlier notes reasoned from:
 
 > the anti-tamper read its own imports as hooked, set its tampered flag, and then
 > declined the `#UD` its own encrypted function prologues raise, so the VEH
 > returned `CONTINUE_SEARCH` without decrypting.
 
-So an entry that begins with an undecodable byte is **not** by itself evidence
-that nothing was ever decrypted. It is the protected image's normal form, and the
-`#UD` it raises is the trigger the protection uses to decrypt that function on
-first call. The current fault is the same class of event as the one that was
-solved, one function over.
+The reading drawn from that was: an entry that begins with an undecodable byte is not by
+itself evidence that nothing was ever decrypted; it is the protected image's normal form,
+and the `#UD` is the trigger the protection uses to decrypt that function on first call.
+**That last part is the retracted half.** The observation about the undecodable bytes is
+still true and still matters; the inference about a `#UD` trigger does not, because nothing
+in this process can handle a `#UD`.
 
 Supporting measurements:
 
