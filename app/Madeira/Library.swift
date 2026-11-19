@@ -806,7 +806,13 @@ struct LibraryEntry: Codable, Identifiable {
         if !componentEnvironment.isEmpty {
             LogStore.shared.log("[wcp-env] " + componentEnvironment.map { "\($0.name)=\($0.value)" }.joined(separator: " "))
         } else {
-            LogStore.shared.log("[wcp-env] no enabled component exports an environment")
+            // ml1214: say WHY it is empty. "no enabled component exports an
+            // environment" was true both when no component existed and when one
+            // did but nothing had primed the snapshot, and telling those apart
+            // was exactly what the 11-15/11-18 runs could not do.
+            let installed = WCPLaunchEnvironmentStore.installedComponentCount()
+            let enabled = WCPLaunchEnvironmentStore.enabledComponentCount()
+            LogStore.shared.log("[wcp-env] no enabled component exports an environment (state.json has \(installed) component(s), \(enabled) enabled)")
         }
         configureLaunch()
         // MADEIRA_ARGS now holds an Epic game's sign-in code; nothing else needs it.

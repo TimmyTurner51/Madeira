@@ -3550,3 +3550,111 @@ by assumption.
 `ntdll.dll` has no hotpatch-shaped exports at all; if a future trace shows the
 scan touching ntdll's export prologues rather than kernel32's, that is a different
 investigation and this table is its starting point.
+
+## 2026-11-19 — the FH6 FEX package was never in effect on iOS (ml1214)
+
+This one changes the premise of every earlier run, so it goes first.
+
+### What the log said, and what the device said
+
+The 2026-11-18 22:44 launch logged, verbatim:
+
+```
+[22:44:25.031] [INFO] [wcp-env] no enabled component exports an environment
+I 38 FEX: TSO config tso=true halfbar=true vector=false memcpyset=false rev=ml513
+E 38 [smc-hot] hot SMC pages on (threshold 64 write faults per second)
+D 38 Add SMC interval: 7061660000 - 7061670000
+```
+
+`Add SMC interval` is the `SMCChecks=mtrack` bookmark path. But the component
+state on the device, read back with `iosdev app-get .../state.json`, said:
+
+```
+id: FH6-iOS-1.4-fex-fex   enabled: true   installedAt: 2026-11-17 21:24
+environment: { FEX_MULTIBLOCK: "1", FEX_SMCCHECKS: "full", FEX_HIDEHYPERVISORBIT: "1",
+               FEX_DYNAMICL1CACHE: "0", FEX_TSOENABLED: "1", FEX_HALFBARRIERTSOENABLED: "1",
+               FEX_VECTORTSOENABLED: "0", FEX_MEMCPYSETTSOENABLED: "0",
+               FEX_X87REDUCEDPRECISION: "1", FEX_PROFILESTATS: "0", ... }
+```
+
+Installed on 11-17, enabled, with the full DroidDeck preset — and the 11-18
+launch exported none of it. **FEX has run every iOS session at its own defaults
+(`SMCChecks=mtrack`, multiblock off) while the package said otherwise.**
+
+### Why: the snapshot was only ever filled by the UI
+
+`WCPLaunchEnvironmentStore` is the non-isolated snapshot `applyEnvironment()`
+reads. It was populated only as a side effect of `WCPComponentsModel` being
+created (`private init() { reload() }`), and that model is created only by the
+Components settings screen or an install. Launch a game without opening that
+screen and the store is empty, so `[wcp-env] no enabled component exports an
+environment` is *printed* — the same sentence as when nothing is installed.
+`ml1254` wrote that sentence to make exactly this distinction possible and then
+could not make it.
+
+The `ml1214` fix has the store read `Documents/Components/state.json` itself if
+nothing has primed it, using the same merge rule as the model (enabled only,
+ordered by id, later id wins) and a minimal decoder so a future component field
+cannot silently empty the environment. A legitimately empty publish still counts
+as an answer (`primed`), so the disk read does not resurrect stale keys.
+
+The empty line now also reports `(state.json has N component(s), M enabled)`, so
+"nothing installed" and "installed but not primed" can never be confused again.
+
+### What this means for the #UD
+
+The `FEX_*` preset result recorded on 18 Nov — "emptying all twelve entries
+changed nothing" — is explained by this and is now worthless as evidence: the
+twelve entries were never applied, so emptying them could not change anything.
+It falsified nothing about FEX configuration.
+
+More importantly, **the configuration every reference FEX patch was written for
+has never been exercised on iOS.** All four DroidDeck patches are multiblock
+machinery — `per-block-invalidation`, `block-level-smc-validation`,
+`jit-stability-and-smc-batching`, `l1-recommit-on-grow` — and `FEX_CONFIG_OPT`
+reads `SMCChecks` in exactly the places that distinguish `mtrack` from `full`
+(`ARM64EC/Module.cpp` invalidates a whole range under non-`full`, and
+`Core.cpp` only consults `IsHotSMCCodePage` under `mtrack`). Running that stack
+with multiblock off and `mtrack` on is a configuration no working reference has
+ever run.
+
+### The mechanism worth testing, stated as a falsifiable claim
+
+Under `mtrack` FEX detects guest code writes by write-protecting translated code
+pages and taking the resulting fault; under `full` every block of writable code
+validates its own contents and the page never needs to be protected. FH6's
+protector decrypts code **in place**, which is a write to a code page.
+
+> If the protector's in-place write is swallowed or mis-delivered on iOS while
+> `mtrack` owns that page, the bytes stay ciphertext — which is what
+> `image+0x537099c` holds at fault time (`eae96be61448897c`) — and FEX faults on
+> them. Under `full` the write is not intercepted at all.
+
+This is platform fidelity, not evasion: it is our own memory/exception
+behaviour, and the working reference runs with the write protection absent.
+
+### State of the change
+
+* build 33, `ml1214`, deployed in place with `tools/deploy-app-dylib.sh`
+  (prefix and every PE DLL untouched).
+* `tests/host/check-wcp-env-prime.py` pins the invariant: the store loads
+  state.json, `set()` marks it primed, both merges are the same rule, the store
+  reads the model's own path, the empty line explains itself, and the export
+  still precedes `configureLaunch()` (which returns early for a Dock-launched
+  Steam game — the FH6 case).
+* Suite: 283 pass / 24 fail with the change, the same set as before it
+  (`check-desktop-mode` fails on a local `cc` invocation, not on source).
+
+### The one line that settles it
+
+The next launch log must contain, before FEX prints its TSO line:
+
+```
+[wcp-env] FEX_MULTIBLOCK=1 FEX_SMCCHECKS=full ...
+```
+
+If it does, the run is the first DroidDeck-equivalent configuration on iOS and
+the `#UD` outcome is worth reading. If it still says "no enabled component
+exports an environment" with a non-zero count, the export is happening after FEX
+has already read the process environment, which is a different bug and the count
+in that line says so.

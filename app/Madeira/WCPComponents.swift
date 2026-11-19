@@ -957,24 +957,104 @@ final class WCPComponentsModel: ObservableObject {
 /// Not actor-isolated: the launch worker reads it, the main actor writes it. A
 /// lock rather than an actor because the read must not suspend -- it happens in
 /// the first statements of a launch, before anything else is set up.
+///
+/// ml1214: the store reads `state.json` itself when nothing has primed it yet.
+/// It used to be filled only as a side effect of `WCPComponentsModel` being
+/// created (`private init() { reload() }`), and that model is only ever created
+/// by the Components settings screen or an install. A game launched without
+/// opening that screen therefore saw an empty store and exported nothing, which
+/// is the failure the 2026-11-15 log recorded and the comment in
+/// `Library.applyEnvironment` describes -- and it was still happening on
+/// 2026-11-18: the FH6 FEX component had been installed since 11-17 21:24 with
+/// `FEX_SMCCHECKS=full` in its environment, and the 22:44 launch still logged
+/// "[wcp-env] no enabled component exports an environment". FEX then ran at its
+/// own default `SMCChecks=mtrack`, which no DroidDeck run has ever used.
+///
+/// Reading state.json here rather than relying on the model is what makes the
+/// package self-describing: installing a component changes what the next launch
+/// does even if the UI is never opened.
 final class WCPLaunchEnvironmentStore: @unchecked Sendable {
     static let shared = WCPLaunchEnvironmentStore()
 
     private let lock = NSLock()
     private var value: [(name: String, value: String)] = []
+    /// Whether a value has been published or loaded. An empty *published* value
+    /// is a real answer ("no enabled component exports one") and must not fall
+    /// back to the disk read.
+    private var primed = false
 
     private init() {}
 
     var entries: [(name: String, value: String)] {
         lock.lock()
         defer { lock.unlock() }
+        if !primed {
+            value = Self.mergedEnvironmentFromDisk()
+            primed = true
+        }
         return value
     }
 
     func set(_ entries: [(name: String, value: String)]) {
         lock.lock()
         value = entries
+        primed = true
         lock.unlock()
+    }
+
+    /// Only what the merge needs. Decoding the whole `WCPComponent` here would
+    /// couple the launch path to fields it does not read, and a future field
+    /// without a default would silently empty the environment.
+    private struct StoredComponent: Decodable {
+        var id: String
+        var enabled: Bool
+        var environment: [String: String]?
+    }
+
+    private struct StoredState: Decodable {
+        var components: [StoredComponent]?
+    }
+
+    /// The same merge `WCPComponentsModel.launchEnvironment` performs: enabled
+    /// components only, ordered by id, so a later id deterministically wins a key
+    /// two of them set.
+    ///
+    /// The path is `Documents/Components/state.json` -- `WCPComponentsModel.root`
+    /// spelled out, because that model is @MainActor and this runs on the launch
+    /// worker. Keep the two in step; `tests/host/check-wcp-env-prime.py` fails if
+    /// they drift.
+    /// Counts for the `[wcp-env]` line, so an empty answer says whether there was
+    /// nothing installed or something installed and disabled.
+    static func installedComponentCount() -> Int { componentFlags().count }
+    static func enabledComponentCount() -> Int { componentFlags().filter { $0 }.count }
+
+    private static func componentFlags() -> [Bool] {
+        guard let documents = FileManager.default.urls(for: .documentDirectory,
+                                                       in: .userDomainMask).first else { return [] }
+        let file = documents
+            .appendingPathComponent("Components", isDirectory: true)
+            .appendingPathComponent("state.json")
+        guard let data = try? Data(contentsOf: file),
+              let state = try? JSONDecoder().decode(StoredState.self, from: data),
+              let components = state.components else { return [] }
+        return components.map(\.enabled)
+    }
+
+    static func mergedEnvironmentFromDisk() -> [(name: String, value: String)] {
+        guard let documents = FileManager.default.urls(for: .documentDirectory,
+                                                       in: .userDomainMask).first else { return [] }
+        let file = documents
+            .appendingPathComponent("Components", isDirectory: true)
+            .appendingPathComponent("state.json")
+        guard let data = try? Data(contentsOf: file),
+              let state = try? JSONDecoder().decode(StoredState.self, from: data),
+              let components = state.components else { return [] }
+
+        var merged: [String: String] = [:]
+        for component in components.filter(\.enabled).sorted(by: { $0.id < $1.id }) {
+            for (name, value) in component.environment ?? [:] { merged[name] = value }
+        }
+        return merged.sorted { $0.key < $1.key }.map { (name: $0.key, value: $0.value) }
     }
 }
 

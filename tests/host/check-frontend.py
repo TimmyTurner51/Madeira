@@ -110,6 +110,10 @@ final class LogStore { static let shared = LogStore(); var lines: [String] = [];
 final class WCPLaunchEnvironmentStore {
     static let shared = WCPLaunchEnvironmentStore()
     var entries: [(name: String, value: String)] = []
+    // ml1214: the empty [wcp-env] line names how many components exist and are
+    // enabled, so "nothing installed" and "installed but not primed" differ.
+    static func installedComponentCount() -> Int { 0 }
+    static func enabledComponentCount() -> Int { 0 }
 }
 // Big Picture's library discovery is outside this launch-profile harness.
 // Trap if a case starts using it instead of silently exercising fake storage.
