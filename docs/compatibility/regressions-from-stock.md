@@ -120,7 +120,7 @@ component-environment experiment after `ml1254` measured nothing.
 317 tests in `tests/host`; CI runs only an eleven-test subset of them. Running the whole
 directory gives **283 pass, 24 fail, 0 skipped**.
 
-Newest full sweep (2026-11-19, after `ml1217`-`ml1219`): **296 pass, 16 fail**. Every
+Newest full sweep (2026-11-19, after `ml1217`-`ml1219`): **298 pass, 14 fail**. Every
 remaining failure is on the environmental list below; none is a behaviour regression.
 
 Known flakiness: `check-hardware-input.py`, `check-hidpad.py` and
@@ -158,9 +158,9 @@ itself. That mistake is what kept `check-wcp-component-env`'s two hidden failure
 ### Real drift found by the 2026-11-19 sweep — fixed, and what it says
 
 A full sweep was run and every failure inspected individually rather than accepted against
-the list below. Six tests were **not running their own checks**: they compiled, or started,
+the list below. Seven tests were **not running their own checks**: they compiled, or started,
 and then died before asserting anything, and had been counted as "environmental" ever since.
-All six now run:
+All seven now run:
 
 | Test | Why it never ran | Fix |
 |---|---|---|
@@ -170,6 +170,7 @@ All six now run:
 | `check-tls-jit-sync` | A new comment inside `arm64ec_init_dispatch` names `arm64ec_update_hybrid_metadata`, so `sig.index(name)` found the comment *before* `update_hybrid_pointer` and the slice came out backwards. | Bound the slice at the function's definition (`\nvoid arm64ec_update_hybrid_metadata(`). |
 | `check-veh-registration-probe` | Pinned the log tag `[veh-add] ml1252`; the report is now `ml1254`. A tag bump for changes below the report turned the test into `substring not found`. | Pin the report's *shape* and the stable `[veh-add] ml` prefix, not the number. |
 | `check-monitor-cadence` | Called `pthread_setname_np(thread, name)`, which is Linux's two-argument form; Darwin's takes the name only, so the harness did not compile. | `#if defined(__APPLE__)` for the one-argument call. |
+| `check-desktop-mode` | Its extracted per-launch block calls `madeira_japanese_on`, which the harness never included, so it had never run its ten assertions. | Extract the real function and give it `madeira_cfg_get` from the header-only `build/madeira_cfg.h`, with `-I build` and `-Wno-unused-function`. All ten pass. |
 
 A second Darwin-only class turned up while classifying the rest: **Apple's AddressSanitizer does
 not implement LeakSanitizer**. `ASAN_OPTIONS=detect_leaks=1` makes every instrumented run abort
@@ -205,38 +206,28 @@ accumulated.
 
 ### Environmental, not this branch
 
-The remaining 16 fail before reaching any assertion of ours:
+The remaining 14 fail on this Mac's platform, SDK or missing local payloads, before
+reaching any assertion of ours:
 
-- **Linux-only host tests.** They compile harnesses that call `process_vm_readv`,
+- **Linux-only host tests (8).** They compile harnesses that call `process_vm_readv`,
   `memfd_create`, `MAP_FIXED_NOREPLACE`, or pass `--64` to clang: `check-aux-iat-heal`,
   `check-guest-ctx`, `check-sc-ipc-rebind`, `check-sc-ipc-split`, `check-sc-render-handler`,
-  `check-sc-render-loop`, `check-sc-runstate`, `check-sc-ui-close`. Eight tests, none in CI.
-- **The host's page size.** `check-guest-instruction` models the iOS 4 KB page and asserts
+  `check-sc-render-loop`, `check-sc-runstate`, `check-sc-ui-close`. None are in CI.
+- **The host's page size (1).** `check-guest-instruction` models the iOS 4 KB page and asserts
   `sysconf(_SC_PAGESIZE) == 4096`. That is true on iOS and false on a 16 KB Apple Silicon
   host, where the same `mprotect` spans four guest pages and the cases stop testing what they
   say. Its LeakSanitizer problem is handled, but the page size is the real gate, so it stays
   here rather than being "fixed" into passing a weaker test.
-- **Missing local payloads.** `check-vcruntime` needs `mfc140.dll` / `mfc140u.dll`, and
+- **Missing local payloads (2).** `check-vcruntime` needs `mfc140.dll` / `mfc140u.dll`, and
   `check-vulkan-static` needs `vulkan/vulkan.h`; neither is present on this Mac.
-- **SDK typedef redefinitions.** `check-band-census`, `check-bg-qos` and
+- **SDK typedef redefinitions (3).** `check-band-census`, `check-bg-qos` and
   `check-native-unaligned` each build a snippet that redeclares a Darwin type
   (`mach_port_t`, `QOS_CLASS_*`, `ucontext_t`) against the current SDK header. These fail on
   the SDK, not on the code under test.
-- **`check-desktop-mode`.** Its harness calls `madeira_japanese_on`, which the C side of the
-  app no longer exposes; the test's snippet is stale rather than the product being wrong.
-  Worth repairing the next time desktop mode is touched.
-- **`check-dock-components`'s zlib modulemap.** It declared
-  `module zlib [system] { header "/usr/include/zlib.h" … }`; the SDK already ships a `zlib`
-  module, so this is a hard "redefinition of module 'zlib'", and `/usr/include/zlib.h` does
-  not exist on an Apple Silicon macOS anyway. Dropped the local modulemap and stubbed the
-  three `WineProcessBridge` C entry points the harness cannot link.
-- **ASan options.** Handled: `detect_leaks` is unsupported by this platform's ASan and every
-  instrumented run aborted, which `check-itch-7z` saw as 275 crashed archives. The four tests
-  that set it now set it only off Apple platforms, and `check-itch-7z`, `check-wg-parser` and
-  `check-guest-instruction` reach their own assertions (the last of those still stops at the
-  page-size check above, as it should).
 
-None of the 16 is a behaviour regression. They mean the host suite is not a reliable gate on
+That is 14. Everything else in `tests/host` now runs its own assertions on this Mac.
+
+None of the 14 is a behaviour regression. They mean the host suite is not a reliable gate on
 macOS: only the eleven CI tests plus the source-pinning tests that do not compile C are
 meaningful here. The tests listed in the two tables above were the drift the sweep found, and
 the lesson worth keeping is the measurement one — a triage that greps for `skip` in a failure

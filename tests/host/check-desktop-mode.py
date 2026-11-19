@@ -29,8 +29,15 @@ native = r'''
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include "madeira_cfg.h"
 #define LOG(...) ((void)0)
 ''' + scope['block'](bridge, 'static int madeira_env_is_locked(') + r'''
+/* The extracted per-launch block calls madeira_japanese_on(), which lives further
+ * down WineProcessBridge.m. Extract the real definition rather than stub it: its
+ * precedence (environment, then madeira.cfg, then off) is the half of the Japanese
+ * switch this harness can check, and a stub would pin a copy instead of the code.
+ * madeira_cfg.h is header-only, so it supplies madeira_cfg_get with no link step. */
+''' + scope['block'](bridge, 'static int madeira_japanese_on(') + r'''
 void madeira_host_apply_config(const char *global)
 {
     NSString *text = [NSString stringWithUTF8String:global];
@@ -112,6 +119,7 @@ with tempfile.TemporaryDirectory() as tmp:
     exe = tmp / "desktop"
     m.write_text(native)
     s.write_text(swift)
-    subprocess.run(["cc", "-fobjc-arc", "-Wall", "-Werror", "-c", str(m), "-o", str(obj)], check=True)
+    subprocess.run(["cc", "-fobjc-arc", "-Wall", "-Werror", "-Wno-unused-function",
+                    f"-I{root / 'build'}", "-c", str(m), "-o", str(obj)], check=True)
     subprocess.run(["swiftc", str(s), str(obj), "-framework", "Foundation", "-o", str(exe)], check=True)
     subprocess.run([str(exe), str(tmp / "game.cfg")], check=True)
