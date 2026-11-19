@@ -4285,3 +4285,121 @@ That third case is the one the static work predicts, and it is decided by
 `lookup(obj, 3)` and by `[entry+0x18] == ~[entry+0x20]` for the entry covering
 this address — neither of which the tracer can see, because both are internal to
 the protected image.
+
+### The container's source, narrowed to an object layout
+
+The scan buffer is not a string and not a filename. `f1` passes an object at
+`[rbp+0x970]` to two trivial accessors:
+
+    image+0x54fefe4:  ptr  = obj[+0x18] ? obj[+0x850] + obj[+0x18] : 0
+    image+0x54ff964:  size = obj[+0x20] - obj[+0x850]
+
+so the object is a **memory blob**: `[+0x850]` is its base, `[+0x18]` its length
+and `[+0x20]` its end. Whatever produces it is not a path concatenation, which
+also explains why nothing in `.rdata`/`.data`/the overlay matched: the container
+is materialised in memory and the marker search reads its last `0x2000` bytes.
+
+The loader then recovers the container's own base from the marker rather than
+from the object:
+
+    base    = (marker - 8) - [marker + 8]
+    payload = copy of [base .. base + [marker+8])
+
+and stores the trailing `0x28` bytes at `obj+0x5e0`. Note that the marker is
+`marker-8 == ~(([marker+8] * [marker]) ^ [marker+0x10])` — the same
+`~((a*b) ^ c)` shape as the per-entry check `[+0x18] == ~[+0x20]`, so both are
+one integrity idiom and a failure of either is silent.
+
+Also noted for completeness, and *not* the container: `image+0x535d738` (one of
+the 4,538 encrypted bodies, which decrypts cleanly now) builds a 32-entry table of
+packed 32-bit codes — `0x250001`, `0x80240001`, `0x40230001`, `0x20220002`, … —
+and dispatches with `0x20de00ad`. That is a logging/diagnostic emit, and `f1`
+calls it once before the container work.
+
+## The protector's global context, and what the runtime says about it
+
+`f1` keeps its state in one block of `.data`, and every field below is named by
+the instruction that writes it (all targets are `image`-relative RVAs). This is
+the map to read a `[dec-map]` dump against.
+
+| RVA | `f1` writes it at | Meaning |
+|---|---|---|
+| `0xab88140` | `0x53cae2e` | arena/bookkeeping pointer |
+| `0xab88148` | `0x53cd150` (`r15b`) | the "initialiser exit" flag the probe prints |
+| `0xab88150` | `0x53cbfc7` (`memcpy`) | **dir-4 payload, `0x200` bytes** |
+| `0xab88550` | `0x53cbf7e` | **`KEY`** — read back as the cipher key at `0x53cc2b8` |
+| `0xab88598` | `0x53cb29b` | the arena base |
+| `0xab885a8` | `0x53cb1b3` (`lock add`) | reference count |
+| `0xab885b0` | `0x53cb0e7` | registration map A |
+| `0xab885b8` | `0x53cb0b9`, **inserted at `0x53cc1d7`** | registration map B — the dir-0 loop |
+| `0xab885c0` | `0x53cb115` | registration map C |
+| `0xab885e8` | `0x53cae16` / `0x53cae60` | the run-once guard |
+
+The four container reads are `lookup(obj, 2)` at `0x53cbf6a` (sets `KEY`),
+`lookup(obj, 4)` at `0x53cbfab` (the `0x200` copy), `lookup(obj, 0)` at
+`0x53cc005` (the map-B loop) and `lookup(obj, 3)` at `0x53cc238` (the decrypt
+walk). Each one is silent when it fails.
+
+### Measured, not inferred
+
+The 18 Nov 22:44 session log from the installed `b37` build prints the block for
+the real crash (`[dec-map]`, one per field):
+
+```
+obj=0000007071858040 root=00000070718580A0 nparams=0
+wine-flag ptr=0000007071850B40 value=00
+ctx+90.. 0  0x70732E0000  0  1  0x7071858070  0x7071858040  0x70718580A0 ... 
+init-exit flag=01     arena base=00000070732E0000
+pre-obj:  head=000000707185C690 root=000000707185C690 nodes=0 self-ref=1
+pre-root: head=0000007071850CA0 root=0000007071850CA0 nodes=0 self-ref=1
+```
+
+`ctx+0x98` is `0x70732E0000`, which is exactly the arena base
+`check-fh6-arena-hunt.py` predicts, so `f1` really did run and really did get its
+arena. And `ctx+0xb8`/`ctx+0xc0` are the two map cells, both **empty**: the head
+points at itself, so no node was ever inserted.
+
+That the dir-0 loop is the only writer of `0xab885b8` is what makes the empty map
+informative: `0x53cc168` tests `[rbp+0x330]` — the count `lookup(obj, 0)`
+returned — and jumps past the whole loop to `0x53cc212` when it is zero. An empty
+map B therefore says the dirs this container exposed carried **no entries at all**,
+which is the same conclusion the untouched `#UD` bytes give independently.
+
+**Correction to an earlier reading.** The `nodes=0` on `0xab885b8`/`0xab885c0` is
+*not* by itself proof about the container: those are the protector's own
+registration maps, distinct from the transient container built on `f1`'s stack at
+`[rbp+0x360]`. What they establish is that the registration loop produced nothing,
+because its input count was zero.
+
+### The one read that splits what is left
+
+Two values decide between the remaining hypotheses, and the existing
+`ios_probe_denuvo_map` already loads the first of them into its `ctx` array (it
+just does not print it):
+
+* `image+0xab88550` — if this holds `0xFDFD7759BD295B75` then `lookup(obj, 2)`
+  succeeded and the container was **not** empty, so the defect is in the dir-3
+  walk or the per-entry `[+0x18] == ~[+0x20]` check. If it is `0`, `.data` was
+  never written and the container was empty before any of that.
+* `image+0xab88150` — the `0x200`-byte dir-4 copy. All zero iff `lookup(obj, 4)`
+  returned nothing.
+
+Both are plain reads of `.data` at `#UD` time, so one extra `ERR` line in
+`wine/dlls/ntdll/signal_arm64ec.c` answers it on the next launch. That module is a
+PE DLL, so it ships as a `.wcp` component — no app rebuild.
+
+## Driving the device without touching it
+
+`iosdev` (in `~/bin`) exposes the whole loop and is how the logs above were read:
+`iosdev app-ls` / `app-get` / `app-put` move files in LiveContainer's sandbox,
+`iosdev mad-log` prints Madeira's live log, and `iosdev see` / `ui` / `tap` read
+and drive the screen (OCR with pixel coordinates). The installed app is
+`com.willfaust.madeora.app` with data container
+`EDAFB512-48D7-4839-98DA-E66816D6174E`; its `arm64ec-windows/ntdll.dll` is
+byte-identical to `app/Madeira/arm64ec-windows/ntdll.dll` in this tree, so a build
+here is a real test of what is installed.
+
+`madeira://play?exe=<Windows path>` starts a library entry, but a Steam entry's
+`windowsPath` is its folder, not its `.exe`, so that URL cannot start a Steam
+game; `NextSteamApp` (UserDefaults key `madeira.nextSteamApp`, 30-minute window) is
+the headless route instead.
