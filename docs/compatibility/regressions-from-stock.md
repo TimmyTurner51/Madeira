@@ -129,6 +129,13 @@ exactly the environmental set (`check-aux-iat-heal`, `check-band-census`, `check
 `check-guest-ctx`, `check-guest-instruction`, `check-native-unaligned`, the six
 `check-sc-*`, `check-vulkan-static`); no new name appears.
 
+Newest full sweep (2026-11-19, after `check-fh6-context.py`): **301 pass, 14 fail**. The
+same environmental set plus `check-vcruntime`, which is on that list too. This sweep also
+caught one genuine drift that the earlier ones had missed and that is now fixed:
+`check-config-catalog` was failing because `build/ntdll-unix/virtual_ios.c` had gained a
+`getenv("MADEIRA_IMAGE_PATCH_RVA")` without the generated catalog being regenerated. It is
+worth running the whole directory, not the CI subset, for exactly this reason.
+
 Known flakiness: `check-hardware-input.py`, `check-hidpad.py` and
 `check-harmless-warnings.py` occasionally fail *inside* the full sweep and pass
 standalone (measured 2026-11-19: one sweep reported 278/27, the very next reported
