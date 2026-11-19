@@ -22033,7 +22033,7 @@ static int ios_thin_placing;
 static void ios_fixed_trace( const char *kind, const void *base, size_t size,
                              unsigned long long detail )
 {
-    static unsigned long padded_n, mach_n;
+    static unsigned long padded_n, mach_n, conflict_n;
 
     if (!strcmp( kind, "padded" ))
     {
@@ -22048,7 +22048,23 @@ static void ios_fixed_trace( const char *kind, const void *base, size_t size,
             dprintf( 2, "[fixed-map] #%lu padded ...\n", padded_n );
         return;
     }
-    /* kind is the Mach outcome: norefused / nosapce / success */
+    if (!strncmp( kind, "refuse:", 7 ))
+    {
+        /* ml1213: name WHO refused. These paths all return before map_fixed_area's
+         * failure label, so they used to be invisible, and a refusal by our own
+         * view tree is indistinguishable from a genuine KERN_NO_SPACE in the log.
+         * That difference is the whole question: an arena hunt that walks 28,000
+         * steps past the image is only interesting if Mach says no -- if OUR
+         * reservations own the space, the bug is ours and is a layout bug. */
+        if (++conflict_n <= 24)
+            dprintf( 2, "[fixed-map] refuse#%lu %s base=%p size=0x%lx -> "
+                     "STATUS_CONFLICTING_ADDRESSES\n",
+                     conflict_n, kind + 7, base, (unsigned long)size );
+        else if (!(conflict_n % 4096))
+            dprintf( 2, "[fixed-map] refuse#%lu ...\n", conflict_n );
+        return;
+    }
+    /* kind is the Mach outcome */
     if (++mach_n <= 12)
         dprintf( 2, "[fixed-map] #%lu mach %s base=%p size=0x%lx res=%lld\n",
                  mach_n, kind, base, (unsigned long)size, detail );
@@ -22071,32 +22087,34 @@ static NTSTATUS map_fixed_area( void *base, size_t size, int unix_prot )
          * mach_vm_map with VM_FLAGS_FIXED rounds an unaligned address DOWN to the
          * host page and succeeds (measured on a 16 KB-page host: wants at +0x1000,
          * +0x2000, +0x3000 and +0x1200 all came back as the page base). So without
-         * a guard, a base 8 KB above an image would map one host page down and
-         * land on the image's own last page -- refusing was the safe answer to a
-         * real hazard, but it is not the answer Windows gives.
+         * a guard, an unaligned base would map one host page down, and a base just
+         * above an image would land on the image's last page. Refusing was the safe
+         * answer to a real hazard; it is just not the answer Windows gives.
          *
-         * Windows, x86-64 Wine and Android/FEX all run 4 KB host pages, so a
-         * 4 KB-aligned fixed base is legal there and this refusal never fires.
-         * The Forza Horizon 6 protector asks for exactly such a base: its arena
-         * hint is (mbi.BaseAddress + 0x2000 + mbi.RegionSize), which for this
-         * image is 0x14b3c2000, low14 = 0x2000. Here that means the request is
-         * refused and the earliest host-aligned hint is the third.
+         * Windows, x86-64 Wine and Android/FEX run 4 KB host pages, so a 4 KB
+         * aligned fixed base is legal there and this check never fires. The Forza
+         * Horizon 6 protector asks for one: its arena loop computes
+         * (mbi.BaseAddress + 0x2000 + mbi.RegionSize) and then ADDS 0x1001000
+         * before its first VirtualAlloc (0x1453cb27e), so the first request is
+         * 0x14c3c3000 -- the exact address stock Wine granted -- with low14 =
+         * 0x3000. Windows grants it; we refused it.
          *
          * Padding the span out to host pages keeps every guest byte mapped (the
-         * guest's range becomes the interior). It is safe for the arena because
-         * the image ends on a host page boundary (0x14b3c0000 & 0x3fff == 0), so
-         * the padding page sits entirely above it; the general case is handled by
-         * running the conflict checks below against the padded span.
+         * guest's range becomes the interior); the conflict checks below run
+         * against the padded span, so a padding page that would cover an existing
+         * view or reservation is still refused.
          *
          * The cost is at most 12 KB on each side; those padding pages are not
-         * tracked by the view, so they stay mapped after unmap_area(). That is
-         * bounded and deliberate -- correctness of the guest's bytes comes first.
+         * tracked by the view, so they stay mapped after unmap_area(). Bounded and
+         * deliberate -- the guest's bytes come first.
          *
-         * NOTE: do not claim this explains the 28,416 logged refusals. Those are
-         * Mach KERN_NO_SPACE on attempts that WERE aligned; this check left no
-         * trace at all, so the logged ones were a one-in-four sample. See the
-         * correction in docs/compatibility/forza-horizon-6-ios.md and ml1212,
-         * which now logs both. */
+         * What this does NOT do is end the arena hunt. The step 0x1001000 is a
+         * multiple of nothing useful, so every fourth hint is host-page aligned
+         * anyway; the guard thinned the attempts Mach saw, it never blocked the
+         * walk. If the address space after the image is genuinely taken, the walk
+         * continues with or without this change -- see ml1213, which names who
+         * refused. Do not claim this explains the 28,416 logged refusals, which
+         * are Mach KERN_NO_SPACE at addresses that WERE aligned. */
         start = (char *)((UINT_PTR)start & ~(UINT_PTR)host_page_mask);
         end = (char *)(((UINT_PTR)end + host_page_mask) & ~(UINT_PTR)host_page_mask);
         ios_fixed_trace( "padded", base, size, 0 );
@@ -22105,10 +22123,18 @@ static NTSTATUS map_fixed_area( void *base, size_t size, int unix_prot )
      * path must unmap from here, not from the guest's base (start - base would
      * be negative and become an enormous size). */
     map_begin = start;
-    if (find_view_range( start, end - start )) return STATUS_CONFLICTING_ADDRESSES;
+    if (find_view_range( start, end - start ))
+    {
+        ios_fixed_trace( "refuse:view", base, size, 0 );
+        return STATUS_CONFLICTING_ADDRESSES;
+    }
 #ifdef WINE_IOS
     /* ml2020: a guest window or placeholder is its own process's (see ios_wow_fixed_map_refused) */
-    if (ios_wow_fixed_map_refused( start, end )) return STATUS_CONFLICTING_ADDRESSES;
+    if (ios_wow_fixed_map_refused( start, end ))
+    {
+        ios_fixed_trace( "refuse:wow-window", base, size, 0 );
+        return STATUS_CONFLICTING_ADDRESSES;
+    }
     /* Madeira: every address in a thin arena lies inside some thin reservation's
      * range (or the arena's margin), so a fixed map there conflicts, as it would
      * on Windows. Only ios_thin_reserve places heads in it. */
@@ -22118,7 +22144,10 @@ static NTSTATUS map_fixed_area( void *base, size_t size, int unix_prot )
         {
             if (area->base >= (void *)end) break;
             if (area->thin_only && (char *)area->base + area->size > start)
+            {
+                ios_fixed_trace( "refuse:thin-arena", base, size, 0 );
                 return STATUS_CONFLICTING_ADDRESSES;
+            }
         }
     }
 #endif

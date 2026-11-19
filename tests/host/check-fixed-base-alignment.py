@@ -87,8 +87,11 @@ check(_mfa and "find_view_range( base, size )" not in _mfa,
 HM = 0x3FFF          # host_page_mask on iOS (16 KB pages)
 GM = 0xFFF           # guest page mask (4 KB)
 STEP = 0x1001000     # the protector's retry step
-BASE0 = 0x14B3C2000  # image base 0x140000000 + 0x2000 + region size 0xb3c0000
 SIZE = 0x1001000     # the arena request
+# The loop adds the step BEFORE its first call (0x1453cb27e `addq %r14,%rbx`),
+# so the first VirtualAlloc base is computed_hint + STEP, not computed_hint.
+COMPUTED_HINT = 0x14B3C2000  # image base 0x140000000 + 0x2000 + SizeOfImage 0xb3c0000
+BASE0 = COMPUTED_HINT + STEP # 0x14c3c3000 -- the address stock Wine granted
 
 
 def round_up(x, mask):
@@ -133,6 +136,12 @@ rejected = sum(1 for k in range(4) if old_guard_rejected(BASE0 + k * STEP))
 check(rejected == 3,
       "the old guard would have refused 3 of every 4 hints of this formula",
       "refused %d of 4" % rejected)
+# And that is why the guard cannot explain a long march: every 4th step is
+# aligned, so Mach was consulted on a quarter of the attempts and the walk still
+# advanced. If the space were free the arena would have been granted on call 2.
+check((COMPUTED_HINT + 2 * STEP) & HM == 0,
+      "call 2 is host-page aligned, so the guard never blocked progress",
+      "call2 %#x" % (COMPUTED_HINT + 2 * STEP))
 check(all((BASE0 + k * STEP) & GM == 0 for k in range(4)),
       "every hint is guest-page (4 KB) aligned, so all are legal requests",
       "a hint was not 4 KB aligned")
@@ -143,7 +152,7 @@ check(all(SIZE % 0x1000 == 0 for _ in [0]), "the request size is guest-page size
 # --- 6. ml1212: the refusal that used to be silent is now logged -----------
 # The one-in-four sample is why the logged count was misread as the attempt
 # count, so logging both kinds is a requirement, not a nicety.
-check("ml1212" in src, "the tracing change is labelled ml1212")
+check("ml1212" in src and "ml1213" in src, "the tracing changes are labelled ml1212 and ml1213")
 check('ios_fixed_trace( "padded", base, size, 0 );' in src,
       "a padded (previously silent) request is logged")
 check('ios_fixed_trace( "success"' in src, "a successful fixed map is logged")
@@ -152,11 +161,18 @@ _trace = src[src.index("static void ios_fixed_trace("):]
 _trace = _trace[:_trace.index("\n}\n")]
 check("4096" in _trace and "<= 8" in _trace,
       "the trace is capped (first few, then every 4096th) so a hunt cannot flood the log")
+# ml1213: a refusal by our own view tree must be distinguishable from KERN_NO_SPACE.
+check('"refuse:"' in src and 'ios_fixed_trace( "refuse:view"' in src,
+      "refusals by our own view tree are logged and named")
+check('ios_fixed_trace( "refuse:thin-arena"' in src,
+      "a thin-arena refusal is logged and named")
+check('ios_fixed_trace( "refuse:wow-window"' in src,
+      "a WoW-window refusal is logged and named")
 
 # --- 7. the code must not re-assert the claim this test disproves ----------
 _mfa = src.find("static NTSTATUS map_fixed_area(")
 _mfa = src[_mfa:src.find("\n}\n", _mfa)]
-check("28,416" not in _mfa or "do not claim" in _mfa,
+check("28,416" not in _mfa or "do not claim" in _mfa.lower(),
       "map_fixed_area does not claim to explain the 28,416 Mach refusals")
 
 # --- 8. the model constants come from the real binary ----------------------
@@ -171,19 +187,27 @@ if ref.exists():
     image_base = struct.unpack_from("<Q", img, _opt + 24)[0]
     size_of_image = struct.unpack_from("<I", img, _opt + 56)[0]
     derived = image_base + 0x2000 + size_of_image
-    check(derived == BASE0,
-          "image base + 0x2000 + SizeOfImage reproduces BASE0 from the PE header",
-          "derived %#x vs BASE0 %#x" % (derived, BASE0))
+    check(derived == COMPUTED_HINT,
+          "image base + 0x2000 + SizeOfImage reproduces the computed hint",
+          "derived %#x vs COMPUTED_HINT %#x" % (derived, COMPUTED_HINT))
+    check(BASE0 == derived + STEP,
+          "the first VirtualAlloc base is the computed hint PLUS one step "
+          "(the loop increments before it calls)",
+          "BASE0 %#x" % BASE0)
     check((derived & GM) == 0, "the hint is 4 KB aligned (a legal Windows request)")
     check((derived & HM) != 0, "the hint is NOT 16 KB aligned (what the old guard refused)")
     # the padded span must not overlap the image itself
-    pad_start, pad_end = padded(derived, SIZE)
+    pad_start, pad_end = padded(BASE0, SIZE)
     image_end = image_base + size_of_image
     check(pad_start >= image_end,
           "the padding does not reach back into the image",
           "pad_start %#x, image_end %#x" % (pad_start, image_end))
-    check(pad_start == image_end,
-          "here the padding lands exactly on the image end (one host page is free)",
+    # The first call is one 16 MB step above the computed hint, so the padded
+    # span starts a few host pages below 0x14c3c3000 -- still 16 MB clear of the
+    # image. (The previous version of this test asserted the padding landed
+    # exactly on the image end; that was true only for the off-by-one BASE0.)
+    check(pad_start - image_end >= 0x1000000,
+          "the padded span starts at least one 16 MB step clear of the image",
           "pad_start %#x, image_end %#x" % (pad_start, image_end))
     check(image_end % 0x4000 == 0,
           "the image ends on a host page boundary, which is why padding is safe here")

@@ -63,7 +63,11 @@ check(inner.count('if (!ios_wow_reserved_area_open( start, end, limit_low, limit
 # The whole function body, not a fixed 1500-byte slice: an unrelated comment above the
 # guard used to push it out of the window and fail this check for no behavioural reason.
 fixed = body('static NTSTATUS map_fixed_area(')
-check('if (ios_wow_fixed_map_refused( start, end )) return STATUS_CONFLICTING_ADDRESSES;' in fixed,
+# ml1213 wrapped this refund in a block so the refusal can be logged and named
+# ("refuse:wow-window"). Accept either shape: what matters is that the guard is
+# there and that the refusal still returns STATUS_CONFLICTING_ADDRESSES.
+check(re.search(r'if \(ios_wow_fixed_map_refused\( start, end \)\)\s*\{?[^}]*?return STATUS_CONFLICTING_ADDRESSES;', fixed)
+      is not None,
       'map_fixed_area refuses a fixed map into another process\'s window or placeholder')
 ref = body('static int ios_wow_fixed_map_refused(')
 check('wb == ios_wow_base()' in ref and 'MADEIRA_WOW_WINDOW_KEEP=0 reverts' in ref,

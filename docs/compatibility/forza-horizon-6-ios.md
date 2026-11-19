@@ -3521,3 +3521,32 @@ investigation:
    grants `0x14c3c3000`, we should not refuse a request Windows accepts -- but the
    arena hunt is no longer the leading suspect, and it was the leading suspect for
    several sessions. Demoted on evidence.
+
+### Re-checked: the ARM64EC export-thunk prologue is already correct (795/797)
+
+The DroidDeck reference's own README says the one Wine fix its anti-tamper needs is
+`wine/spec32-arm64x-import-thunk.patch`: Forza hashes the first bytes of *exported*
+Windows functions, x86-64 emits the standard 8-byte hotpatch prologue
+(`48 8d a4 24 00 00 00 00`), and ARM64EC used to emit a bare `jmp *__imp(%rip)`
+instead, which the game read as a hook.
+
+That is worth re-checking because the earlier falsification in this document
+("0 bare ff 25 thunks among 592 imports") measured the game's **imports**, not the
+**exports** of the DLLs the game inspects. Different question. Measured now, from
+the shipped binaries:
+
+```
+kernel32.dll  machine=0x8664 exports=1358  hotpatch-prolog=795  bare-jmp=0
+user32.dll    machine=0x8664 exports= 983  hotpatch-prolog=209  bare-jmp=0
+ntdll.dll     machine=0x8664 exports=1473  hotpatch-prolog=  0  bare-jmp=0
+```
+
+DroidDeck 11-12.3 ships "797 of them" and this build has 795 -- two more in a
+different toolchain revision, but the same shape, and **zero bare `jmp` exports**
+anywhere in kernel32 or user32. So the patch's effect is already present upstream
+in our Wine and is not the missing piece. Thread closed with evidence rather than
+by assumption.
+
+`ntdll.dll` has no hotpatch-shaped exports at all; if a future trace shows the
+scan touching ntdll's export prologues rather than kernel32's, that is a different
+investigation and this table is its starting point.
