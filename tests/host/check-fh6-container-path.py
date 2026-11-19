@@ -174,3 +174,34 @@ if FAILS:
     print(f"{len(FAILS)} failure(s)")
     sys.exit(1)
 print("the container header is 32 x 0x18 descriptors with payload at +0x308")
+
+
+# --- the five directory reads, and where the object lives --------------------
+# `obj` is NOT a global. `f1` memsets a 0x610-byte object on its own stack at
+# `[rbp+0x360]` and passes that to every `lookup`. So nothing outside `f1` can
+# read the header, and no static `.data` cell stands in for it -- which is why a
+# probe taken at the #UD (long after `f1` returns) cannot answer this question.
+# It has to be a hook at `lookup` itself.
+check(pe.read(0x53CB743, 6) == b"\x41\xb8\x10\x06\x00\x00",
+      "f1 memsets a 0x610-byte object before the directory reads")
+OBJ = b"\x48\x8d\x8d\x60\x03\x00\x00"   # lea rcx, [rbp+0x360]
+READS = [
+    (0x53CBF6A, b"\xba\x02\x00\x00\x00", 2, "KEY straight into image+0xab88550"),
+    (0x53CBFAB, b"\xba\x04\x00\x00\x00", 4, "the 0x200-byte copy into image+0xab88150"),
+    (0x53CC005, b"\x33\xd2",             0, "if this fails f1 does NOT proceed"),
+    (0x53CC238, b"\xba\x03\x00\x00\x00", 3, "the walk that repairs protected regions"),
+    (0x53CC6D2, b"\x41\x8b\xd7",         1, "the last read, after dir 3"),
+]
+for site, pre, d, why in READS:
+    check(pe.read(site - 7, 7) == OBJ, f"{site:#x}: obj is [rbp+0x360]")
+    check(pe.read(site - 7 - len(pre), len(pre)) == pre,
+          f"{site:#x}: reads directory {d} ({why})")
+    check(pe.read(site, 1) == b"\xe8", f"{site:#x} is a call")
+check(pe.read(0x53CC6D2 - 7, 7) == OBJ,
+      "exactly five directories are read, and the object is a stack local in f1")
+
+print()
+if FAILS:
+    print(f"{len(FAILS)} failure(s)")
+    sys.exit(1)
+print("the object is a stack local; the five reads are dirs 2, 4, 0, 3, 1")

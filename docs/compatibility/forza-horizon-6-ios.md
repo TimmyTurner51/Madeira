@@ -4697,3 +4697,43 @@ Conclusion for the plan: the local install is genuinely useful for **static**
 work — it supplied the second build that falsified "one key fits all", and it is
 where a build/container cross-check belongs — but it is not a boot target, and it
 should not be treated as evidence about the phone.
+
+### Where the header actually lives, and why a probe at the #UD cannot see it
+
+Reading the five `lookup` call sites settles how to instrument this, and kills a
+plan that would have wasted a device run.
+
+`obj` is **not a global**. `f1` zeroes a 0x610-byte object on its own stack —
+
+```
+0x53cb743  mov r8d, 0x610
+0x53cb749  lea rcx, [rbp + 0x360]      ; the object
+0x53cb750  call memset
+```
+
+— and every directory read is passed `rcx = [rbp+0x360]`:
+
+| call site | directory | what `f1` does with it |
+|---|---|---|
+| `0x53cbf6a` | 2 | takes `[out]` as a pointer and stores `*p` to `image+0xab88550` — this is how `KEY` arrives |
+| `0x53cbfab` | 4 | copies `0x200` bytes to `image+0xab88150` |
+| `0x53cc005` | 0 | **if this returns false `f1` does not continue** |
+| `0x53cc238` | 3 | the walk that `memcpy`s and decrypts the protected regions |
+| `0x53cc6d2` | 1 | last read, after dir 3 |
+
+Consequences:
+
+* The header is only reachable *inside* `f1`'s stack frame. By the time the `#UD`
+  is delivered, `f1` has returned and that frame is gone, so the existing
+  `[dec-map]` probe can never report `obj[+0x10]` or the per-directory counts.
+  Reading the `.data` cells instead reports only what `f1` *chose to publish*
+  (`KEY`, the dir-4 copy, the maps) — which is exactly what it does today.
+* The decisive probe is therefore a **hook on `lookup` itself** (`0x5510334`),
+  logging `(dir, table, table==NULL, count)` and the result. That single log line
+  separates "the file never opened", "the header is null", and "this directory is
+  empty" for every directory at once, including dir 0, whose failure to proceed
+  is otherwise indistinguishable from an empty result.
+
+`tests/host/check-fh6-container-path.py` now pins the object base, all five call
+sites and their directory numbers, so a probe written against this map cannot
+silently drift to the wrong offsets.
