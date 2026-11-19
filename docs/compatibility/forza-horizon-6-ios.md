@@ -3291,3 +3291,30 @@ they are easy to tell apart:
   differences to chase are the ones the control run already isolated (what the
   protector asks *after* the arena: two `MemoryBasicInformation` queries on
   itself, then a read-only map of its own 184 MB file).
+
+### How to test it in one command
+
+The fix lives in `build/ntdll-unix/virtual_ios.c`, which is linked into the app
+binary, so no `.wcp` can carry it -- but a full IPA + LiveContainer reinstall is
+not needed either, and is actively worse for this experiment because it replaces
+every PE DLL in the bundle at the same time.
+
+A Debug build keeps almost all of its code in `Madeira.debug.dylib` (the
+`Madeira` executable in the bundle is a ~91 KB stub), and LiveContainer holds the
+installed bundle in its own container, so that one file can be swapped in place:
+
+```
+tools/deploy-app-dylib.sh            # backs up, pushes dylib + Info.plist
+tools/deploy-app-dylib.sh --restore  # puts the previous payload back
+```
+
+The data container, and therefore the prefix holding the game, is untouched. The
+`*-windows/*.dll` are deliberately left exactly as the device has them, so the
+only variable in the run is the unix layer.
+
+Build 31 is what carries `ml1211`; the installed build is 30, so the session log
+settles which binary ran:
+
+```
+[build] v0.2.0 (31)
+```

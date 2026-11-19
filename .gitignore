@@ -232,3 +232,6 @@ dist/
 
 # Local game/platform reference binaries (large, copyrighted; never committed)
 Reference/
+
+# tools/deploy-app-dylib.sh backups of the installed on-device payload
+.device-backup/
