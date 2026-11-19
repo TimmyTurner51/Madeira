@@ -2783,3 +2783,104 @@ Two consequences for this document's method:
 - The unix half (`build/ntdll-unix/*.c`) is still statically linked and still needs a rebuild.
   Do not mistake the two halves.
 
+## 2026-11-19 — the static read, done locally, and the slowness theory falsified
+
+`Reference/forzahorizon6.exe` is in the working tree (gitignored, 184 MB) and is the
+**same build** the device faulted on: `sha256 b8c18ec8…`, and file offset
+`0x536ff9c` (= rva `0x537099c`) holds `eae96be61448897c`, byte-identical to what
+`pWow64PrepareForException` reported at fault time. So the "the initialiser has to be
+read" step no longer needs a device, and everything below is reproducible:
+`tools/pe/find-protected-entry-refs.py`, `tools/pe/disasm-pe.py`,
+`tests/host/check-fh6-refs.py` (which SKIPs when the binary is absent).
+
+### 1. The protected entry has exactly one static caller
+
+Scanning `.text` for `E8`/`E9` rel32 targets, 8-byte absolute values and RIP-relative
+references finds **one** reference to `0x537099c`, and it is a call:
+
+```
+0x536d6b4  sub rsp, 0x28
+0x536d6b8  cmp byte ptr [rip+0x581aa56], 0     ; guard at rva 0xab88115
+0x536d6bf  jne 0x14536d6f6                     ; already done -> return
+0x536d6c1  mov byte ptr [rip+0x581aa4d], 1     ; the SAME byte (verified, not assumed)
+0x536d6c8  mov ecx, 0x18
+0x536d6cd  call 0x1454f24e4                    ; operator new(0x18)
+0x536d6d7  test rax, rax
+0x536d6da  je   0x14536d6f1                    ; alloc failed -> skip to the protected call
+0x536d6e1  movups [rax], xmm0 / mov [rax+0x10], rcx
+0x536d6eb  call 0x1453cadac                    ; construct the object
+0x536d6f1  call 0x14537099c                    ; <-- faults, ciphertext
+```
+
+Nothing takes the address of the entry (`0x14537099c` as a qword: zero hits), so there
+is no indirect path in. The ordering question therefore has exactly one place to read,
+and it is a **one-shot lazy global initialiser** — the guard read and the guard write
+resolve to the same single byte, so this is deterministic and not a racy pair of flags.
+
+### 2. The last call before the fault constructs an object; it cannot decrypt
+
+`0x1453cadac` is not a decrypt helper. Its body sets a frame, then does
+`lea rax,[rip+x]` / `mov [r12], rax` — a **vtable store** — around the initialiser at
+`0x1453cae60` that ml1278 already proved ran (it allocates the two maps and the
+`wine_flag` cell). So the sequence at the fault is:
+
+> construct the global's object → call protected code
+
+with **no step in between that could write plaintext**. This closes the
+"the decryptor ran and declined" model by construction rather than by inference: there
+is no decryptor in the caller's path to decline. Whatever publishes those bodies is
+elsewhere and had not published by then.
+
+### 3. Two stub families, and the bodies are encrypted with them
+
+`.text` holds **979** sites starting `EA E9` (ours among them, at `0x537099c`) and
+**934** starting `0F 0B`. The hook arm ml1286 found requires `0F 0B` at `ctx->Rip`, so
+only the second family is handled by it.
+
+Sampled `EA` sites show near-uniform bytes after the stub — their bodies are encrypted
+too — so "skip the stub and continue" is not available as a shortcut: the entry's
+ciphertext at `+5` happening to resume into a real prologue
+(`48 89 7c 24 10` / `55 48 8b ec` / `48 83 ec`) is specific to this entry, not a general
+property. Encryption extent is per function.
+
+### 4. Falsified: the 1501 ms store stall was not what made the main thread win
+
+The ml1278 write-up attributed the ordering failure to the store emulator: 179,561
+emulated stores at 8.4 µs is ~1.5 s for the arena fill, so the main thread reached an
+unpublished stub "~4 s ahead of the unpacker".
+
+That cannot be the cause, and the evidence was already in the tree. In the 18 Nov 22:44
+run the arena took the ml1283 path:
+
+```
+[guest-rwx] 0x70732e0000+0x1004000  DECLINED plain RW   <- arena
+```
+
+The same run still faulted at `0x537099c` with `eae96be61448897c` unchanged. So with the
+per-store emulation gone — and the same arena base as the slow run — the outcome was
+identical. **Faster stores do not fix it**, which means the unpacker is not merely
+lagging; something else keeps it from publishing. Do not re-run the speed theory.
+
+This also means the next measurement has to look at the unpacker itself, not at timing:
+thread ids present after `[steam-start]`, whether a thread is filling the arena, and
+whether any map insert happens at all (ml1278's `isnil=01` says none did).
+
+### 5. Falsified: the local exe alone can be run under CrossOver
+
+The obvious local shortcut — run the local exe under CrossOver's x86-64 Wine to get a
+working reference run — is blocked before the protector is reached. The exe imports 15
+game-local DLLs:
+
+```
+amd_ags_x64.dll  amd_fidelityfx_loader_dx12.dll  bink2w64.dll
+GFSDK_Aftermath_Lib.x64.dll  libxess.dll  steam_api64.dll
+PlayFabCore.dll  PlayFabGameSave.dll  PlayFabMultiplayerWin.dll
+PlayFabServices.dll  libHttpClient.dll  WinPixEventRuntime.dll
+WinPixEventRuntime / CONCRT140 / MSVCP140_ATOMIC_WAIT …
+```
+
+None are in `Reference/`, and a Windows PE cannot start with unresolved imports, so the
+process dies in the loader — not at `0x537099c`. CrossOver is installed
+(`/Applications/CrossOver GPTK4.app`, x86_64 under Rosetta) and `wine --version` works,
+so this becomes viable the moment the full FH6 install is present; the exe alone is not
+enough. Worth knowing before anyone spends a session on it again.
