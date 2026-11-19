@@ -89,6 +89,26 @@ check(0x536D6EB + 6 == 0x536D6F1,
 check(pe.read(0x53CADCB, 5) == b"\xb8\x10\x13\x00\x00",
       "0x1453cadac asks for a 0x1310-byte frame before touching anything")
 
+# --- A2. the decrypt is a SIDE EFFECT and the call is unconditional ----------
+# This is the joint that decides how to read the whole failure. The caller does not
+# test 0x1453cadac's result: on allocation failure it jumps to the fault call, and
+# on success it falls through to it. So the protected entry is invoked no matter
+# what the initialiser returned, and the only way the call can succeed is if the
+# initialiser had already published the plaintext synchronously, as a side effect.
+# A container that fails to decrypt is therefore indistinguishable, at this site,
+# from one that was never read: both leave the entry as ciphertext.
+check(pe.read(0x536D6D7, 3) == b"\x48\x85\xc0",
+      "the caller tests the operator new result")
+check(pe.read(0x536D6DA, 2) == b"\x74\x15",
+      "and on failure jumps straight to 0x536d6f1, the faulting call")
+check(0x536D6DA + 2 + 0x15 == 0x536D6F1,
+      "so both paths reach the call: the initialiser's result is never examined")
+# the one-shot guard, read and written at the same byte
+GUARD_A = 0x536D6B8 + 7 + 0x581AA56
+GUARD_B = 0x536D6C1 + 7 + 0x581AA4D
+check(GUARD_A == GUARD_B == 0xAB88115,
+      "the guard byte read and written resolve to the same rva, so this runs exactly once")
+
 # --- B. after a successful parse, entry 2 is published to a global -----------
 # The four lookups use the accessor 0x145510334(obj, index, &ptr, &len, &third).
 check(pe.read(0x53CBF5E, 5) == b"\xba\x02\x00\x00\x00",

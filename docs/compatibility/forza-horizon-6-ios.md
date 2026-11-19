@@ -2870,6 +2870,82 @@ The direction of causation therefore reverses. The `#UD` at `0x537099c` is the
 `tests/host/check-fh6-decrypt-chain.py` pins every joint of this chain with the
 instruction bytes, so the claim cannot drift again.
 
+### The call is unconditional, so the decrypt has to be a synchronous side effect
+
+One more joint decides how the whole failure should be read, and it is easy to get
+backwards:
+
+```
+0x536d6c8  mov  ecx, 0x18
+0x536d6cd  call 0x1454f24e4            ; operator new(0x18)
+0x536d6d7  test rax, rax
+0x536d6da  je   0x14536d6f1            ; <- alloc failed: jump STRAIGHT to the fault
+0x536d6eb  call 0x1453cadac            ; the initialiser, whose result is never read
+0x536d6f0  nop
+0x536d6f1  call 0x14537099c            ; the protected entry
+```
+
+`0x1453cadac`'s return value is **never examined**. Both branches converge on
+`0x536d6f1`. So the initialiser cannot decline; the call happens either way, and the
+only way it can succeed is if the initialiser already published the plaintext
+*before returning*. The decryption is a side effect, not a return value.
+
+That has a practical consequence for diagnosis: **a container that fails to decrypt
+is indistinguishable, at this call site, from one that was never read.** Both leave
+the entry as ciphertext and both produce the identical `#UD`. So the fault tells us
+nothing about *why*; it only tells us that nothing was published in time. Any
+evidence has to come from inside `0x1453cadac`, which is why the key global at
+`0xab88550` is the right thing to read on a device rather than the fault itself.
+
+The initialiser also runs exactly once: the guard byte is read at `0x536d6b8`
+(`cmp byte [rip+0x581aa56],0` -> rva `0xab88115`) and written at `0x536d6c1`
+(`mov byte [rip+0x581aa4d],1` -> the *same* rva `0xab88115`). Verified by
+arithmetic, not assumed.
+
+### What `Fanatec.Devices.bin` actually is, and why it is not device data
+
+The name is misleading and worth settling, because it was tempting to conclude from
+it that the container is peripheral support rather than a key store.
+
+The install ships three files with that stem: `Fanatec.Devices.dll` (127,960 bytes),
+`Fanatec.Devices.winmd` (4,608 bytes, WinRT metadata for the activatable class
+`Fanatec.Devices.FWheel`) and `Fanatec.Devices.bin` (**11,389,071 bytes**). Three
+facts rule out the .bin being device data:
+
+1. **The DLL never mentions it.** `strings` on `Fanatec.Devices.dll` finds no
+   `.bin` reference at all, so the device component does not open the file.
+2. **The sizes are incompatible.** An 11.4 MB registration blob for a wheel driver
+   whose implementation is 128 KB is not a shape that exists.
+3. **The exe contains no `Fanatec.Devices.bin` literal.** A full-image string scan
+   finds `Fanatec.Devices.dll` and `Fanatec.Devices.FWheel` in the embedded WinRT
+   activation manifest in `.rsrc`, but no `.bin` path. The path the initialiser
+   opens is built at runtime; the file is identified by content, not by name, which
+   is exactly why a marker scan over all 2,519 install files is the right discovery
+   mechanism and why it returns exactly one hit.
+
+So the container is a payload wearing a device file's name next to a device
+component that does not use it. That is consistent with a key store, and it is the
+reason the marker — not the filename — is authoritative.
+
+The marker relation was also verified **directly against both shipped files**, not
+just from the code. Scanning backwards from `len-0x20` for up to `0x2000` steps, each
+file yields exactly one match, at the very end, and it reproduces the documented
+numbers:
+
+| | local (3 Nov) | device (28 Sep) |
+|---|---|---|
+| file size | 11,389,071 | 11,365,102 |
+| marker offset `m` | `0xadc7f7` | `0xad6a56` |
+| `m[+8]` (length) | `0xadc7ef` = 11,388,911 | `0xad6a4e` = 11,364,942 |
+| payload start `(m-8)-m[+8]` | `0x0` | `0x0` |
+| decoded size = length - 0x58 | 11,388,823 | 11,364,864 |
+
+Both match `tools/fh6-container-check.py` and the doc's earlier figures, and both
+compute a payload start of zero — the container spans the whole file from offset 0.
+The two files also share a byte-identical 0x28-byte marker tail, including
+`m[+0x10] = 0xfe273a55909090c4`, so the marker is a **format constant**, not
+per-file authentication: only `m[+8]` varies, and `m[-8]` is its checksum.
+
 ### The directory accessor is decoded exactly
 
 `0x145510334(obj, index, &ptr, &len, &third)`:
