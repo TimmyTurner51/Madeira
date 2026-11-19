@@ -5044,6 +5044,48 @@ then runs the keystream pass. So a structurally valid container can still be
 rejected after decryption starts. **That verifier, not the container's shape, is
 now the leading suspect for the phone failure.**
 
+### The decode path is CPU-dispatched, which opens a new platform-fidelity surface
+
+The transform does not call a fixed worker. `0x14596fea0` is
+
+```
+0x596fea0  mov rax, [rip + 0x369f409]
+0x596fea7  jmp qword ptr [rax + 8]
+```
+
+an indirect call through a dispatch slot. The slot is filled by the initializer at
+`0x14596feb0`, which compares three flags and stores one of several implementation
+addresses (`0x59767d0` among them). Those flags are plain dwords read out of
+`.data` by tiny accessors — `0x14596fd10`..`0x14596fd80` are all
+`mov eax, [rip+X]; ret`. That is the MSVC `__isa_available` pattern: the CRT records
+CPUID-derived capability at startup and the hot path picks a variant.
+
+Why this is worth noticing: the container's AES material lives in the same module.
+`.text` contains `aeskeygenassist` at `0x596dc5f` and `aesenc` at `0x5980c8d`, and
+the transform works in 0x20-byte blocks — two AES blocks. So the key schedule and
+keystream are plausibly AES-based, reached through this dispatch instead of being
+called directly. (A whole-`.text` scan puts the totals low: 6 `aesenc`, 13
+`aeskeygenassist`, 0 `aesdec`/`aesenclast`/`aesimc`, 21 `pclmulqdq`, plus a few
+`sha256*`. This is a narrow, targeted use of the extensions, not a general crypto
+library.)
+
+That yields a concrete, in-scope platform hypothesis:
+
+> If the CRT's ISA flags are read before they are initialised, or a variant chosen
+> for a CPUID feature our stack misreports computes differently, the container
+> would decrypt to the wrong bytes and the verifier would reject a perfectly good
+> file. That produces exactly the "counts are zero, nothing was decrypted"
+> symptom already on record.
+
+It is **not** evidence yet, and it should not be treated as one. FEX does implement
+AES (`OpcodeDispatcher/Crypto.cpp`) and derives the CPUID AES bit from host
+features (`CPUID.cpp:494`), and this tree already hides VAES/VPCLMULQDQ behind
+`MADEIRA_FEX_AVX=2`, so the most likely variants are present and correct. It is a
+place to look, with a cheap test: log the dwords at those `.data` addresses and the
+installed dispatch target at the moment the decode runs. A zero flag, or a target
+that differs from what the same image selects on Windows, would be immediately
+diagnostic.
+
 ### Two supporting results
 
 **`KEY` is data-supplied, not a constant.** `0xfdfd7759bd295b75` appears nowhere
