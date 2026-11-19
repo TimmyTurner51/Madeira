@@ -2724,6 +2724,19 @@ in `madeira.cfg` (both are plain `env.NAME = value` lines read before the loader
 the same two keys in a component's `environment`. `0` keeps every line; expect a large log
 and relaunch afterwards without it.
 
+`tools/fh6-trace.sh` does that edit on the device and is the way to run this:
+
+```
+tools/fh6-trace.sh on      # save any existing WINEDEBUG, write the two lines, read back
+tools/fh6-trace.sh show    # what the device actually has right now
+tools/fh6-trace.sh off     # remove them and restore the user's own WINEDEBUG
+```
+
+It saves a pre-existing `env.WINEDEBUG` to a sidecar before replacing it, because deleting
+someone's `err+all,fixme-d3dcompiler` on the way out would change every later run silently.
+`tests/host/check-fh6-trace.py` exercises the transform on local files, including that
+restore and the `env.WINEDEBUGLOG`-is-not-`env.WINEDEBUG` case.
+
 Two ordering facts that make this actually work, both verified, because either could have
 silently defeated the run:
 
