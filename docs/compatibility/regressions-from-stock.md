@@ -83,6 +83,7 @@ survives.
 | `eaa757d` | Do not overlay ARM64EC `kernelbase` onto `system32` | Changes which DLL wins for a name; affected the WCP order. |
 | `81b874b` … | The whole `.wcp` component system | New, opt-in, off unless a package is enabled. |
 | `2c9921344` | An 8 MB+ anonymous RWX allocation is data, not a JIT code chunk | **Global heuristic.** Any program that legitimately maps large RWX JIT code loses it. Kill switch: `MADEIRA_GUEST_RWX_DATA`. |
+| `ml1214` | `WCPLaunchEnvironmentStore` reads the live `state.json` when nothing primed it | Turns a dead channel live. Before this, a component's `environment` reached a launch only if the Components settings screen had been opened in that process. Safe by construction: a legitimately empty publish still counts as an answer, so no stale keys can be resurrected. |
 
 \* listed for completeness; it is a bug fix with no behavioural risk.
 
@@ -96,6 +97,23 @@ survives.
   submodule pins. They are not independently reviewable; the pins are the reviewable unit.
 - No host test asserts that a stock stack still boots a non-FH6 ARM64EC program. That is
   the gap a sweep should close first, and it needs a device run rather than a test.
+
+## A trap for the next reader: the device keeps two `state.json` files
+
+Only one of them is live, and reading the other produces a confidently wrong answer.
+
+| Path under the LiveContainer container | What it is |
+|---|---|
+| `Documents/Applications/com.willfaust.madeora.app/state.json` | **stale**; the app never reads it. Holds the old twelve-key FEX preset. |
+| `Documents/Data/Application/EDAFB512-…/Documents/Components/state.json` | **live**; this is what `WCPComponents` loads. |
+
+`ml1214` was first written up from the stale file and concluded the FEX preset "had never
+been in effect". The live file at that moment held the emptied preset (`e34deab`), five
+non-FEX keys only. The conclusion was wrong and the section is corrected in
+[forza-horizon-6-ios.md](forza-horizon-6-ios.md). The narrow finding that survived is real
+and is recorded there: **none** of the five keys were exported either, because
+`WCPLaunchEnvironmentStore` was primed only by the Components settings screen. So every
+component-environment experiment after `ml1254` measured nothing.
 
 ## Host-test triage (run on this Mac, 2026-11-18)
 

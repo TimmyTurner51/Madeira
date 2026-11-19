@@ -3551,113 +3551,98 @@ by assumption.
 scan touching ntdll's export prologues rather than kernel32's, that is a different
 investigation and this table is its starting point.
 
-## 2026-11-19 — the FH6 FEX package was never in effect on iOS (ml1214)
+## 2026-11-19 — a component's environment never reached a launch at all (ml1214)
 
-This one changes the premise of every earlier run, so it goes first.
+**Corrected same day: the first version of this section was wrong.** It claimed the
+FH6 FEX preset "had never been in effect on iOS" and treated that as the premise-breaking
+finding. That is false. The preset *was* in effect on 15 Nov (the 11:17 and 11:37 runs,
+507 `[alloc-fail]` and 10 `c000001d` each), and the comparison that "proved" it fatal was
+already retracted at line 552. What is actually true is narrower, and provable.
 
-### What the log said, and what the device said
+### The measurement
 
-The 2026-11-18 22:44 launch logged, verbatim:
+The device keeps two `state.json` files, and only one of them is live. Reading the wrong
+one is itself a trap worth recording:
+
+| Path | What it is |
+|---|---|
+| `Documents/Applications/com.willfaust.madeora.app/state.json` | a **stale copy**; the app does not read it. Holds the old twelve-key FEX preset. |
+| `Documents/Data/Application/EDAFB512-…/Documents/Components/state.json` | **the live one** under LiveContainer. |
+
+The live file had, at the 2026-11-18 22:44 launch:
+
+```
+FH6-iOS-1.4-fex-fex  enabled=true  environment: 5 keys, 0 of them FEX_*
+    PROTON_NO_ESYNC=1 PROTON_NO_NTSYNC=1 VKD3D_FEATURE_LEVEL=12_2
+    VKD3D_SHADER_MODEL=6_9 WINE_FAST_YIELD=1
+```
+
+That is commit `e34deab`'s deliberately emptied preset, installed 22:33 — exactly the
+configuration that commit verified. And the 22:44 launch logged:
 
 ```
 [22:44:25.031] [INFO] [wcp-env] no enabled component exports an environment
-I 38 FEX: TSO config tso=true halfbar=true vector=false memcpyset=false rev=ml513
-E 38 [smc-hot] hot SMC pages on (threshold 64 write faults per second)
-D 38 Add SMC interval: 7061660000 - 7061670000
 ```
 
-`Add SMC interval` is the `SMCChecks=mtrack` bookmark path. But the component
-state on the device, read back with `iosdev app-get .../state.json`, said:
+**Zero of the five keys were exported.** Not the FEX ones — they were correctly absent —
+but `VKD3D_FEATURE_LEVEL=12_2`, `VKD3D_SHADER_MODEL=6_9`, `WINE_FAST_YIELD=1` and the two
+`PROTON_NO_*SYNC` too.
 
-```
-id: FH6-iOS-1.4-fex-fex   enabled: true   installedAt: 2026-11-17 21:24
-environment: { FEX_MULTIBLOCK: "1", FEX_SMCCHECKS: "full", FEX_HIDEHYPERVISORBIT: "1",
-               FEX_DYNAMICL1CACHE: "0", FEX_TSOENABLED: "1", FEX_HALFBARRIERTSOENABLED: "1",
-               FEX_VECTORTSOENABLED: "0", FEX_MEMCPYSETTSOENABLED: "0",
-               FEX_X87REDUCEDPRECISION: "1", FEX_PROFILESTATS: "0", ... }
-```
+### Why
 
-Installed on 11-17, enabled, with the full DroidDeck preset — and the 11-18
-launch exported none of it. **FEX has run every iOS session at its own defaults
-(`SMCChecks=mtrack`, multiblock off) while the package said otherwise.**
+`WCPLaunchEnvironmentStore` is the non-isolated snapshot `applyEnvironment()` reads. It was
+filled only as a side effect of `WCPComponentsModel` being created
+(`private init() { reload() }`), and that model is created only by the Components settings
+screen or an install. Launch a game without opening that screen and the snapshot stays
+empty. That is why `ml1254`'s line reads the same whether nothing is installed or something
+is installed and unread — the distinction it existed to make was never available.
 
-### Why: the snapshot was only ever filled by the UI
+So **every experiment that changed a component's `environment` after `ml1254` measured
+nothing**, unless the Components screen happened to have been opened in that app process
+first. That is the real finding: not that the preset matters, but that the channel the
+preset travels on was dead.
 
-`WCPLaunchEnvironmentStore` is the non-isolated snapshot `applyEnvironment()`
-reads. It was populated only as a side effect of `WCPComponentsModel` being
-created (`private init() { reload() }`), and that model is created only by the
-Components settings screen or an install. Launch a game without opening that
-screen and the store is empty, so `[wcp-env] no enabled component exports an
-environment` is *printed* — the same sentence as when nothing is installed.
-`ml1254` wrote that sentence to make exactly this distinction possible and then
-could not make it.
+### The fix
 
-The `ml1214` fix has the store read `Documents/Components/state.json` itself if
-nothing has primed it, using the same merge rule as the model (enabled only,
-ordered by id, later id wins) and a minimal decoder so a future component field
-cannot silently empty the environment. A legitimately empty publish still counts
-as an answer (`primed`), so the disk read does not resurrect stale keys.
+The store now reads the live `state.json` itself when nothing has primed it, with the same
+merge rule as the model (enabled only, ordered by id, later id wins) and a minimal decoder
+so a future component field cannot silently empty it. A legitimately empty publish still
+counts as an answer, so the disk read cannot resurrect stale keys. The empty line now also
+reports `(state.json has N component(s), M enabled)`.
 
-The empty line now also reports `(state.json has N component(s), M enabled)`, so
-"nothing installed" and "installed but not primed" can never be confused again.
+### What this does *not* claim
 
-### What this means for the #UD
+It does not revive the FEX preset as a suspect. Under the bug, FEX ran on its own defaults
+(`SMCChecks=mtrack`, multiblock off — visibly, from the `Add SMC interval` lines); on 15 Nov
+it ran with the twelve-key preset. Both produced the same `#UD` at `0x537099C`. Two
+configurations, same failure, so the preset is not the lever — which is what `aa06cce` and
+`e34deab` concluded, and this does not contradict them.
 
-The `FEX_*` preset result recorded on 18 Nov — "emptying all twelve entries
-changed nothing" — is explained by this and is now worthless as evidence: the
-twelve entries were never applied, so emptying them could not change anything.
-It falsified nothing about FEX configuration.
-
-More importantly, **the configuration every reference FEX patch was written for
-has never been exercised on iOS.** All four DroidDeck patches are multiblock
-machinery — `per-block-invalidation`, `block-level-smc-validation`,
-`jit-stability-and-smc-batching`, `l1-recommit-on-grow` — and `FEX_CONFIG_OPT`
-reads `SMCChecks` in exactly the places that distinguish `mtrack` from `full`
-(`ARM64EC/Module.cpp` invalidates a whole range under non-`full`, and
-`Core.cpp` only consults `IsHotSMCCodePage` under `mtrack`). Running that stack
-with multiblock off and `mtrack` on is a configuration no working reference has
-ever run.
-
-### The mechanism worth testing, stated as a falsifiable claim
-
-Under `mtrack` FEX detects guest code writes by write-protecting translated code
-pages and taking the resulting fault; under `full` every block of writable code
-validates its own contents and the page never needs to be protected. FH6's
-protector decrypts code **in place**, which is a write to a code page.
-
-> If the protector's in-place write is swallowed or mis-delivered on iOS while
-> `mtrack` owns that page, the bytes stay ciphertext — which is what
-> `image+0x537099c` holds at fault time (`eae96be61448897c`) — and FEX faults on
-> them. Under `full` the write is not intercepted at all.
-
-This is platform fidelity, not evasion: it is our own memory/exception
-behaviour, and the working reference runs with the write protection absent.
+What it does mean is that after `ml1254` the maintenance path for a component's environment
+could not be trusted, so the *next* environment experiment is the first one whose result can
+be believed.
 
 ### State of the change
 
-* build 33, `ml1214`, deployed in place with `tools/deploy-app-dylib.sh`
+* build 36, `ml1214`/`ml1217`, deployed in place with `tools/deploy-app-dylib.sh`
   (prefix and every PE DLL untouched).
-* `tests/host/check-wcp-env-prime.py` pins the invariant: the store loads
-  state.json, `set()` marks it primed, both merges are the same rule, the store
-  reads the model's own path, the empty line explains itself, and the export
-  still precedes `configureLaunch()` (which returns early for a Dock-launched
-  Steam game — the FH6 case).
-* Suite: 283 pass / 24 fail with the change, the same set as before it
-  (`check-desktop-mode` fails on a local `cc` invocation, not on source).
+* `tests/host/check-wcp-env-prime.py` pins the invariant: the store loads state.json,
+  `set()` marks it primed, both merges are the same rule, the store reads the model's own
+  path, the empty line explains itself, and the export still precedes `configureLaunch()`
+  (which returns early for a Dock-launched Steam game — the FH6 case).
 
-### The one line that settles it
+### The line that settles it
 
 The next launch log must contain, before FEX prints its TSO line:
 
 ```
-[wcp-env] FEX_MULTIBLOCK=1 FEX_SMCCHECKS=full ...
+[wcp-env] PROTON_NO_ESYNC=1 PROTON_NO_NTSYNC=1 VKD3D_FEATURE_LEVEL=12_2 ...
 ```
 
-If it does, the run is the first DroidDeck-equivalent configuration on iOS and
-the `#UD` outcome is worth reading. If it still says "no enabled component
-exports an environment" with a non-zero count, the export is happening after FEX
-has already read the process environment, which is a different bug and the count
-in that line says so.
+`tools/fh6-fex-env.sh` reads it and prints a verdict. If it still says "no enabled
+component exports an environment" with a non-zero count, the export runs after FEX has
+already read the process environment, which is a different bug — and the count in that line
+says so.
 
 ### Why `full` is not a preference here: `mtrack` needs a write trap iOS keeps losing
 
@@ -3703,9 +3688,87 @@ This is squarely platform fidelity: our own memory-split bookkeeping, on a code
 path that the working reference does not exercise at all. It is not a verdict about
 emulation and nothing about it is evasion.
 
-**The decisive test is the one `ml1214` just made possible**: one launch with the
-component's `FEX_SMCCHECKS=full` and `FEX_MULTIBLOCK=1` actually in the
-environment, which has never happened on iOS.
+**The decisive test is now cheap, but it is not untried**: `ml1214` makes a component's
+environment actually reach the process, so the `full`/`multiblock` configuration can be
+selected with one `.wcp` push (`tools/wcp/fh6-fex-env.json` + `push-fex-to-device.sh`) and
+one relaunch, with `[wcp-env]` proving which configuration ran. It has been tried once
+before — the 15 Nov 11:17 and 11:37 runs carried the full twelve-key preset — and those
+produced the same `#UD` (10 `c000001d` each). But that was before this branch's
+SMC/RWX work (`ml1267`, `ml1270`, and the pool-alias decode path), so the trap-loss
+described above may not have existed yet in that form. That is the hypothesis the next run
+tests; it is not a claim that the configuration has never run.
+
+## 2026-11-19 — read statically: nothing in the call chain decrypts the entry
+
+The doc has said for weeks that the decision "has to be found by reading the initialiser
+(`0x53cadac`, real setup call `0x53cae94 -> 0x535ae50`)". Read it. What it says is not what
+was assumed.
+
+### The only reference to the entry is a static-initialiser stub
+
+`tools/pe/find-protected-entry-refs.py` finds exactly one static reference to
+`0x14537099c` in the whole image: a `call rel32` at `0x536d6f1`. No vtable, no data
+pointer, no `lea`. The enclosing function is plaintext and tiny
+(`tools/pe/disasm-pe.py func 0x536d6f1`):
+
+```
+0x536d6b4  sub  rsp, 0x28
+0x536d6b8  cmp  byte ptr [0x14AB88115], 0     ; one-time guard
+0x536d6bf  jne  0x536d6f6                     ; already ran -> skip past the call, ret
+0x536d6c1  mov  byte ptr [0x14AB88115], 1
+0x536d6c8  mov  ecx, 0x18
+0x536d6cd  call 0x1454f24e4                   ; operator new(0x18)
+0x536d6d7  test rax, rax
+0x536d6da  je   0x536d6f1                     ; allocation FAILED -> still calls the entry
+0x536d6dc  ... zero the 0x18 bytes ...
+0x536d6eb  call 0x1453cadac                   ; the "initialiser" this doc pointed at
+0x536d6f1  call 0x14537099c                   ; the protected entry, unconditionally
+0x536d6f6  add  rsp, 0x28
+0x536d6fa  ret
+```
+
+This is MSVC's dynamic-initialiser shape for a global object. Two facts follow:
+
+1. **The entry is reached during CRT static initialisation**, not from game logic. That is
+   why the fault lands "within one second of the module loading" in every log.
+2. **Nothing gates the call.** The only branches are the once-per-process guard and an
+   allocation-failure path that falls *through* to it. There is no `if (decrypted)` check
+   in the caller, so "a check in the caller skips decryption" is not the shape of the bug.
+
+### The callee chain does not decrypt either
+
+`0x53cadac` is a large constructor: it builds container objects with `operator new` and
+`memset` and calls `0x535ae50` at `0x53cae94`. That callee, read whole
+(`tools/pe/disasm-pe.py by-rva 0x535ae50 --len 0x120`), is a one-time init that builds three
+intrusive lists and seeds a PRNG:
+
+```
+xchg [0x5829342], rcx ; rcx=1     ; once-guard, same pattern as the stub
+cmp  rcx, 1 ; je  epilogue
+... operator new(8/0x10/0x30/0x38), link the nodes ...
+call 0x1454f6244                  ; a tick/seed source, twice
+... xor-shift mixing, pshufd/paddq, mul by 0xa378ebbf957e4c25, mod 0x270f (9999) ...
+```
+
+Not one store to the `0x5370000` page, no `VirtualProtect`, no `memcpy` toward the entry.
+So the chain that runs immediately before the call does **not** write plaintext over the
+entry, and `0x537099c` is still the on-disk ciphertext when the call happens. Which is what
+the device log says.
+
+### What this rules out, and what it leaves
+
+Ruled out: "the caller decided not to decrypt". There is no such decision in the caller —
+the call is unconditional, and its callee is the wrong kind of code. A protector of this
+shape must decrypt from somewhere *earlier* — an earlier static initialiser, the exe's
+entry point, or a TLS callback — not from the immediate call chain.
+
+That reframes the search: instead of reading forward from `0x53cadac`, enumerate every
+initialiser and TLS callback that runs before this stub, and find the one that is supposed
+to write to the `0x5370000` page. `0x53cadac` being called *from* this stub means the stub
+is not even the first thing to run.
+
+This is still the same boundary as always: it is reading our own binary and our own loader
+ordering, not defeating a check.
 
 ## 2026-11-19 — "the bytes are still ciphertext" never distinguished two bugs (ml1215)
 
