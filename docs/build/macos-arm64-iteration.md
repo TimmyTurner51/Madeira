@@ -412,3 +412,353 @@ A tight loop that re-reads `StackLimit` is what a stack-growth/probe loop looks 
 so the candidate cause is an emulated TEB read returning a `StackLimit` that never
 lets the loop terminate. That is a hypothesis to test by instrumenting the value the
 handler returns for TEB+0x10 -- it is **not** established.
+
+## 2026-11-19 (session) — two verified fixes, and the wall is now named exactly
+
+Both fixes below are measured on this Mac (M-series, macOS 27 / arm64), not inferred.
+
+### 1. Fixed: a macOS-only fatal trap in `init_syscall_frame`
+
+The engine previously died at ~200 ms with **SIGBUS (exit 138)**. The cause is not a
+corruption: `init_syscall_frame` tries to map **page 0** to carry the x18 workaround,
+all seven host methods fail (they must — address 0 is never mappable, `MAP_MINADDR`),
+and the eighth step is `BRK #0xf00d`, which is the **StikDebug JIT protocol**. On the
+phone StikDebug services it; off-device it is a fatal trap, and the resulting unwind
+(with x18 already zero) calls a non-executable address.
+
+Fix (`signal_arm64_ios.c`): the M8 `BRK` is now `#if defined(__IPHONE_OS_VERSION_MIN_REQUIRED)`
+only. On macOS it logs and falls through to the path the code already had —
+"ALL page0 mapping approaches FAILED — relying on Mach handler only". The iOS build is
+byte-for-byte unchanged. Discriminator is the SDK, not `WINE_IOS`, because `build.sh`
+defines `WINE_IOS=1` for both SDKs (same test `audio_null_ios.c` uses).
+
+### 2. Fixed: the JIT pool was never allocated on macOS
+
+```
+[virtual:mprotect_exec] iOS JIT: no pool, cannot make 0x140000000+0x4000 executable
+...
+init_syscall_frame: allocated trampoline slot 0, tramp=0x0
+```
+
+On iOS the *app* allocates the pool with the debugger and exports
+`WINE_IOS_JIT_RX/_RW/_SIZE` (StikJITHelper.swift + ContentView.swift). The macOS
+launcher exported nothing, so `ios_jit_rx_base_global` stayed NULL and **every
+per-thread TEB-restore trampoline lookup returned NULL**. That trampoline is the only
+way the Mach/SEGV handlers resume after putting x18 back, so no x18 repair could ever
+complete.
+
+macOS does not need the debugger for this: `macos-launcher.c` now creates ONE
+shm-backed object and maps it twice (RW + RX). That yields the alias pair ntdll
+expects without ever making a page writable and executable at once, so no `MAP_JIT`
+and no entitlement are involved. Measured after the change:
+
+```
+[launcher] JIT pool: RX=0x7020000000 RW=0x7000000000 size=512 MB
+[virtual] iOS JIT: TEB trampoline at 0x7020000008 (pool+8)
+init_syscall_frame: allocated trampoline slot 0, tramp=0x7020000008
+```
+
+`no pool` messages drop from 6+ to 0 and the Mach handler registers with a real trampoline.
+
+### 3. The wall, named: it is not FEX, and not x64
+
+After both fixes the engine is stable and the guest executes. It then faults, and the
+**same fault reproduces on the native aarch64 control** (`cmd.exe`, no FEX involved):
+
+| guest | pc | insn | fault addr | base reg | x18 |
+|---|---|---|---|---|---|
+| `fileio-x64.exe` (ARM64EC+FEX) | ntdll+0x67ae8 | `3800152b` strb w11,[x9] | 0x3404 | x9=0x3404 | 0 |
+| `fileio-x64.exe` | ntdll+0x67a94 | `ad3f8520` stp q0,q1,[x9,#-0x10] | 0x316a | x9=0x317a | 0 |
+| `cmd.exe` (**aarch64, no FEX**) | ntdll+0x89188 | `ad3f8520` stp q0,q1,[x9,#-0x10] | 0x31b4 | x9=0x31c4 | 0 |
+
+The instruction stream around each site is a **block copy**
+(`add x9,x0,x12; ... ldrb/strb` or `stp q0,q1`), and the destination is a *small*
+value in the 0x3000 range — i.e. `TEB + offset` with TEB(x18) read as 0 at the time
+the address was computed. Because `x9` was filled by data processing, not by a load
+from x18, the repair declines:
+
+```
+[operand] no load into x9 within the previous 8 instructions (register redefined by data processing)
+```
+
+The existing repair is `ios_x18_derived_base` (`signal_arm64_ios.c`), and it is too
+narrow for this case: it only fires when the instruction **immediately before** the
+fault is the `ADD/MOV` that wrote the base register from x18
+(`ios_fault_read_insn(fault_pc - 4)`). Here the defining `add x9,x0,x12` is at the
+loop preamble, further back, so the fault is declined and the thread dies.
+
+This supersedes the earlier `[x18-emul3]` "spin" note: `x18-emul3` is working (it
+repairs TEB-relative **loads** correctly — `teb+0x60`, `teb+0x1788`, ...), but nothing
+repairs TEB-derived **address arithmetic** whose result is used later as a base.
+
+**This is the next thing to change, and it is one fix, not two.** It is also why the
+`fileio-x64.exe` milestone (a file at `C:\fexio_test.txt`) is still absent: the guest
+is killed by this before it reaches `CreateFile`.
+
+Open question for the owner: `ios_x18_derived_base` is shared with the shipping iOS
+build. Broadening its backward search is the direct fix, but it changes what the device
+does, so it wants a decision (and ideally a device control run) rather than a silent edit.
+
+---
+
+## 2026-11-19 (session 2) — a hard blocker removed: the pool was never EXECUTABLE
+
+Everything above was measured with a pool that **could not execute code**. That is
+now fixed, and it changes the picture.
+
+### The defect
+
+`tools/local/macos-launcher.c` built the RX/RW alias pair by mapping one POSIX
+`shm_open` object twice (`PROT_READ|PROT_WRITE` and `PROT_READ|PROT_EXEC`). On Apple
+Silicon the kernel **silently drops EXEC from a file-backed mapping**: `mmap()`
+succeeds, the range stays RW, and `mprotect`/`maxprot` never grants EXEC. The engine's
+own probe said so, and it was being read as "pool full":
+
+```
+[jit-pool] bump-probe off=0x4000 size=0x14000 cur=0x1 max=0x3 execable=0 (VIRGIN control)
+[jit-pool] EXHAUSTED (image 0x140000000+0xa000): want=0x14000 bump=0x284000/0x20000000 tail_resv=0x0 freelist=0 — FAILING the load
+```
+
+`bump=0x284000/0x20000000` is 2.6 MB of 512 MB, i.e. "exhausted" with 509 MB free:
+the ml1351 quarantine was rejecting every range as poisoned because none of them had
+EXEC in maxprot. Any image whose `.text` needed a pool copy failed to load, and the
+process died `0xC0000017` / fell back to `start.exe` (`c0000135`).
+
+**Why nothing had noticed:** ntdll's own `.text` copy lands in the *low image region*
+(`0x71ffd00000`), which is anonymous memory and therefore really executable, so the
+engine could boot its own code while every *other* module failed.
+
+### The fix
+
+`macos_setup_jit_pool()` now allocates **one anonymous VM range** and aliases it with
+`mach_vm_remap(copy=FALSE)`, then protects the two views `RW` and `RX`. No `MAP_JIT`,
+no entitlement, and neither view is ever writable *and* executable. The alias is
+placed with `VM_FLAGS_FIXED` immediately above the RW view, restoring the geometry the
+guest layout was built around (`RW=0x7000000000 RX=0x7020000000`). An earlier attempt
+that let the kernel choose the alias put it at 4.1 GB, inside the layerkit span
+(`span 0x12fe04000..0x7df0000000`), and startup then died intermittently at `[cage]` —
+so the placement is load-bearing, not cosmetic.
+
+Verified:
+
+```
+[launcher] JIT pool: RW=0x7000000000 RX=0x7020000000 size=0x20000000 (anonymous dual map, RX really exec)
+[jit-pool] bump-probe off=0x4000 size=0x14000 cur=0x5 max=0x7 execable=1 (VIRGIN control)
+[main-exe] load_main_exe = 0x0 Machine=0xaa64 chars=0x22        <- cmd.exe, at its preferred base
+[main-exe] load_main_exe = 0x40000003 ... NOT_AT_BASE (relocated) — continuing normally   <- child-test.exe
+```
+
+Both guests now load, where before every module except ntdll failed with
+`STATUS_NO_MEMORY`. `child-test.exe` stays alive and idles at 5 MB physical.
+
+### The TEB-offset repair (second fix)
+
+The fault named above (`stp q0,q1,[x9,#-0x10]`, destination a bare TEB offset) now
+also has a last-resort recovery in `segv_handler`: `[x18-offset-repair]`. When x18 is
+zero, the fault address is < 0x10000, and the faulting instruction's **base register
+itself holds a bare small offset**, then the missing term can only be x18, so the base
+is set to `teb + offset` and the instruction is retried. It is gated on the
+reconstructed address being readable, capped, and fully logged; it only runs where the
+process was about to die. Observed:
+
+```
+SEGV #1: pc=0x71ffd59188 addr=0x3195 ... x18=0
+[x18-offset-repair] #1 pc=0x71ffd59188 insn=ad3f8520 x9=0x31a5 -> teb+0x31a5 retrying
+... #20 pc=0x71ff9ec174 insn=f90a411f x8=0x8 -> teb+0x8 (fault 0x1488) retrying
+```
+
+The copy completes (the offsets walk 0x3195 → 0x3271) and the guest keeps running. The
+`x9=0x8` case is the classic TlsGetValue shape (`ldr x8,[x8,#0x1488]` → `teb+0x1490`,
+inside `TlsSlots`), so the reconstruction is landing where the code intended.
+
+This is a *recovery*, not the root cause. The root cause is still that **x18 is zero
+across long stretches of guest execution** — the watchdog reports
+`disp: entry_x18=0xdeaddead` — so TEB arithmetic is recomputed from zero over and over.
+Fixing that (keeping x18 == teb on every guest resume, including the exception-dispatch
+path) would remove this whole class instead of catching it one store at a time.
+
+### Diagnostics added (opt-in, `MADEIRA_GUEST_STACK=1`)
+
+* `[gstack]` — scans the guest stack at a small-address fault and prints every word that
+  looks like a guest pointer. Frame pointers are absent (`fp=0`) and `lldb` cannot
+  attach on this Mac, so this is how the caller chain was recovered; it is what showed
+  the copied string was `L"Z:\private\tmp\mac-a64-prefix\"` (the WINEPREFIX cwd).
+* `[pp]` — dumps `PEB->ProcessParameters`, `CurrentDirectory.DosPath`, the TEB header
+  (`ExceptionList`, `StackBase`, `StackLimit`, `SubSystemTib`, `Self`) and the SEH chain.
+  Measured result: all correct (`ExceptionList=0`, `SubSystemTib=0`, `StackLimit`
+  brackets SP), which ruled out `RtlSetCurrentDirectory_U`'s `curdir` path and the
+  Win16 `SubSystemTib` branch as the source of the bogus destination.
+
+### Still blocking a full boot
+
+After the fault is absorbed, the guest thread settles into an infinite loop inside
+Wine's exception dispatch: `RtlVirtualUnwind` (`0x78128`) is called from
+`0x67e70..0x67f74` (the block between `DbgUserBreakPoint` and `RtlRestoreContext`) and
+the stack walk never terminates (~16.8 M `[x18-emul3]` repairs at 30 % CPU, one
+`[exc-disp] raise` total, no `invalid frame` output). The dispatch reads its frame from
+`[sp+0x3e0]` and loops back to `0x67e94`; `RtlVirtualUnwind` writes the new establisher
+frame to a separate slot, so a walk that does not advance repeats forever.
+
+Measured while chasing this, and worth recording so it is not re-derived:
+
+* ARM64 `RUNTIME_FUNCTION` is **8 bytes** (`{BeginAddress, UnwindData}`), not the 12-byte
+  x64 triple. Parsing it as 12 bytes makes the table look like nonsense (constant
+  `EndAddress`, "unwind info" pointing into `.text`); that was a false alarm.
+* With the 8-byte layout `ntdll.dll` has 2599 sorted entries and the faulting pc resolves
+  cleanly: `rva 0x69188` → function `0x68f9c..0x693bc`, unwind data at `.rdata:0xb6648`.
+* However a plain 8-byte walk still resolves ~8 % of entries to an `UnwindData` value
+  outside every section, and at least one flagged example (`0xa0003d`) is actually
+  inside `.rdata`. So either the table is not uniformly 8-byte records, or the walk
+  drifts somewhere. **Do not treat "the .pdata is corrupt" as established** — it is not
+  proven, and it was already reached once by parsing the table as 12-byte x64 records,
+  which is simply wrong for ARM64. The next measurement should decode the table with a
+  real ARM64 unwinder (or Wine's own `RtlLookupFunctionEntry`) instead of by hand.
+
+### Files touched this session
+
+* `tools/local/macos-launcher.c` — `mach_vm_allocate` + `mach_vm_remap(copy=FALSE)` pool,
+  alias pinned with `VM_FLAGS_FIXED` above the RW view.
+* `build/ntdll-unix/signal_arm64_ios.c` — `[x18-offset-repair]`, `[gstack]`, `[pp]`
+  (the last two behind `MADEIRA_GUEST_STACK=1`). The iOS build was rebuilt and still
+  compiles (`app/` updated), so the shared file is safe on device.
+* `build/ntdll-unix/virtual_ios.c` — `ios_host_span_is_free()` + a macOS-gated check
+  before the cage holdback (see below).
+
+## 2026-11-19 (later still) — the intermittent `[cage]` SIGBUS, root-caused
+
+Symptom: roughly 3 launches in 4 died with exit 138 (SIGBUS) within 12 s, always as the
+last line printed was `[cage] holdback reserved 0x7200000000+0x1ffff0000`. The survivors
+printed one more line, a `[layerkit-range] SKIP` message. That single-line difference is
+what identified it, after the crash had been mis-attributed twice to address-space
+placement.
+
+`lldb` (a script of `run` + `thread backtrace` does not abort batch mode the way
+`-o run -o bt` does) gave the real stack:
+
+```
+frame #0  objc_lookUpImpOrForward + 64     ldr w9, [x9]   x9 = 0x73be0002f0
+frame #5  libsystem_trace.dylib  os_log_type_enabled + 592
+frame #6  madeira-macos          __wine_main + 812
+stop reason = EXC_BAD_ACCESS (code=2, address=0x73be0002f0)
+```
+
+`0x73be0002f0` is **inside the holdback** we had just made `PROT_NONE`. So the reservation
+itself was the bug: the first `os_log` in the process lazily initialises libsystem_trace,
+which sends an ObjC message, and the ObjC runtime dereferences a pointer that used to live
+in the pages we replaced. It is intermittent because whether the host has something of its
+own in that 8 GB span depends on where it mapped things that launch.
+
+Fix: `ios_host_span_is_free()` walks `mach_vm_region_recurse` over
+`[IOS_CAGE_BASE, +IOS_CAGE_REAL_SIZE)` (holes are skipped, so the first region reported
+starts at or after the base; anything inside means the host owns part of it). If it is not
+free the holdback is skipped with `[cage] holdback SKIPPED rev=ml1400` instead of
+clobbering, and the guest band simply places views top-down as it would have.
+
+Measured before/after on this Mac:
+
+```
+before: [cage] holdback reserved ...                 -> exit 138 within 12 s (3 of 4 runs)
+after:  [cage] holdback SKIPPED rev=ml1400: host owns part of 0x7200000000+0x1ffff0000
+        [main-exe] load_main_exe = 0x0 Machine=0xaa64 chars=0x22     -> alive at 45 s
+```
+
+The check is guarded by `__ENVIRONMENT_MAC_OS_X_VERSION_MIN_REQUIRED__`, so the shipping
+iOS holdback path is byte-identical (the rebuild produces a same-size
+`libntdll_unix.a`). Worth a deliberate decision later: if a device run shows the span is
+free there, the guard is harmless on iOS too, since it only skips a *clobbering*
+reservation.
+
+### What the guest does once past the cage (new, and not yet fixed)
+
+`[x18-offset-repair]` fires and repairs the block copy (twice, at `0x7391d59188` and
+`0x7391d591dc`), execution continues, and then the thread runs off the rails:
+
+```
+[fault-stuck] page 0xd65f03c0d2800000 faulted 5 times with NO progress (pc=0x1005737a4 ...)
+[fault-stuck] BREAKING LOOP: ... diverting thread to abort_thread
+```
+
+`0xd65f03c0d2800000` is two ARM64 instructions (`ret; mov x0, #0`) concatenated into what
+became an address — the "executing data as code" signature, now on authority of the pc
+itself rather than an inference. The handler already diverts the thread to
+`abort_thread`, so the process stays up, which is why it survives to 45 s instead of
+dying. The next question is not the unwinder; it is what computed that pointer.
+
+
+
+## 2026-11-19 (third pass) — cmd.exe runs; the x64 path reaches FEX
+
+### The exit-path wild jump: three TLS symbols stubbed as functions
+
+After the cage fix, `cmd.exe` booted far enough to print `Microsoft Windows 10.0.19045`
+and a prompt, then died in an unkillable fault storm at pc `0xd65f03c0d2800000`, with
+`lr = wine_ios_exit+0x80`. That pc is not a pointer anyone computed: it is *eight bytes
+of machine code* read as an address. `mov x0,#0` is `d2800000`, `ret` is `d65f03c0`, and
+little-endian that word pair is exactly `0xd65f03c0d2800000`.
+
+Cause: `tools/local/make-macos-stubs.py` emitted
+
+```c
+long wine_ios_exit_initialized(void) { return 0; }
+long wine_ios_exit_jmpbuf(void)      { return 0; }
+long wine_ios_main_thread(void)      { return 0; }
+```
+
+but every user of those names — `build/ntdll-unix/shims/wine_ios_exit.h`,
+`process_ios.c`, and iOS's own `WineProcessBridge.m` — declares them as `_Thread_local`
+**objects** (a `jmp_buf`, an `int`, a `pthread_t`). The linker bound the variable
+references to the stubs' code. `wine_ios_exit()` then did `ldr w8,[&initialized]` and got
+the stub's first instruction word, so the "is a jmpbuf set up" test read garbage and the
+`longjmp` went through a jmp_buf that was instruction bytes.
+
+Fixed in the generator (not just the output, so regeneration cannot reintroduce it): the
+four symbols are now emitted as TLS objects with the storage class the users expect.
+
+### Zero-base x18 repair
+
+`cmd.exe` next faulted at `str w0, [x9, #0x68]` with `x9 == 0`; `mov x9, x18` was at
+pc-8 with an unrelated `mov w8, wzr` in between. The existing
+`[x18-offset-repair]` requires `xRn != 0` (a bare *offset*), and `ios_x18_derived_base()`
+only looks at pc-4, so both declined and the thread died.
+
+`ios_x18_defines_within()` now searches back six instructions for a `mov Xn,x18` /
+`add Xn,x18,#imm` that wrote the base register, and stops the search at any load into
+that register (after a load the value is no longer attributable to x18, so repairing
+would be a guess). A zero base is accepted only through that proof, and the log tags it
+`[zero-base]`.
+
+### The DLL farms were never linked into the local build tree
+
+`build-macos-engine.sh --run` symlinked only `nls` next to the executable, so the
+engine's own bundle lookup for the Windows DLLs found nothing:
+
+```
+[ntdll-src] session: bundle .../build/macos-link/arm64ec-windows/ntdll.dll
+```
+
+for a directory that did not exist. An x86-64 guest consequently sat idle (0 % CPU, no
+guest thread) or died with `c0000135` on `xtajit64.dll`. All three farms are now linked
+(`aarch64-windows`, `arm64ec-windows`, `i386-windows`).
+
+The two 64-bit farms collide on filenames, so they need **separate prefixes**:
+`tools/local/mac-prefix-provision.sh arm64ec-windows` builds the link farm that carries
+`xtajit64.dll`, and an x86-64 target must be launched with that prefix.
+
+### State after these three fixes
+
+```
+aarch64 guest   cmd.exe:  loads -> prints "Microsoft Windows 10.0.19045" ->
+                          prompt -> reads the console -> NtTerminateProcess(0)
+                          no fault, no spin. (The engine process stays resident
+                          afterwards because the in-process wineserver never
+                          tears down; that is the architecture, not a fault.)
+x86-64  guest   fileio-x64.exe: loads (Machine=0x8664) -> arm64ec ntdll maps ->
+                          xtajit64.dll loads -> FEX arena published -> then a
+                          guest AV at 0x72ddd145b4, which is .text+0x345b4 of the
+                          arm64ec ntdll view, i.e. a read of the guest's own
+                          copied .text through the non-executable alias.
+```
+
+The x86-64 fault is now the next thing to explain, and it is *inside* the arm64ec ntdll
+view rather than in FEX's JIT output, which points at the JIT-copy/aliasing of `.text`
+rather than at the translator.

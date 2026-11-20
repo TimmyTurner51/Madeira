@@ -1849,6 +1849,36 @@ static int ios_cage_holdback_live;
  * remainder stays ours; the original whole-cage grant is then disabled. */
 static int ios_cage_window_tail_live;
 
+/* ml1400: 1 when [base, base+size) contains no host mapping at all. Uses the
+ * recursive region walk (it skips holes, so the first region it reports starts
+ * at or after `base`; anything landing inside the span means the host owns part
+ * of it). Callers use this to refuse a MAP_FIXED that would replace a live
+ * mapping with PROT_NONE pages the rest of the process still points into.
+ * macOS only: the iOS holdback path is deliberately left byte-for-byte
+ * unchanged until a device run can confirm the span is free there too. */
+#if defined(__ENVIRONMENT_MAC_OS_X_VERSION_MIN_REQUIRED__)
+static int ios_host_span_is_free( unsigned long long base, unsigned long long size )
+{
+    mach_vm_address_t a = (mach_vm_address_t)base;
+    mach_vm_address_t end = a + (mach_vm_address_t)size;
+
+    while (a < end)
+    {
+        mach_vm_size_t rsz = 0;
+        natural_t depth = 0;
+        vm_region_submap_info_data_64_t info;
+        mach_msg_type_number_t cnt = VM_REGION_SUBMAP_INFO_COUNT_64;
+
+        if (mach_vm_region_recurse( mach_task_self(), &a, &rsz, &depth,
+                                    (vm_region_recurse_info_t)&info, &cnt ) != KERN_SUCCESS)
+            return 1;                    /* nothing mapped from here up */
+        if (a < end) return 0;           /* a mapping overlaps the span */
+        a += rsz ? rsz : 1;
+    }
+    return 1;
+}
+#endif
+
 static int ios_soft_find( uint64_t addr )
 {
     /* ml434: smallest matching range wins — the 4GB soft cages sit INSIDE the
@@ -28082,14 +28112,36 @@ void virtual_init(void)
     if (ios_sc_layout_mode == 2) ios_cage_base = IOS_SC2_CAGE_BASE;
 
     /* ml433 (#72): hold back the only 8GB-aligned stretch in the guest band
-     * before top-down placement can put furniture in it — see IOS_CAGE_BASE. */
-    if (anon_mmap_fixed( (void *)(uintptr_t)IOS_CAGE_BASE, IOS_CAGE_REAL_SIZE, PROT_NONE, 0 ) != MAP_FAILED)
+     * before top-down placement can put furniture in it — see IOS_CAGE_BASE.
+     *
+     * ml1400 (macOS): only where the host has nothing of its own. A MAP_FIXED
+     * reservation over a live host mapping leaves the OS holding stale pointers
+     * into pages we just made PROT_NONE -- measured on this Mac as a fatal
+     * __wine_main -> os_log_type_enabled -> _os_trace_init_slow ->
+     * objc_lookUpImpOrForward fault reading 0x73be0002f0, i.e. inside this very
+     * holdback (EXC_BAD_ACCESS code=2, intermittent because the collision depends
+     * on where the host put its mapping that launch). Taking the holdback is an
+     * optimisation; clobbering the host is not an acceptable price for it. */
     {
-        ios_cage_holdback_live = 1;
-        dprintf( 2, "[cage] holdback reserved 0x%llx+0x%llx rev=ml433\n",
-                 (unsigned long long)IOS_CAGE_BASE, (unsigned long long)IOS_CAGE_REAL_SIZE );
+        int may_reserve = 1;
+#if defined(__ENVIRONMENT_MAC_OS_X_VERSION_MIN_REQUIRED__)
+        may_reserve = ios_host_span_is_free( (unsigned long long)IOS_CAGE_BASE,
+                                             (unsigned long long)IOS_CAGE_REAL_SIZE );
+        if (!may_reserve)
+            dprintf( 2, "[cage] holdback SKIPPED rev=ml1400: host owns part of 0x%llx+0x%llx\n",
+                     (unsigned long long)IOS_CAGE_BASE, (unsigned long long)IOS_CAGE_REAL_SIZE );
+#endif
+        if (may_reserve)
+        {
+            if (anon_mmap_fixed( (void *)(uintptr_t)IOS_CAGE_BASE, IOS_CAGE_REAL_SIZE, PROT_NONE, 0 ) != MAP_FAILED)
+            {
+                ios_cage_holdback_live = 1;
+                dprintf( 2, "[cage] holdback reserved 0x%llx+0x%llx rev=ml433\n",
+                         (unsigned long long)IOS_CAGE_BASE, (unsigned long long)IOS_CAGE_REAL_SIZE );
+            }
+            else dprintf( 2, "[cage] holdback reserve FAILED (errno %d) rev=ml433\n", errno );
+        }
     }
-    else dprintf( 2, "[cage] holdback reserve FAILED (errno %d) rev=ml433\n", errno );
 
     /* Guest windows are reserved lazily; this reserves nothing unless a
      * 32-bit main image was published or MADEIRA_WOW_PLACEHOLDERS=1 (see

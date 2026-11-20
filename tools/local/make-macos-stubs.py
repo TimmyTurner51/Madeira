@@ -52,6 +52,23 @@ TAIL = '''
 int madeira_macos_stubs_marker(void) { return (int)(size_t)fatal_error; }
 '''
 
+# ml1402: these four are NOT functions. build/ntdll-unix/shims/wine_ios_exit.h and
+# process_ios.c declare them as `_Thread_local` *variables* (a jmp_buf, an int, a
+# pthread_t), and the shim's exit() reads `wine_ios_exit_initialized` and longjmps
+# through `wine_ios_exit_jmpbuf`. Emitting `long wine_ios_exit_initialized(void)`
+# made the linker bind those variable references to the *stub's machine code*, so a
+# read of the "variable" returned 0xd65f03c0d2800000 -- the bytes of `mov x0,#0; ret`
+# -- and cmd.exe's exit path jumped to that address and spun in the fault handler.
+# They must be defined with the exact storage class the users expect.
+TLS_OBJECTS = '''
+#include <pthread.h>
+#include <setjmp.h>
+_Thread_local jmp_buf wine_ios_exit_jmpbuf;
+_Thread_local volatile int wine_ios_exit_code = 0;
+_Thread_local pthread_t wine_ios_main_thread;
+_Thread_local int wine_ios_exit_initialized = 0;
+'''
+
 
 def undefined_symbols():
     r = subprocess.run(["bash", str(PROBE), "--verbose"],
@@ -77,11 +94,17 @@ def main():
     # would be an ABI mismatch, so they are declared properly and defined here.
     special = {"fatal_error", "wine_launched_process_did_exit",
                "g_wineserver_should_stop"}
+    # ml1402: storage, not code -- see TLS_OBJECTS.
+    tls_syms = {"wine_ios_exit_jmpbuf", "wine_ios_exit_code",
+                "wine_ios_exit_initialized", "wine_ios_main_thread"}
+    special |= tls_syms
     body = [HEADER]
     for s in syms:
         if s in special:
             continue
         body.append(f"long {s}(void) {{ return 0; }}\n")
+    if tls_syms & set(syms):
+        body.append(TLS_OBJECTS)
 
     # fatal_error is owned by the launcher (tools/local/macos-launcher.c), because it
     # is varargs with a format string and must print before dying. The harmless

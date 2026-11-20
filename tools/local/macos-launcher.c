@@ -13,11 +13,15 @@
  * Build/run via tools/local/build-macos-engine.sh --run.
  */
 #include <errno.h>
+#include <fcntl.h>
+#include <mach/mach.h>
+#include <mach/mach_vm.h>
 #include <pthread.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/mman.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -56,6 +60,136 @@ void fatal_error(const char *err, ...)
     _Exit(1);
 }
 
+/* JIT pool: on iOS the app allocates this with the debugger (StikJITHelper.swift)
+ * and exports WINE_IOS_JIT_RX / _RW / _SIZE. ntdll's whole executable-memory model
+ * is built on that pair: it copies PE code sections into the RX view and writes
+ * them through the RW view, and it reserves the first 16 KB page for per-thread
+ * TEB-restore trampolines -- the mechanism the Mach/SEGV handlers use to put x18
+ * back after the kernel zeroes it and re-execute the faulting instruction.
+ *
+ * Without those variables this tree reports
+ *     [virtual:mprotect_exec] iOS JIT: no pool, cannot make <addr> executable
+ * and every trampoline lookup returns NULL (logged as "tramp=0x0"), so the x18
+ * repair path cannot resume anything. Measured on this Mac: with no pool the
+ * guest faults in ntdll's own copy loop with a TEB-relative pointer (0x3404) that
+ * a zeroed x18 produced, and the handler declines because it has nowhere to
+ * resume. That is why the pool has to exist here too.
+ *
+ * macOS does not need the debugger for this, but it does need the *right* kind of
+ * memory. MEASURED HERE (child-test.exe): a POSIX shm object mapped PROT_READ |
+ * PROT_EXEC comes back NON-executable -- the kernel silently drops EXEC from a
+ * file-backed mapping on Apple Silicon, so mmap() succeeds and the range stays
+ * RW in maxprot. ntdll's pool probe then reports
+ *     [jit-pool] bump-probe ... execable=0 (VIRGIN control)
+ * every copied code section is quarantined as poisoned, and the load dies with
+ *     [jit-pool] EXHAUSTED (image ...): want=0x14000 bump=0x284000/0x20000000
+ * i.e. "exhausted" with 509 MB free. ANONYMOUS memory is executable here (the
+ * low image region proves it), so the pool is one anonymous VM range mapped
+ * twice with mach_vm_remap: same physical pages, RW at one address and RX at
+ * another. Because neither view is ever writable *and* executable at once, no
+ * MAP_JIT and no entitlement is involved. ios_jit_rw_base_global and
+ * ios_jit_rx_base_global are used only as "same offset in two views", so the
+ * distance between them is irrelevant.
+ *
+ * Size: iOS launches with 128 MB and shrinks to fit. 512 MB is cheap here (it is
+ * demand-paged and only touched where used) and leaves room for a big guest.
+ */
+#define MADEIRA_JIT_POOL_SIZE (512u << 20)
+
+/* Map one anonymous range twice: RW at *rw_out, RX at *rx_out. Same pages. */
+static int macos_dual_map(size_t size, void **rw_out, void **rx_out)
+{
+    mach_vm_address_t rw = (mach_vm_address_t)0x7000000000ULL;
+    mach_vm_address_t rx = 0;
+    vm_prot_t cur_prot = VM_PROT_NONE, max_prot = VM_PROT_NONE;
+    kern_return_t kr;
+
+    kr = mach_vm_allocate(mach_task_self(), &rw, (mach_vm_size_t)size, VM_FLAGS_FIXED);
+    if (kr != KERN_SUCCESS)
+        kr = mach_vm_allocate(mach_task_self(), &rw, (mach_vm_size_t)size, VM_FLAGS_ANYWHERE);
+    if (kr != KERN_SUCCESS) {
+        fprintf(stderr, "[launcher] JIT pool: mach_vm_allocate failed (kr=%d)\n", (int)kr);
+        return -1;
+    }
+
+    /* Alias the same VM object. copy=FALSE shares the pages, so a write through
+     * the RW view is visible through the RX view with no flush needed.
+     *
+     * Place the alias immediately above the RW view, exactly where the old shm
+     * layout put it: the guest layout is built around this pool, and an alias
+     * placed ANYWHERE landed at 4.1 GB (inside the layerkit span), which made
+     * startup die at [cage] intermittently. VM_FLAGS_FIXED fails rather than
+     * clobbering something, and we fall back to ANYWHERE only if it is taken. */
+    rx = rw + size;
+    kr = mach_vm_remap(mach_task_self(), &rx, (mach_vm_size_t)size, 0, VM_FLAGS_FIXED,
+                       mach_task_self(), rw, FALSE /* copy */,
+                       &cur_prot, &max_prot, VM_INHERIT_NONE);
+    if (kr != KERN_SUCCESS) {
+        rx = 0;
+        kr = mach_vm_remap(mach_task_self(), &rx, (mach_vm_size_t)size, 0, VM_FLAGS_ANYWHERE,
+                           mach_task_self(), rw, FALSE /* copy */,
+                           &cur_prot, &max_prot, VM_INHERIT_NONE);
+    }
+    if (kr != KERN_SUCCESS) {
+        fprintf(stderr, "[launcher] JIT pool: mach_vm_remap failed (kr=%d)\n", (int)kr);
+        mach_vm_deallocate(mach_task_self(), rw, (mach_vm_size_t)size);
+        return -1;
+    }
+
+    kr = mach_vm_protect(mach_task_self(), rw, (mach_vm_size_t)size, FALSE,
+                         VM_PROT_READ | VM_PROT_WRITE);
+    if (kr != KERN_SUCCESS) {
+        fprintf(stderr, "[launcher] JIT pool: RW protect failed (kr=%d)\n", (int)kr);
+        return -1;
+    }
+    kr = mach_vm_protect(mach_task_self(), rx, (mach_vm_size_t)size, FALSE,
+                         VM_PROT_READ | VM_PROT_EXECUTE);
+    if (kr != KERN_SUCCESS) {
+        fprintf(stderr, "[launcher] JIT pool: RX protect failed (kr=%d)\n", (int)kr);
+        return -1;
+    }
+
+    *rw_out = (void *)(uintptr_t)rw;
+    *rx_out = (void *)(uintptr_t)rx;
+    return 0;
+}
+
+static void macos_setup_jit_pool(void)
+{
+    const char *have = getenv("WINE_IOS_JIT_RX");
+    if (have && *have) {
+        fprintf(stderr, "[launcher] JIT pool supplied by environment\n");
+        return;
+    }
+
+    size_t size = MADEIRA_JIT_POOL_SIZE;
+    void *rw = NULL, *rx = NULL;
+
+    if (macos_dual_map(size, &rw, &rx) != 0) {
+        fprintf(stderr, "[launcher] JIT pool: unavailable, x18 repair will be degraded\n");
+        return;
+    }
+    fprintf(stderr, "[launcher] JIT pool: RW=%p RX=%p size=0x%zx (anonymous dual map, RX really exec)\n",
+            rw, rx, size);
+
+    /* ntdll indexes this region with 32-bit-ish arithmetic and treats anything
+     * below 4 GB as "not ours"; refuse rather than hand it a bad pool. */
+    if ((uintptr_t)rx < 0x100000000ULL || (uintptr_t)rw < 0x100000000ULL) {
+        fprintf(stderr, "[launcher] JIT pool: views landed too low (rx=%p rw=%p)\n", rx, rw);
+        mach_vm_deallocate(mach_task_self(), (mach_vm_address_t)(uintptr_t)rx, (mach_vm_size_t)size);
+        mach_vm_deallocate(mach_task_self(), (mach_vm_address_t)(uintptr_t)rw, (mach_vm_size_t)size);
+        return;
+    }
+
+    char b[32];
+    snprintf(b, sizeof b, "%lx", (unsigned long)(uintptr_t)rx);
+    setenv("WINE_IOS_JIT_RX", b, 1);
+    snprintf(b, sizeof b, "%lx", (unsigned long)(uintptr_t)rw);
+    setenv("WINE_IOS_JIT_RW", b, 1);
+    snprintf(b, sizeof b, "%lx", (unsigned long)size);
+    setenv("WINE_IOS_JIT_SIZE", b, 1);
+}
+
 static void *server_thread(void *arg)
 {
     (void)arg;
@@ -76,6 +210,8 @@ int main(int argc, char *argv[])
         return 2;
     }
     mkdir(prefix, 0755);
+
+    macos_setup_jit_pool();
 
     /* The nls data is not baked into the unix side; both the server and the
      * client look for it under an explicit directory. */

@@ -100,6 +100,17 @@ file "$W/madeira-macos" | cut -c1-100
 if [ "${1:-}" = "--run" ]; then
     # nls must be reachable: the unix side loads it at runtime.
     [ -e "$W/nls" ] || ln -sfn "$ROOT/app/Madeira/nls" "$W/nls"
+    # ml1403: the Windows DLL bundles too. The engine resolves them relative to
+    # the executable (build/macos-link), so an arm64ec guest could not find its
+    # own ntdll and sat idle: "[ntdll-src] session: bundle
+    # .../build/macos-link/arm64ec-windows/ntdll.dll" for a directory that did not
+    # exist. Only nls was linked here before. All three bundles are needed:
+    # aarch64-windows for native ARM64 guests, arm64ec-windows for x64 guests
+    # under FEX (Machine=0x8664 wants an arm64ec ntdll), i386-windows for WOW64.
+    for b in aarch64-windows arm64ec-windows i386-windows; do
+        [ -d "$ROOT/app/Madeira/$b" ] || continue
+        [ -e "$W/$b" ] || ln -sfn "$ROOT/app/Madeira/$b" "$W/$b"
+    done
     export WINEPREFIX="${WINEPREFIX:-/tmp/madeira-mac-prefix}"
     export MADEIRA_NLS_DIR="$W/nls"
     mkdir -p "$WINEPREFIX"

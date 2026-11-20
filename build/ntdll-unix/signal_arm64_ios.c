@@ -2721,6 +2721,51 @@ static int ios_x18_derived_base( uint64_t fault_pc, int rn )
     return 0;
 }
 
+/* ml1401: x18-derived base, with a backward window.
+ *
+ * ios_x18_derived_base() only looks at pc-4. The macOS cmd.exe run showed the
+ * definition can sit further back: `mov x9, x18` at pc-8 followed by an
+ * unrelated `mov w8, wzr`, then `str w0, [x9, #0x68]` faults at 0x68 with
+ * x9 == 0. The base is not a bare offset there -- it is *zero* -- so the
+ * `o_xrn != 0` guard in the offset repair declined and the thread died.
+ *
+ * Returns 1 only when the register was provably written from x18 within the
+ * window and nothing in between reloaded or recomputed it. A load into the
+ * register, or a MOV from any register other than x18, ends the search: after
+ * either, the value is no longer attributable to x18 and a repair would be a
+ * guess. */
+static int ios_x18_defines_within( uint64_t pc, int rn )
+{
+    uint32_t w;
+    int k;
+
+    if (rn == 18 || rn >= 29) return 0;
+    for (k = 1; k <= 6; k++)
+    {
+        if (!ios_fault_read_insn( pc - 4 * (uint64_t)k, &w )) return 0;
+
+        if ((w & 0xffe0ffe0u) == 0xaa0003e0u)            /* MOV Xd, Xm (ORR Xd,XZR,Xm) */
+        {
+            if ((w & 31) != rn) continue;
+            return ((w >> 16) & 31) == 18;
+        }
+        if ((w & 0xff800000u) == 0x91000000u)            /* ADD Xd, Xn, #imm12 */
+        {
+            if ((w & 31) != rn) continue;
+            return ((w >> 5) & 31) == 18;
+        }
+        /* Any load into rn: value comes from memory, not x18. */
+        if ((w & 31) == rn &&
+            (((w & 0xffc00000u) == 0xf9400000u) ||       /* LDR Xt */
+             ((w & 0xffc00000u) == 0xb9400000u) ||       /* LDR Wt */
+             ((w & 0xffc00000u) == 0x39400000u) ||       /* LDRB */
+             ((w & 0xffc00000u) == 0x79400000u) ||       /* LDRH */
+             ((w & 0xffc00000u) == 0xb9800000u)))        /* LDRSW */
+            return 0;
+    }
+    return 0;
+}
+
 /* ml1242: the JIT-pool dump is sparse, and MADEIRA_JIT_DUMP=0 turns it off.
  *
  * Both one-shot dumps used to write the whole 896MB RW alias. The production
@@ -12308,6 +12353,141 @@ static void ios_guest_fault_context( uint64_t rip, uint64_t rsp, uint64_t gregs_
     }
 }
 
+/* [gstack]: name the caller chain of a fault whose frame pointers are absent.
+ *
+ * ntdll's PE .text is JIT-copied, so its frames carry no usable x29 (the dumps
+ * show fp=0), and lldb cannot attach on this Mac. But every return address left
+ * on the guest stack points into the JIT alias, and ios_jit_reverse_translate()
+ * maps such an address back to (PE base, PE VA). Printing "rva" for each hit
+ * makes the chain nameable offline against the export table.
+ *
+ * Opt-in: env.MADEIRA_GUEST_STACK = 1. Reads go through mach_vm_read_overwrite
+ * so a half-torn-down stack cannot recurse the handler. */
+static void ios_guest_stack_scan( uintptr_t sp )
+{
+    static int on = -1;
+    int i, shown = 0;
+
+    if (on < 0) { const char *e = getenv( "MADEIRA_GUEST_STACK" ); on = e && e[0] == '1'; }
+    if (!on || !sp) return;
+
+    for (i = 0; i < 512 && shown < 60; i++)
+    {
+        uint64_t v = 0;
+        mach_vm_size_t got = 0;
+
+        if (mach_vm_read_overwrite( mach_task_self(), (mach_vm_address_t)(sp + i * 8), 8,
+                                    (mach_vm_address_t)&v, &got ) != KERN_SUCCESS || got != 8)
+            break;
+        /* Only words that can be guest pointers (code or heap). A return address into
+         * the eager JIT copy of ntdll's .text lives in this range, so printing them
+         * with their offsets names the caller chain offline. */
+        if (v < 0x100000000ULL || v >= 0x8000000000ULL) continue;
+        ERR( "[gstack] sp+0x%03x = %p\n", i * 8, (void *)(uintptr_t)v );
+        shown++;
+    }
+}
+
+static void ios_dump_pp_fields( uintptr_t fault_addr )
+{
+    static int on = -1;
+    uint64_t peb = 0, pp = 0, cur = 0;
+    mach_vm_size_t got = 0;
+
+    if (on < 0) { const char *e = getenv( "MADEIRA_GUEST_STACK" ); on = e && e[0] == '1'; }
+    if (!on || !ios_teb_for_signals) return;
+
+    if (mach_vm_read_overwrite( mach_task_self(), (mach_vm_address_t)(ios_teb_for_signals + 0x60),
+                                8, (mach_vm_address_t)&peb, &got ) != KERN_SUCCESS || got != 8)
+        return;
+    if (!peb) { ERR( "[pp] PEB is NULL\n" ); return; }
+    if (mach_vm_read_overwrite( mach_task_self(), (mach_vm_address_t)(peb + 0x20),
+                                8, (mach_vm_address_t)&pp, &got ) != KERN_SUCCESS || got != 8)
+        return;
+    ERR( "[pp] teb=%p peb=%p ProcessParameters=%p\n",
+         (void *)ios_teb_for_signals, (void *)(uintptr_t)peb, (void *)(uintptr_t)pp );
+    if (!pp) return;
+    if (mach_vm_read_overwrite( mach_task_self(), (mach_vm_address_t)(pp + 0x40),
+                                8, (mach_vm_address_t)&cur, &got ) != KERN_SUCCESS || got != 8)
+        return;
+    {
+        uint32_t lens = 0;
+        mach_vm_read_overwrite( mach_task_self(), (mach_vm_address_t)(pp + 0x38), 4,
+                                (mach_vm_address_t)&lens, &got );
+        ERR( "[pp] CurrentDirectory.DosPath: len/max=0x%08x Buffer=%p\n",
+             lens, (void *)(uintptr_t)cur );
+    }
+    /* TEB header: ExceptionList(0), StackBase(8), StackLimit(0x10), SubSystemTib(0x18),
+     * FiberData(0x20), ArbitraryUserPointer(0x28), Self(0x30). A non-zero SubSystemTib
+     * sends RtlSetCurrentDirectory_U down its Win16 path with a bogus CURDIR*. */
+    {
+        uint64_t hdr[8] = { 0 };
+        if (mach_vm_read_overwrite( mach_task_self(), (mach_vm_address_t)ios_teb_for_signals,
+                                    sizeof(hdr), (mach_vm_address_t)hdr, &got ) == KERN_SUCCESS
+            && got == sizeof(hdr))
+            ERR( "[pp] TEB hdr: exc=%p base=%p limit=%p subsys=%p fiber=%p arb=%p self=%p +38=%p\n",
+                 (void *)(uintptr_t)hdr[0], (void *)(uintptr_t)hdr[1], (void *)(uintptr_t)hdr[2],
+                 (void *)(uintptr_t)hdr[3], (void *)(uintptr_t)hdr[4], (void *)(uintptr_t)hdr[5],
+                 (void *)(uintptr_t)hdr[6], (void *)(uintptr_t)hdr[7] );
+    }
+    /* Walk the SEH chain: RtlDispatchException loops on `frame = frame->Prev`, so a
+     * cyclic or unaligned chain is an infinite loop with no "invalid frame" output. */
+    {
+        uint64_t frame = 0;
+        int k;
+
+        if (mach_vm_read_overwrite( mach_task_self(), (mach_vm_address_t)ios_teb_for_signals,
+                                    8, (mach_vm_address_t)&frame, &got ) == KERN_SUCCESS && got == 8)
+        {
+            ERR( "[pp] TEB.ExceptionList = %p\n", (void *)(uintptr_t)frame );
+            for (k = 0; k < 6 && frame && frame != ~(uint64_t)0 && frame > 0x10000; k++)
+            {
+                uint64_t rec[2] = { 0, 0 };
+                if (mach_vm_read_overwrite( mach_task_self(), (mach_vm_address_t)frame, 16,
+                                            (mach_vm_address_t)rec, &got ) != KERN_SUCCESS || got != 16)
+                {
+                    ERR( "[pp]   frame[%d] %p: UNREADABLE\n", k, (void *)(uintptr_t)frame );
+                    break;
+                }
+                ERR( "[pp]   frame[%d] %p prev=%p handler=%p\n", k,
+                     (void *)(uintptr_t)frame, (void *)(uintptr_t)rec[0], (void *)(uintptr_t)rec[1] );
+                if (rec[0] == frame) { ERR( "[pp]   CYCLE: frame->prev == frame\n" ); break; }
+                frame = rec[0];
+            }
+        }
+    }
+    /* If the small fault address is really "(zeroed x18) + offset", then the
+     * intended destination is teb+off or peb+off. Reading both says which base the
+     * offset belongs to: the right one already holds something path-shaped. */
+    if (fault_addr && fault_addr < 0x10000)
+    {
+        uintptr_t bases[2];
+        const char *names[2] = { "teb", "peb" };
+        int b;
+
+        bases[0] = (uintptr_t)ios_teb_for_signals;
+        bases[1] = (uintptr_t)peb;
+        for (b = 0; b < 2; b++)
+        {
+            unsigned char buf[48];
+            int k, n = 0;
+            char txt[52];
+
+            if (mach_vm_read_overwrite( mach_task_self(),
+                                        (mach_vm_address_t)(bases[b] + fault_addr),
+                                        sizeof(buf), (mach_vm_address_t)buf, &got ) != KERN_SUCCESS
+                || got != sizeof(buf))
+            {
+                ERR( "[pp] %s+0x%lx: UNREADABLE\n", names[b], (unsigned long)fault_addr );
+                continue;
+            }
+            for (k = 0; k < 40; k++) txt[n++] = (buf[k] >= 0x20 && buf[k] < 0x7f) ? (char)buf[k] : '.';
+            txt[n] = 0;
+            ERR( "[pp] %s+0x%lx = '%s'\n", names[b], (unsigned long)fault_addr, txt );
+        }
+    }
+}
+
 static void segv_handler( int signal, siginfo_t *siginfo, void *sigcontext )
 {
     EXCEPTION_RECORD rec = { 0 };
@@ -12521,6 +12701,64 @@ static void segv_handler( int signal, siginfo_t *siginfo, void *sigcontext )
                              (void *)(uintptr_t)cpu_area );
                     }
                     REGn_sig(28, context) = frame;
+                    return;
+                }
+            }
+        }
+
+        /* [x18-offset-repair] The last-resort case, and the one that was killing the
+         * guest on macOS: a BLOCK COPY whose destination is a bare TEB offset.
+         *
+         * Measured (cmd.exe, native aarch64 control, no FEX involved):
+         *   stp q0,q1,[x9,#-0x10]  at memcpy+0x134, x9=0x31a5, fault=0x3195, x18=0
+         * The base register holds ONLY the offset (0x31a5 = 0 + 0x31a5), so the term
+         * that went missing is x18 itself: with x18 == teb the store lands at
+         * teb+0x3195, which is readable TEB memory. The existing repair does not fire
+         * because it looks for `add Xd,X18,...` at pc-4 (here the add is in the
+         * copy-loop preamble) and because the store's own -0x10 displacement makes
+         * `xRn == fault_addr` false.
+         *
+         * Since the base is a pure offset, `teb + xRn` reconstructs the intended
+         * address without needing to know which instruction produced it. Only fires
+         * when x18 is actually zero, the offset is small, the reconstructed address
+         * is READABLE, and nothing else handled the fault -- i.e. the process was
+         * about to die. Every restore is logged. */
+        {
+            static int ios_off_reports;
+            uint32_t o_insn = ((uintptr_t)pc >= 0x100000000ULL) ? *(uint32_t *)pc : 0;
+            int o_rn = (o_insn >> 5) & 31;
+            uint64_t o_xrn = REGn_sig(o_rn, context);
+            /* ml1401: a base of exactly 0 is a bare offset too when a
+             * `mov Xn, x18` within the window put it there -- see
+             * ios_x18_defines_within(). Without this, `mov x9,x18` followed by
+             * `str w0,[x9,#0x68]` (cmd.exe, macOS) faults at 0x68 and dies. */
+            int o_zero_ok = (o_xrn == 0) && ios_x18_defines_within( (uintptr_t)pc, o_rn );
+
+            if (REGn_sig(18, context) == 0 && ios_teb_for_signals != 0
+                && (uintptr_t)pc >= 0x100000000ULL
+                && (uintptr_t)siginfo->si_addr < 0x10000
+                && o_rn != 18
+                && o_xrn < 0x10000 && (o_xrn != 0 || o_zero_ok))
+            {
+                uint64_t probe = 0;
+                mach_vm_size_t pgot = 0;
+
+                if (mach_vm_read_overwrite( mach_task_self(),
+                        (mach_vm_address_t)((uint64_t)ios_teb_for_signals + o_xrn), 8,
+                        (mach_vm_address_t)&probe, &pgot ) == KERN_SUCCESS && pgot == 8)
+                {
+                    if (ios_off_reports < 20)
+                    {
+                        ios_off_reports++;
+                        ERR( "[x18-offset-repair] #%d pc=%p insn=%08x x%d=0x%llx -> teb+0x%llx=%p "
+                             "(fault was 0x%lx) retrying%s\n", ios_off_reports, pc, o_insn, o_rn,
+                             (unsigned long long)o_xrn,
+                             (unsigned long long)o_xrn,
+                             (void *)(uintptr_t)((uint64_t)ios_teb_for_signals + o_xrn),
+                             (unsigned long)siginfo->si_addr,
+                             o_zero_ok ? " [zero-base]" : "" );
+                    }
+                    REGn_sig(o_rn, context) = (uint64_t)ios_teb_for_signals + o_xrn;
                     return;
                 }
             }
@@ -12757,6 +12995,14 @@ static void segv_handler( int signal, siginfo_t *siginfo, void *sigcontext )
         {
             REGn_sig(18, context) = ios_teb_for_signals;
             return;
+        }
+        /* [gstack] before the decline kills the thread: a small fault address is
+         * a TEB-relative pointer, and the chain that produced it is the only way
+         * to tell emulation from a real bad argument. */
+        if ((uintptr_t)siginfo->si_addr < 0x10000)
+        {
+            ios_dump_pp_fields( (uintptr_t)siginfo->si_addr );
+            ios_guest_stack_scan( (uintptr_t)SP_sig( context ) );
         }
 
         /* ml1047: BUDGET PER DISTINCT PC, not per run.
@@ -17427,8 +17673,22 @@ void init_syscall_frame( LPTHREAD_START_ROUTINE entry, void *arg, BOOL suspend, 
 
         /* M8: Ask the debugger to write TEB data to page 0 via BRK #0xf00d cmd 3.
          * The debugger may have kernel privileges that the app doesn't.
-         * Uses GDB M (memory write) command to write TEB data at address 0. */
+         * Uses GDB M (memory write) command to write TEB data at address 0.
+         *
+         * macOS (MADEIRA_SDK=macosx) skips M8. #0xf00d is the StikDebug protocol,
+         * and there is no StikDebug off-device, so the BRK is not a request that
+         * might be serviced -- it is a fatal trap. Measured: the macOS engine dies
+         * with SIGBUS (exit 138) at exactly this instruction, because the trap
+         * unwinds through a chain that has no x18 and calls a non-executable
+         * address. Page 0 is also unmappable on every Darwin host (MAP_MINADDR),
+         * so M1..M7 fail there by construction and M8 can only ever fail too.
+         * The code below already handles !mapped by relying on the Mach exception
+         * handler, which is the mechanism that actually repairs x18 on both
+         * platforms, so skipping M8 loses nothing and turns a crash into the
+         * intended fallback. Discriminated by SDK rather than WINE_IOS because
+         * build.sh defines WINE_IOS=1 for both (audio_null_ios.c uses this test). */
         if (!mapped) {
+#if defined(__IPHONE_OS_VERSION_MIN_REQUIRED)
             ERR("page0: trying debugger (BRK #0xf00d, x16=3)...\n");
             register uintptr_t x0_val __asm__("x0") = (uintptr_t)teb;
             register size_t x1_val __asm__("x1") = 0x4000;
@@ -17451,6 +17711,9 @@ void init_syscall_frame( LPTHREAD_START_ROUTINE entry, void *arg, BOOL suspend, 
                     peb0 == peb_real ? "MATCH" : "MISMATCH");
                 if (peb0 == peb_real) mapped = 8;
             }
+#else
+            ERR("page0: no StikDebug on macOS — skipping the BRK; the Mach handler carries x18 repair\n");
+#endif
         }
 
         if (!mapped) {
