@@ -762,3 +762,130 @@ x86-64  guest   fileio-x64.exe: loads (Machine=0x8664) -> arm64ec ntdll maps ->
 The x86-64 fault is now the next thing to explain, and it is *inside* the arm64ec ntdll
 view rather than in FEX's JIT output, which points at the JIT-copy/aliasing of `.text`
 rather than at the translator.
+
+## 2026-11-19 (fourth pass) — x18 is not the x64 blocker; measure before repairing
+
+Two runs were compared instruction-for-instruction: the working aarch64 control
+(`cmd.exe`, completes) and the failing x86-64 target (`fileio-x64.exe`, arm64ec +
+FEX). Both were launched from the same engine build.
+
+### x18 is zero at *every* fault, on both, and that is normal
+
+```
+aarch64 control : 6 SEGV, every one uctx_x18=0x0   -> completes, exit 0
+x86-64 target   : 8 SEGV, every one uctx_x18=0x0   -> dies in the SEH chain
+```
+
+So "x18 disappears across the Mach round trip" is the *steady state* of this port,
+not a defect that only the x64 path suffers. The device shows the same thing. The
+working guest spends its whole life with x18 == 0 and is carried by
+`[x18-offset-repair]`. Any plan that starts from "keep x18 == teb alive" is
+attacking a cost, not the failure.
+
+### What actually differs: the shape of the TEB offsets being repaired
+
+```
+aarch64 : 0x8 0x18 0x48 0x60 0x370 0x378 0x380 0x17ee 0x180c
+          0x31a5 0x31b5 0x31bb 0x31c3 0x31c4 0x31dc ... 0x3389 0x3404
+          (scattered fields, then one contiguous copy range, then a field)
+
+x86-64  : 0x48 0x60 0x1788 0x17ee 0x180c 0x3000 0x317a 0x318a 0x318f
+          0x3197 0x3198 0x31b0
+          0x3404 0x3405 0x3406 0x3408 0x3409 0x340c 0x340d 0x3413
+          0x3414 0x341c 0x341f 0x3430
+          (a one-byte-at-a-time ramp through 0x3404..0x3430)
+```
+
+The second cluster is not a set of distinct TEB fields. It is an **unrolled
+byte copy**: `sturb w7,[x19,#imm]` with x19 derived from x18, so the compiler
+emitted one store per byte and each store has to be repaired separately. That
+costs one Mach exception round trip per byte.
+
+That is the mechanism, and it explains the death mode without invoking any new
+theory: past some number of round trips the ARM64EC path
+(`prepare_exception_arm64ec` -> `x64-THUNK`) converts the next ARM64 fault into a
+guest `c0000005` instead of letting the repair run, delivers it to the guest SEH
+chain, and the guest has no handler for it:
+
+```
+[exc] ml811 code=c0000005 addr=00000072DDD37AE8 hit=1
+[exc] ml811 code=c0000005 addr=00000072DDD145B4 hit=2   -> unhandled
+```
+
+### A consequence, not a cause: the host-side FNV loop
+
+One fault is in *host* code, not the guest:
+
+```
+SEGV at pc=0x100cbf158 addr=0x3404   x18=0x72ddfe0000 (NOT zero)
+insns: d2803669 f2c02009 aa1403ea 3840154b 5100c16c 121a796d 510105ad
+```
+
+Decoded, that is `mov x9,#0x1b3; movk x9,#1,lsl#32` (the FNV-64 prime
+`0x100000001b3`), `mov x10,x20`, `ldurb w11,[x10],#1`, then `c-'0'` and
+`(c & 0xc0) - 'A'` — i.e. the log throttle's digit-masking loop at
+`loader_ios.c:1437-1442`. The engine called it with a guest-derived string
+pointer of `0x3404`. Note x18 is *correct* here, so no x18 repair applies and
+none should: the diagnostic was handed a pointer that is not a string.
+
+The same `0x34xx` family appears in all three symptoms, which is consistent with
+one corrupted pointer propagating rather than three independent bugs. The host
+fault is survivable; the guest AV is what kills the process.
+
+### Where to look next
+
+`ios_x18_patch_stores()` reported `patched=140` on an image whose `.text` is
+2.1 MB, i.e. the trampoline pass is not covering the code that faults. The
+faulting module is the arm64ec ntdll mapped at `0x72ddcd0000` with `.text` at
+`0x72ddce0000+0x80000` (an eager JIT-copy of the view), while the logged patch
+ran on `0x702002c000+0x210d46` in the JIT pool. Establish whether those are the
+same image before concluding the patcher is under-covering: if they are not,
+the code being executed is a copy that was never patched, and that — not x18
+being zero — is the thing to fix.
+
+### Resolved: the arm64ec ntdll is never x18-patched
+
+The two candidates are different images, and the arithmetic settles it:
+
+```
+xtajit64.dll   .text vsz = 0x210d46   <-- the image the patcher logged (0x702002c000)
+ntdll.dll      .text vsz = 0x07c0a5   <-- the image that faults (0x72ddce0000, .text 0x80000)
+```
+
+Match the faulting pc against the view: `0x72ddd145b4 - 0x72ddce0000 = 0x345b4`, inside
+ntdll's `.text`. So ntdll runs **unpatched**, and it also runs on the *device* unpatched,
+because the cause is in shared code:
+
+```c
+/* build/ntdll-unix/virtual_ios.c, map_image_into_view */
+/* Eagerly JIT-copy all EXEC sections right here — every PE load goes
+ * through map_image_into_view, regardless of whether it's via
+ * virtual_map_image (builtin flag) or any alternate path. */
+for (int si = 0; si < nt->FileHeader.NumberOfSections && !ios_noexec_resource; si++)
+{
+    if (!(sec[si].Characteristics & IMAGE_SCN_MEM_EXECUTE)) continue;
+    ...
+    mprotect_exec(sec_addr, sec_size, prot);      /* exec only, no x18 pass */
+}
+```
+
+The comment is right that every PE load comes through here, and that is exactly the
+problem: the x18 trampoline pass lives in the *pool* loader
+(`virtual_map_image`, `virtual_ios.c:20781-20850`), which reserves a per-image
+trampoline budget and refuses to patch when the budget does not match. A PE that
+takes the `map_image_into_view` path therefore gets `.text` executable and nothing
+else. Confirmed by the logs: `patched=140` appears exactly once in the x86-64 run and
+names xtajit64's size; in the aarch64 control run **no patch pass runs at all**.
+
+So the ordering of the problem is:
+
+1. ntdll (both farms) executes unpatched, so *every* TEB access becomes a Mach
+   exception. On aarch64 that is survivable (6 faults, `cmd.exe` completes). On
+   arm64ec the byte-unrolled copies push it into the tens, and the ARM64EC dispatch
+   path converts a late one into an unhandleable guest `c0000005`.
+2. `[x18-offset-repair]` is doing the work the patcher was supposed to do, one fault
+   at a time.
+
+The fix is to give non-pool images a trampoline budget and run
+`ios_x18_patch_stores()` in `map_image_into_view` too, not to weaken the repair.
+That changes shipped iOS code, so it wants a device control run before landing.
