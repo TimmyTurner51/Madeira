@@ -364,3 +364,51 @@ chase, and it is a narrower question than anything before it.
 | Windows PE mapped and entered | **yes, Machine=0xaa64, FEX arena registered** |
 | guest makes progress | **no** -- loops in x18 emulation |
 | FEX runs x86-64 guest code | no -- not reached (this run is native aarch64) |
+
+## 2026-11-19 (x18 is Darwin-wide) — the repair path is required on macOS, not iOS-only
+
+The `[x18-emul3]` spin looked like it might be an iOS-only apparatus misbehaving on
+macOS, and the obvious "fix" would have been to stop emulating. Measured instead of
+assumed, with a 20-line program that sets x18, forces an exception, and reads it back:
+
+```
+set x18            -> read 0x1122334455667788 OK
+after signal #1    -> read 0x0000000000000000 CLOBBERED (in handler 0x0000000000000000)
+after yield        -> read 0x0000000000000000 CLOBBERED
+after usleep       -> read 0x0000000000000000 CLOBBERED
+```
+
+**macOS zeroes x18 exactly like iOS.** It survives ordinary user-mode use and is
+destroyed by any kernel round trip -- signal delivery, `sched_yield`, `usleep`. The
+signal handler also observed 0, so the zeroing happens before the handler runs, i.e.
+in the kernel's exception entry, not in libc.
+
+Consequences, recorded so nobody spends a day on the wrong fix:
+
+* x18 cannot hold the TEB on macOS any more than on iOS. The per-access Mach
+  exception repair is **architecturally correct and required**, not legacy cruft.
+  Removing it would break the port.
+* The handler's own experiment (`state.__x[18] = thread_teb` in the written-back
+  state, with the comment that it "may have been confounded") is now explained: the
+  write cannot stick on Darwin, because the kernel re-zeroes x18 on exception
+  return. The hypothesis in that comment is settled -- it is a platform property,
+  not a thread_set_state bug. `emul3` firing once per TEB access rather than once
+  per context switch is the expected behavior on both platforms.
+* This is also good news for the iOS work: macOS reproduces the Darwin constraint
+  faithfully, so the macOS runner is a valid reference for x18-dependent behavior.
+
+### Untested hypothesis for the spin (not a claim)
+
+The three pcs in the repeating cycle decode as reads of TEB fields:
+
+```
+f9400a49  ldr x9,  [x18, #0x10]     TEB+0x10
+b9404a48  ldr w8,  [x18, #0x48]     TEB+0x48
+f9400a48  ldr x8,  [x18, #0x10]     TEB+0x10
+```
+
+In NT_TIB (64-bit) TEB+0x10 is `StackLimit` and TEB+0x48 is `ClientId.UniqueThread`.
+A tight loop that re-reads `StackLimit` is what a stack-growth/probe loop looks like,
+so the candidate cause is an emulated TEB read returning a `StackLimit` that never
+lets the loop terminate. That is a hypothesis to test by instrumenting the value the
+handler returns for TEB+0x10 -- it is **not** established.
