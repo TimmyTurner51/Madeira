@@ -22,16 +22,23 @@ What is established now, and not in dispute:
 - The protector allocates a 16 MB arena and then calls `image+0x537099C`.
 - The first five bytes there are still ciphertext at fault time (`ea e9 6b e6 14`),
   followed by an intact MSVC prologue. They are **damage, not work in progress**.
-- The binary cannot register a vectored exception handler under any name — the strings
-  are absent, so `[veh-chain] EMPTY` is the only state that can exist. `#UD`-triggered
-  decryption is therefore impossible in this process, and that whole model is retracted.
+- ~~The binary cannot register a vectored exception handler under any name — the strings
+  are absent, so `[veh-chain] EMPTY` is the only state that can exist.~~ **RETRACTED
+  2026-11-19 by measurement on a working x86-64 Wine.** A handler at `image+0x53E3708`
+  *is* in the vectored chain and is called **304,698 times in 70 s**, servicing
+  `c000001d` (`#UD`) as a direct-syscall gate. "No strings" only means no strings: this
+  protector resolves exports by FNV-1a hash (confirmed — see
+  [The `#UD` gate is real, and the vec-chain is not empty](#2026-11-19--the-ud-gate-is-real-and-the-vectored-chain-is-not-empty)).
+  `[veh-chain] EMPTY` is therefore a **divergence to explain**, not a law of the binary,
+  and `#UD`-triggered decryption is back on the table.
 - `init-exit flag=01` is not a tamper verdict; `r15` is scratch there.
 - The 28,416 rejected `VirtualAlloc` hints are XNU's own `VM_FLAGS_FIXED` refusal pattern,
   measured on a 16 KB-page host, and are **not** the discriminator.
 - Ruled out, with evidence, and not to be retried: import thunk prologues, `imagehlp`
   exports, Wine-only export names, ntdll IAT binding, in-protector Wine detection, the
-  arena's granted protection, x64 debug registers, exception delivery, our own IAT sync,
-  the DroidDeck FEX binary, and the `FEX_*` environment.
+  arena's granted protection, x64 debug registers, our own IAT sync,
+  the DroidDeck FEX binary, and the `FEX_*` environment. **Exception delivery is no
+  longer on this list** — it is now the leading suspect (see the 2026-11-19 section).
 
 The open question is the protector's own decision between a successful arena allocation and
 its first call into protected code. It is inside anti-tamper code, and it has to be found by
@@ -5427,18 +5434,63 @@ That address is `image+0x253494f`, and the instruction is
 0x253494f  mov  qword ptr [rax + 8], r15      ; FAULT: rax == 1
 ```
 
-The slot resolves through `CONCRT140.dll`. Forcing the app-local C++ runtime with
-`WINEDLLOVERRIDES=concrt140=n;msvcp140=n;vcruntime140=n;vcruntime140_1=n` moves
-the faulting value from `0x1` to `0x11` but not the site, so the game is dereferencing
-a return that neither the builtin nor the shipped runtime provides. This is a
-CrossOver/CRT-level failure that happens **before** the protector is reached, so a
-local run cannot currently answer the one question that would make it useful —
-whether the protected call decrypts outside FEX.
+The slot resolves through `CONCRT140.dll`, and the export is exactly
 
-Conclusion for the plan: the local install is genuinely useful for **static**
-work — it supplied the second build that falsified "one key fits all", and it is
-where a build/container cross-check belongs — but it is not a boot target, and it
-should not be treated as evidence about the phone.
+```
+?_Internal_push_back@_Concurrent_vector_base_v4@details@Concurrency@@IEAAPEAX_KAEA_K@Z  (RVA 0x7fe0)
+```
+
+which must return a pointer to the newly reserved element slot. Wine's builtin
+returns a small integer instead (`0x1` direct, `0x21` Steam-launched), so the
+following `mov [rax+8], r15` writes to `0x9` / `0x29`.
+
+### Correction (2026-11-19): the override recipe was wrong, and it does get past the fault
+
+The earlier attempt forced `concrt140=n;msvcp140=n;vcruntime140=n;vcruntime140_1=n`
+and reported that native "moves the faulting value from `0x1` to `0x11` but not the
+site". That conclusion was an artifact of forcing **native-only** for DLLs the game
+does not ship: the title ships `concrt140.dll`, `msvcp140.dll` and
+`msvcp140_atomic_wait.dll`, but *not* `vcruntime140.dll` or `vcruntime140_1.dll`,
+which must still come from Wine/the redist. `native` for a file that is not there
+cannot resolve, so the overlay never took effect cleanly.
+
+The working recipe overrides **only the three DLLs the game ships**, and as
+`native,builtin` so a missing file still falls back:
+
+```
+HKCU\Software\Wine\DllOverrides
+  concrt140            = native,builtin
+  msvcp140             = native,builtin
+  msvcp140_atomic_wait = native,builtin
+```
+
+`vcruntime140` / `vcruntime140_1` are deliberately left alone. With that set, a
+Steam-launched run (`CX_BOTTLE=Steam`, `wine steam.exe -applaunch 2483190`,
+launched with cwd inside the game folder) **does not fault at `image+0x253494f`
+at all**. Measured: process alive 7+ minutes, 52 threads, CPU oscillating
+48–208%, a single `Forza Horizon 6` window at 622x302, no `Program Error` dialog
+and no `Wine Debugger`. The old note that this crash happens "before the
+protector is reached, so a local run cannot answer whether the protected call
+decrypts outside FEX" is therefore **retracted** — the local run now gets past it.
+
+The new state is a stall, not a crash, and it is not shader compilation: the DXMT
+cache under `$(getconf DARWIN_USER_TEMP_DIR)/../C/d3dm/forzahorizon6.exe/shaders.cache`
+does not grow (all files still dated 09:21), so the ~50–200% CPU is a spin at the
+splash. That is the current local blocker.
+
+### Why this does not change the phone's diagnosis
+
+Madeira already overlays the real MS x86_64 VC++ runtime on top of the ARM64EC
+bundle (`app/Madeira/WineProcessBridge.m`, the `x86_64-vcruntime` overlay, skipped
+only by `MADEIRA_WINE_VCRT=1`). That is precisely why the phone gets **past**
+`image+0x253494f` and instead stops later, at the protected call
+(`image+0x537099c`, `0xc000001d`). The Mac was behind the phone here, not ahead of
+it; this fix only brings the desktop oracle level with the device.
+
+Conclusion for the plan: the local install is now a usable **runtime** target for
+the stages before the protected call, not only static work. It is still not
+evidence about FEX/ARM64EC behaviour, and a local "it boots" must never be quoted
+as phone progress.
 
 ### Where the header actually lives, and why a probe at the #UD cannot see it
 
@@ -6313,3 +6365,168 @@ it wants) is likely the difference between "process alive with a window" and
 "in-game window". Everything needed is now in place: the protector decrypts
 correctly under CrossOver, the Steam API loads, and the process no longer
 crashes.
+
+## 2026-11-19 — the `#UD` gate is real, and the vectored chain is not empty
+
+This section is written from a **working x86-64 Wine** (CrossOver 26.3 / GPTK4 on
+this M4, Rosetta, real Steam client, FH6 installed locally), i.e. the only
+environment in this investigation where the protector's machinery actually runs.
+It exists to be a *reference for correct behaviour*, not a claim about iOS.
+
+### Retracting the "no vectored handler is possible" conclusion
+
+Until today the record said a VEH could not exist because no handler-installing
+API name appears as a string anywhere in the binary. That inference is wrong, and
+a live run refutes it directly. With `WINEDEBUG=+seh` reaching the game (see the
+method note below), a 70-second run produced:
+
+```
+3423248  trace:seh:dispatch_exception
+1140850  trace:seh:call_vectored_handlers
+  22437  trace:seh:sigsys_handler
+```
+
+and every dispatch of `c000001d` goes through a handler that is **inside the game
+image**:
+
+```
+04d0:trace:seh:dispatch_exception code=c000001d (EXCEPTION_ILLEGAL_INSTRUCTION) flags=0 addr=00000001453EE734
+04d0:trace:seh:call_vectored_handlers calling handler at 00000001453E3708 code=c000001d flags=0
+04d0:trace:seh:sigsys_handler SIGSYS, rax 0x50, rip 0x145525fdc.
+04d0:trace:seh:call_vectored_handlers handler at 00000001453E3708 returned ffffffff
+```
+
+`0x1453E3708` is `image+0x53E3708` — the same neighbourhood as the address that is
+fatal on iOS (`image+0x537099C`). In one 70 s run it was called **304,698 times**
+(609,918 `#UD` dispatches), and the handler returns `ffffffff`
+(`EXCEPTION_CONTINUE_EXECUTION`), i.e. it **repairs the fault and resumes**.
+
+The handler also performs **direct syscalls** from inside the handler
+(`sigsys_handler`), with observed `rax` values including `0x50`, `0x3f`, `0xe`,
+`0xf`, `0x11`, `0x55`, `0x28`, `0x2a`, `0x4`, `0x23`, `0x25`, `0xb8`, `0xd8`.
+(`0x50` = `NtProtectVirtualMemory`, `0xf` = `NtClose`, `0x23` =
+`NtQueryVirtualMemory`, `0x55` = `NtCreateFile` on the Win10 x64 tables; the rest
+are consistent but not individually confirmed. Do not quote the mapping as
+measured — quote the numbers, which are.)
+
+**Consequences, stated plainly:**
+
+1. This binary does use `#UD` as a control-flow primitive, exactly as the
+   retracted 2026-11-15 model said, and something in the process services it.
+2. "The strings are absent" therefore proves nothing about what the protector can
+   call. That is consistent with the rest of this document: the protector resolves
+   exports by **FNV-1a(name.lower())**, confirmed independently — scanning both
+   builds for those 64-bit constants finds `LoadLibraryA` (`0x55086be` reference /
+   `0x551e56e` local), `LoadLibraryW` and `NtCreateThreadEx`. There are no strings
+   for those APIs either, and they are plainly reachable.
+3. So `#UD`-triggered decryption is **back on the table**, and `[veh-chain] EMPTY`
+   on iOS is a **divergence to explain**, not a law of the binary.
+
+### The most attractive hypothesis this creates
+
+If the protector decrypts a code island by *treating the `#UD` as the trigger*
+(which is precisely what a handler that returns `CONTINUE_EXECUTION` after
+rewriting the page looks like), then the iOS sequence is self-consistent and
+needs no "tamper verdict":
+
+- iOS calls `image+0x537099C` while it is still ciphertext (`ea e9 6b e6 14`),
+- executing ciphertext raises `c000001d`,
+- the vectored chain is **empty**, so the fault is fatal,
+- therefore the decryptor never runs — which is exactly the observation that was
+  read as "the protector declined to decrypt".
+
+Under this reading the iOS question is not "what did the protector decide" but
+"**why is the vectored chain empty**". That is a platform-fidelity question
+(ordinary work, in scope), and it is testable without guessing at the protector.
+
+How the handler gets into the chain is still open. A hashed lookup of
+`RtlAddVectoredExceptionHandler`, `AddVectoredExceptionHandler`,
+`RtlAddVectoredContinueHandler` and friends was searched for and **not found** in
+either build (`tools/fh6-veh-hash.py`), so the likely mechanism is a direct splice
+into ntdll's handler list rather than an API call — which is *more* fragile across
+a different ntdll, not less. That is the next thing to pin down on the Mac side,
+because it names the exact structure the iOS ntdll would have to match.
+
+### What the local run does now, and where it stops
+
+With the runtime-DLL override recorded above (`concrt140`, `msvcp140`,
+`msvcp140_atomic_wait` = `native,builtin`), the local game no longer faults at
+`image+0x253494F`. It instead:
+
+- runs indefinitely (9+ minutes observed) with 51–54 threads,
+- opens a real `622x302` window titled `Forza Horizon 6` and renders the splash,
+- has `d3d12`, `dxgi`, `nvapi64` (all GPTK4), `bink2w64`, `steam_api64`,
+  `mfplat`, `microsoft.xgameruntime` loaded,
+- opens `Game.ChunkMeta` — i.e. it is in **content loading**, past device creation,
+- spawns `MTLCompilerService` (real Metal shader compilation happened),
+- and then **spins**: the window is byte-identical over 10 s while CPU sits at
+  170–240 %, and no file anywhere grows (shader cache, `media/GraphicsCache`,
+  `AppData/Local/ForzaHorizon6` all unchanged over 60 s).
+
+So the local wall is a spin **after** content loading begins, not the protector
+and not the renderer failing to initialise.
+
+### Eliminated on the local run (each is a measured negative)
+
+- **Steam overlay**: renaming `GameOverlayRenderer64.dll` away changes nothing
+  (still 220 % CPU, still static splash). Restored afterwards.
+- **Input**: clicking the splash and re-reading it changes nothing.
+- **Metal compiler**: `MTLCompilerService` finishes and goes idle; the spin
+  continues after it.
+- **Debugger stall**: not a stall — CPU is high and the process is `R`, so this is
+  not the `WineDebugger` failure mode recorded above.
+
+These three were tested but are **null experiments, listed so nobody repeats them
+as if they were evidence**: `D3DM_ENABLE_METALFX=0`, `D3DM_MTL4=0`, and
+`CX_GRAPHICS_BACKEND=dxvk`. The D3D12 module stayed `apple_gptk/…/d3d12.dll` in
+all three, and the `D3DM_*`/`CX_*` variables never appeared in the game's
+environment — see the method note. Nothing about MetalFX, Metal 4 or the vkd3d
+backend has actually been tested yet.
+
+### Method notes that cost real time (keep these)
+
+1. **`cxbottle.conf` `[EnvironmentVariables]` does not reach a game launched by
+   `…/CrossOver/bin/wine`.** That file is consumed by CrossOver's own `cx`
+   launcher. Four experiments were silently no-ops because of this. Verify any
+   variable with `ps eww -p <pid>` before trusting a result.
+2. **A child of an already-running Steam client inherits Steam's environment**, not
+   the shell's, so exporting a variable and calling `wine steam.exe -applaunch`
+   also does nothing.
+3. **The channel that does work**: write the variable into Wine's *Windows* system
+   environment and every child process picks it up —
+   `wine reg add "HKLM\System\CurrentControlSet\Control\Session Manager\Environment" /v WINEDEBUG /t REG_SZ /d +seh /f`.
+   This is how the `+seh` trace above was obtained, and it is the single most
+   useful lever discovered today. `fh6-exp.sh` plus this registry key is now a
+   working experiment loop.
+4. **`sample` cannot unwind Rosetta.** It reports one address (an
+   `ntdll.so` callback return address) repeated hundreds of times, which looks like
+   infinite recursion and is not. Do not read `sample` output on this process as a
+   stack.
+5. **`lldb -p <fh6 pid>` kills the process** (three for three). Attach is not a
+   usable instrument here; run under `lldb` from launch or use the `+seh` channel.
+6. **`lldb` prints `memory read --size 8 --format x` as a little-endian value**, not
+   as bytes in address order, and writes to stderr. Getting this wrong twice
+   produced two bogus readings of the code islands. The control that catches it:
+   read a known-unprotected region (`rva 0x597a470`) and require
+   `identical_to_disk=True` before believing any island reading.
+
+### Tooling added
+
+- `tools/local/fh6-exp.sh` — one splash experiment: wipes the bottle, launches via
+  Steam, measures CPU/threads/window text/shader-cache growth, and reads the
+  variable back out of the live game to prove it arrived.
+- `tools/local/fh6-bottle-env.py` — safe set/unset/list/restore of the bottle's
+  `[EnvironmentVariables]`, with a one-time backup.
+- `tools/fh6-veh-hash.py` — scans both builds for FNV-1a hashed export lookups.
+- `~/fh6-probe/island-diff.py` — live-memory vs on-disk diff with a byte-order
+  control and capstone coherence scoring.
+
+### Next experiments on this wall, in order
+
+1. Sweep `D3DM_*` through the registry channel now that it is known to work —
+   `D3DM_SHOW_HUD_STATS=1` first, because it answers "are frames being presented"
+   directly instead of by inference.
+2. Find the structure the protector splices its handler into on macOS, since that
+   names the exact divergence to check in the iOS ntdll. This is the item that
+   matters for the phone.
+3. Only then re-open the local spin; it is a distraction compared with (2).
