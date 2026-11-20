@@ -18,6 +18,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/socket.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
@@ -27,6 +28,8 @@ extern void __wine_main(int argc, char *argv[]);
 extern int  wineserver_main(int argc, char *argv[]);
 extern void wineserver_set_nls_dir(const char *path);
 extern void wineserver_log_set_file(const char *path);
+/* Hands a pre-connected client fd to the server's event loop. */
+extern void wineserver_inject_client_fd(int fd);
 extern int  wineserver_ready;
 
 /* wineserver globals the app sets before calling its main. */
@@ -96,8 +99,45 @@ int main(int argc, char *argv[])
     if (!__atomic_load_n(&wineserver_ready, __ATOMIC_ACQUIRE))
         fprintf(stderr, "[launcher] warnings: wineserver_ready never set; continuing\n");
 
+    /* Hand the client a socketpair instead of letting it connect(). The iOS server
+     * loop never calls accept(): its poll is the iOS workaround that synthesises
+     * events for AF_UNIX sockets, so a real connect() stays unaccepted forever and
+     * the client blocks in wine_server_receive_fd -- which is exactly the
+     * "CONNECTED ... waiting for request_fd" stall with "0 rung threads/s".
+     * The app therefore creates the pair itself (WineProcessBridge.m): pair[0] is
+     * injected into the server's event loop, pair[1] is handed to ntdll through
+     * WINESERVERSOCKET, which makes server_init_process() skip server_connect().
+     */
+    int pair[2];
+    if (socketpair(AF_UNIX, SOCK_STREAM, 0, pair) == -1) {
+        fprintf(stderr, "[launcher] socketpair failed: %s\n", strerror(errno));
+        return 2;
+    }
+    char fd_str[16];
+    snprintf(fd_str, sizeof(fd_str), "%d", pair[1]);
+    setenv("WINESERVERSOCKET", fd_str, 1);
+    if (getenv("WINE_IOS_FD_SOCKET"))
+        fprintf(stderr, "[launcher] note: WINE_IOS_FD_SOCKET also set; WINESERVERSOCKET wins\n");
+    fprintf(stderr, "[launcher] socketpair server_fd=%d client_fd=%d\n", pair[0], pair[1]);
+    wineserver_inject_client_fd(pair[0]);
+
     fprintf(stderr, "[launcher] wineserver ready, entering __wine_main\n");
-    __wine_main(argc - 1, argv + 1);
+
+    /* Wine's loader expects argv[0] to be its own name and argv[1] the program,
+     * the same layout the app builds in WineProcessBridge.m ("wine" first). Passing
+     * the program as argv[0] makes the loader try to open it as a path.
+     */
+    {
+        char **wargv = calloc((size_t)argc + 2, sizeof(char *));
+        if (!wargv) { fprintf(stderr, "[launcher] out of memory\n"); return 2; }
+        int wargc = 0;
+        wargv[wargc++] = "wine";
+        for (int i = 1; i < argc; i++) wargv[wargc++] = argv[i];
+        wargv[wargc] = NULL;
+        if (wargc < 2)
+            fprintf(stderr, "[launcher] no program argument; trying anyway\n");
+        __wine_main(wargc, wargv);
+    }
     fprintf(stderr, "[launcher] __wine_main returned\n");
     return 0;
 }

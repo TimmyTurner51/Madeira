@@ -293,3 +293,74 @@ platform detail rather than on Wine logic.
 
 The furthest proven point is the Wine server handshake. Nothing has executed guest
 code on macOS yet, and the `winios_*` driver stubs have still never been called.
+
+## 2026-11-19 (guest code runs) — a Windows PE loads and executes on macOS
+
+Two corrections were needed to get past the handshake, and both are worth recording
+because each looked like an engine problem and was not.
+
+### 1. The server never accepts: it waits for an injected fd
+
+The `CONNECTED ... waiting for request_fd` stall with `0 rung threads/s` was **not**
+a doorbell failure. The iOS port deliberately never calls `accept()` on the master
+socket -- its poll loop is the iOS workaround that synthesises events for AF_UNIX
+sockets -- and instead waits for a pre-connected fd via
+`wineserver_inject_client_fd()` (request_ios.c:141). The app therefore builds a
+`socketpair` itself and hands `pair[1]` to ntdll through `WINESERVERSOCKET`
+(WineProcessBridge.m:2963). Replicating exactly that in the launcher turns the stall
+into a completed handshake:
+
+```
+[Wine init_process] got request_fd=26, version=930 (expected 930)
+[Wine init_process] reply_pipe=28, sending init_first_thread...
+[Wine init_process] init_first_thread ret=0, pid=32, tid=36
+```
+
+So the Wine server protocol works end to end on macOS. `0 rung` was a symptom of a
+connection that was never established, not of a broken bell.
+
+### 2. A relative program name fails; an absolute path loads
+
+`cmd.exe` returned `load_main_exe = 0xc0000135 Machine=0x0`. `Machine=0x0` was the
+clue: the file was never opened, so this was search-path resolution, not a missing
+DLL or a build problem. Passing `C:\windows\system32\cmd.exe` instead gives:
+
+```
+[main-exe] open_dll_file('/tmp/madeira-mac-prefix/dosdevices/c:/windows/system32/cmd.exe') = 0x0
+[main-exe] virtual_map_module = 0x0 Machine=0xaa64 chars=0x22
+[main-exe] load_main_exe = 0x0 Machine=0xaa64 chars=0x22
+[fex-arena] ml901 hardware high band 16GB: moved out of CoreAnimation's range ... to 0x7da2400000 after 1 tries
+0024:err:virtual:mmap_add_fex_reserved_area [fex-arena] ml799 registered FEX_ONLY reserved area 0x7da2400000..0x81a2400000 (16384 MB)
+```
+
+The prefix for this run was seeded from `app/Madeira/aarch64-windows/` (124 DLLs,
+22 EXEs) into `drive_c/windows/system32` with a `dosdevices/c:` symlink -- the native
+aarch64 set, so no x86-64 emulation is involved.
+
+**A Windows ARM64 PE is therefore mapped and entered on macOS**, the FEX reserved
+arena is registered and kept despite the kernel placing it outside the requested
+window, and the loader proceeds to guest execution.
+
+### Where it stops now
+
+Guest code runs but does not make progress: it loops in `[x18-emul3]`, 19.3M+
+iterations, cycling through the same few pcs and instructions
+(`796fde48`, `b9404a48`, `f940325a`, `f940324b`) at ~385% CPU. No cmd.exe output is
+produced, and `[xp-api]` reports zero waits/polls, so nothing is blocked -- it is
+spinning.
+
+`x18-emul3` is ARM64EC's x18 (TEB) register emulation. A repeating pc cycle with
+`teb+0x10` / `teb+0x48` / `teb+0x60` accesses suggests a loop condition never
+terminates because an emulated x18-derived value is wrong. That is the next thing to
+chase, and it is a narrower question than anything before it.
+
+### Ledger
+
+| question | answer |
+|---|---|
+| compiles / links for macOS arm64 | yes |
+| platform init (reservation, TEB, TLS, subfloor) | yes |
+| client <-> wineserver handshake | **yes, protocol 930 matched, process+thread created** |
+| Windows PE mapped and entered | **yes, Machine=0xaa64, FEX arena registered** |
+| guest makes progress | **no** -- loops in x18 emulation |
+| FEX runs x86-64 guest code | no -- not reached (this run is native aarch64) |
