@@ -1,0 +1,82 @@
+#!/bin/bash
+# Link the Madeira unix engine as a macOS arm64 binary (milestone probe).
+#
+# Status: link milestone. It produces a binary that starts and reports its entry
+# point. It does NOT run a guest yet: gnutls/ffmpeg/dxmt are stubbed (they are
+# only built for iOS in this tree) and the iOS driver layer is stubbed too. See
+# docs/build/macos-arm64-iteration.md.
+#
+# One thing here is a real finding rather than probe scaffolding: three globals are
+# defined in BOTH libntdll_unix (server.o) and libwineserver (registry.o,
+# request_ios.o) -- supported_machines_count, server_start_time, native_machine --
+# so the two archives cannot be linked together as-is. The wineserver build's
+# objcopy sweep already renames 10 win32u collisions for exactly this reason
+# (its comments record the silent breakage that merging causes), but these three
+# are not on that list. Because the app ships with them merged, both sides share
+# one copy in a single-process link. This script renames the wineserver-side copies
+# in a throwaway copy of the archive so the iOS build is not disturbed while the
+# macOS probe is evaluated.
+set -u
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
+B="$ROOT/build"
+W="$B/macos-link"
+mkdir -p "$W"
+
+NTDLL="$B/ntdll-unix/obj-macos/libntdll_unix-macos.a"
+WIN32U="$B/win32u-unix/obj-macos/libwin32u_unix-macos.a"
+WSERVER="$B/wineserver/obj-macos/libwineserver-macos.a"
+FREETYPE="$B/freetype-ios/build-macos/libfreetype.a"
+
+for f in "$NTDLL" "$WIN32U" "$WSERVER" "$FREETYPE"; do
+    [ -f "$f" ] || { echo "ERROR: missing $f (run the MADEIRA_SDK=macosx builds)" >&2; exit 2; }
+done
+
+OBJCOPY="$(command -v llvm-objcopy || echo "$(brew --prefix llvm 2>/dev/null)/bin/llvm-objcopy")"
+[ -x "$OBJCOPY" ] || { echo "ERROR: llvm-objcopy not found (brew install llvm)" >&2; exit 1; }
+
+echo "== renaming the server/client global collisions in a wineserver copy"
+WS="$W/libwineserver-renamed.a"
+rm -rf "$W/rename" && mkdir -p "$W/rename"
+(cd "$W/rename" && ar x "$WSERVER")
+ARGS=()
+for s in supported_machines_count server_start_time native_machine; do
+    ARGS+=(--redefine-sym "_${s}=_ws_${s}")
+done
+for f in "$W/rename"/*.o; do "$OBJCOPY" "${ARGS[@]}" "$f"; done
+rm -f "$WS"
+ar rcs "$WS" "$W/rename"/*.o
+echo "   $(ar t "$WS" | wc -l | tr -d ' ') objects"
+
+cat > "$W/main.c" <<'EOF'
+#include <stdio.h>
+extern void __wine_main(int argc, char *argv[]);
+/* Stubbed in the link probe, so absent from its undefined-symbol list. */
+void gnutls_perror(int rc) { (void)rc; }
+int main(int argc, char *argv[]) {
+    printf("madeira-macos: engine linked, __wine_main=%p\n", (void *)&__wine_main);
+    return 0;
+}
+EOF
+
+[ -f "$B/macos-stubs.c" ] || python3 "$ROOT/tools/local/make-macos-stubs.py" "$B/macos-stubs.c"
+
+echo "== linking"
+xcrun --sdk macosx clang -arch arm64 -mmacosx-version-min=14.0 -O1 \
+    -o "$W/madeira-macos" "$W/main.c" "$B/macos-stubs.c" \
+    "$NTDLL" "$WS" "$WIN32U" "$FREETYPE" \
+    -framework CoreFoundation -framework AudioToolbox -framework Security \
+    -framework IOKit -framework CoreAudio -framework CoreMIDI \
+    -framework DiskArbitration -framework CoreServices \
+    -framework SystemConfiguration -framework Carbon \
+    -framework ApplicationServices -framework Metal -framework QuartzCore \
+    -framework AppKit -framework CoreMedia -framework VideoToolbox \
+    -framework AVFoundation -framework CoreVideo -framework OpenGL \
+    -lobjc -lz -lbz2 -liconv -lsqlite3 2>&1 | head -20
+
+if [ -x "$W/madeira-macos" ]; then
+    file "$W/madeira-macos" | cut -c1-100
+    echo "== run"
+    "$W/madeira-macos"
+else
+    echo "LINK FAILED"; exit 1
+fi

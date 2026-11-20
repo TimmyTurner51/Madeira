@@ -187,3 +187,58 @@ Reproduce with `tools/local/macos-link-probe.sh` (`--verbose` for the full symbo
 list). It deliberately separates the two failure classes: only undefined symbols are
 acceptable as "dependency work", and a relocation / architecture-mismatch / duplicate
 symbol error is reported as structural, because that would mean real porting.
+
+## 2026-11-19 (it runs) — the engine executes its init on macOS
+
+Linking was only half the question. Calling `__wine_main` with
+`{"wine","cmd","/c","echo",...}` in a scratch prefix actually gets into the engine.
+Reproduce with `tools/local/build-macos-engine.sh`, which links the binary.
+
+What the run proves, from its own log lines:
+
+```
+ml989: running image .../trial base=0x102720000 pid=29211 LC_UUID=...
+[va-limit]  ml1310 probed top=0x7ffffe000000 (64 KB steps) walk=0x800000000000
+[va-profile] ml749 post-limit host_addr_space_limit=0x800000000000
+[va-profile] ml749 post-limit fixed 16KB @ 0x880000000 -> refused (kr=3)
+...
+[layerkit-range] rev=ml898 128 x 256MB tag-51 chunks; span 0x108090000..0x77ae400000
+[cage] holdback reserved 0x7200000000+0x1ffff0000 rev=ml433
+```
+
+That is Madeira's **whole iOS address-space reservation running on macOS**: the
+`ml1310` top-of-space probe, the 64 KB-step walk, the FEX-preferred-region test, the
+LayerKit 256 MB chunk census and the `0x7200000000` cage holdback. This was the part
+most expected to be iOS-only, and it is not — it is plain `mach_vm` arithmetic.
+
+### Two things the run taught that the build never could
+
+1. **`fatal_error` must not return.** Wine declares it `DECLSPEC_NORETURN`. A stub
+   returning 0 converted a fatal init failure into `exit 0`, which reads as success.
+   The first trial "passed" only because the NLS files were missing and the failure
+   was swallowed. The stub generator now prints and `_Exit`s, which is how the NLS
+   stage became visible at all.
+2. **Supplying `nls/` (symlinked from `app/Madeira/nls`) clears the entire
+   `read_nls_file` stage.** The engine then advances past it and dies with **SIGBUS**
+   (exit 138) right after the cage holdback, with no further log line.
+
+### Where it stops, and a caveat worth recording
+
+The current stop is a SIGBUS in early init just past `[cage] holdback`. SIGBUS from
+this kind of code usually means touching a file mapping beyond its length, but that
+is not established here and should not be assumed.
+
+Also worth flagging rather than smoothing over: the FEX-preferred region
+`0x7c00000000` came back **MAPPABLE (kr=0)** in one run and **refused (kr=3)** in the
+next, on the same binary. So that probe is ASLR-sensitive on macOS, and any code that
+assumes it succeeds will be intermittent rather than reliably broken. That is a real
+difference from iOS and needs handling.
+
+### Honest status
+
+* Links: **yes** (3 dependency rebuilds and a driver layer outstanding, all
+  enumerated).
+* Starts and runs its platform init: **yes**.
+* Runs a guest, or FEX: **no**. gnutls/ffmpeg/dxmt and every `winios_*` driver entry
+  are stubs, so anything reaching networking, media, rendering or windowing stops
+  there by construction. The SIGBUS is upstream of all of that.
