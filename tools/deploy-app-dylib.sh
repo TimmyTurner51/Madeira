@@ -74,6 +74,37 @@ echo "==> backing up the installed payload to $dir"
 iosdev app-get "$BUNDLE_REMOTE/Madeira.debug.dylib" "$dir/Madeira.debug.dylib"
 iosdev app-get "$BUNDLE_REMOTE/Info.plist" "$dir/Info.plist"
 
+if [ "${MADEIRA_ALLOW_DYLIB_SWAP:-}" != "1" ]; then
+    cat >&2 <<'EOF'
+REFUSING: a dylib swap does not work on this install and will break the launch.
+
+LiveContainer re-signs the app at install, nested code included, so the installed
+Madeira.debug.dylib carries LiveContainer's own signature:
+
+    Identifier     = com.kdt.livecontainer.4CDWTGR84Z
+    TeamIdentifier = 4CDWTGR84Z
+
+Overwriting that file destroys the signature, and nothing the Mac can produce is
+accepted in its place. Measured on 2026-11-19, all three refused by StikDebug:
+
+    unsigned (raw build product)  -> "missing code signature in <EA90142C-...>"
+    codesign -f -s - (ad-hoc)     -> "code signature invalid in <EA90142C-...>"
+    ldid -S (ad-hoc)              -> "code signature invalid in <EA90142C-...>"
+
+ldid cannot override Identifier/TeamIdentifier: both derive from LiveContainer's
+provisioning profile. CS_DEBUGGED does not rescue it either (the app reports
+cs-debugged=1 and the unsigned copy is still refused).
+
+Use instead (same effect, keeps the signature, replaces in place):
+
+    tools/local/dev-install-ipa.sh --from-app     # current build product, ~1 min
+    tools/build/package-ipa.sh && tools/local/dev-install-ipa.sh   # verified IPA
+
+Set MADEIRA_ALLOW_DYLIB_SWAP=1 only to reproduce the failure on purpose.
+EOF
+    exit 1
+fi
+
 old_ver="$(plutil -extract CFBundleVersion raw "$dir/Info.plist" 2>/dev/null || echo '?')"
 new_ver="$(plutil -extract CFBundleVersion raw "$PLIST" 2>/dev/null || echo '?')"
 echo "    installed: build $old_ver ($(stat -f %z "$dir/Madeira.debug.dylib") bytes)"

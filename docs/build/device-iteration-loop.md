@@ -15,9 +15,13 @@ this wrong wastes a whole cycle, because a `.wcp` silently carries no unix code.
 | `wine/dlls/**` (any PE: `ntdll`, `kernel32`, `kernelbase`, `win32u`, `d3d9`, `dxgi`…) | `tools/wcp/push-wine-to-device.sh` | no |
 | FEX (`libarm64ecfex.dll`, `libwow64fex.dll`) | `tools/wcp/push-fex-to-device.sh` | no |
 | A dylib a component publishes (Mesa/MoltenVK, MetalIRConverter) | `tools/wcp/make-library-wcp.sh` + `Kind.library` | no |
-| `build/ntdll-unix/**` (`signal_arm64_ios.c`, `virtual_ios.c`, `server_ios.c`, `loader_ios.c`) | `tools/deploy-app-dylib.sh` | **no** — swaps `Madeira.debug.dylib` in place |
-| `app/**` Swift/ObjC | `tools/deploy-app-dylib.sh` | no |
-| `Info.plist`, bundle layout, entitlements, new files in the bundle | `tools/build-ipa.sh` | yes |
+| `build/ntdll-unix/**` (`signal_arm64_ios.c`, `virtual_ios.c`, `server_ios.c`, `loader_ios.c`) | `tools/local/dev-install-ipa.sh` | **yes**, replacing in place |
+| `app/**` Swift/ObjC | `tools/local/dev-install-ipa.sh` | yes, replacing in place |
+| `Info.plist`, bundle layout, entitlements, new files in the bundle | `tools/local/dev-install-ipa.sh` | yes |
+
+**A dylib swap is no longer a channel.** `tools/deploy-app-dylib.sh` used to copy
+`Madeira.debug.dylib` into the installed bundle, and that is now guaranteed to break
+the launch. See "Why a dylib swap cannot work" below before reaching for it.
 
 Rule of thumb, quoted from `push-wine-to-device.sh`: *if the crash names a `.dll` and
 the fix is in `wine/dlls/<lib>`, it belongs in a component; if it names a pool address
@@ -54,28 +58,68 @@ copy back over yours the moment a component is toggled in the UI.
 
 ## Channel B — a unix/linked-in change
 
+Build, then reinstall an IPA that replaces the existing install in place. There is no
+dylib-swap shortcut any more; the launch will fail if you try one.
+
 ```sh
-xcodebuild -project app/Madeira.xcodeproj -scheme Madeira -configuration Debug \
-           -destination 'id=FF8A07FC-C3F5-5B9F-9EA6-B2CB521E6B25' build
-tools/deploy-app-dylib.sh          # swaps Madeira.debug.dylib
-tools/deploy-app-dylib.sh --restore  # puts the newest backup back
+tools/build/package-ipa.sh                       # xcodebuild + bundle verify + zip
+tools/local/dev-install-ipa.sh --push dist/Madeira.ipa
+tools/local/dev-run-madeira.sh                   # launches the verified Madeira row
+
+# faster: ship the already-built product without re-running xcodebuild + verify
+# (bundled *-windows DLLs are whatever that build carried, so a PE change still
+#  needs tools/build/package-ipa.sh)
+tools/local/dev-install-ipa.sh --from-app
 ```
 
-LiveContainer launches the guest with a debugger attached (`cs-debugged=1`,
-`get-task-allow=1`), which is why an ad-hoc-signed replacement loads. A Debug build
-keeps nearly all code in `Madeira.debug.dylib` (94.9 MB); the `Madeira` executable is
-a 91 KB stub. This deliberately does **not** touch any `*-windows/*.dll`, so a unix
-question is never confounded by PE drift.
+Both installs replace the existing bundle **in place**. LiveContainer is asked to
+replace via the existing-application row on its duplicate prompt, so the container
+(prefix, `drive_c`, installed games) survives. Choosing "Install as new" instead
+creates a second container and the game suddenly looks uninstalled.
 
-## Channel C — a new IPA (last resort)
+### Why a dylib swap cannot work
 
-`tools/build-ipa.sh` produces the IPA; installing it into LiveContainer is the one
-step with no command-line path. Push the file to
-`/var/mobile/Media` with `iosdev push`, then drive LiveContainer's install UI with
-`iosdev see` + `iosdev tap-text`. Expect several taps and a confirmation.
+LiveContainer re-signs the app at install, nested code included. The installed
+`Madeira.debug.dylib` therefore carries LiveContainer's own signature:
 
-Prefer A or B: a reinstall replaces **every** PE DLL in the bundle at once, which makes
-a one-line change impossible to isolate.
+```
+Identifier     = com.kdt.livecontainer.4CDWTGR84Z
+TeamIdentifier = 4CDWTGR84Z
+```
+
+Copying a dylib over it with `iosdev app-put` destroys that signature, and nothing the
+Mac can produce is accepted in its place. All three were measured on 2026-11-19:
+
+| replacement | StikDebug's launch result |
+|---|---|
+| unsigned (raw build product) | `missing code signature in <EA90142C-...>` |
+| `codesign -f -s -` (ad-hoc) | `code signature invalid in <EA90142C-...>` |
+| `ldid -S` (ad-hoc) | `code signature invalid in <EA90142C-...>` |
+
+`ldid` cannot help because `Identifier` and `TeamIdentifier` both derive from
+LiveContainer's provisioning profile, and no flag overrides them (`identifier` and
+`application-identifier` in an entitlements plist are ignored).
+
+Note the `CS_DEBUGGED` flag does **not** rescue this. A running Madeira reports
+`CS_DEBUGGED flag: SET (flags=0x32003005)`, and dlopen still refused the unsigned copy.
+So the debugger exemption is not a substitute for a valid signature here.
+
+Corollary for diagnosis: a `(no such file)` line in StikDebug's error is noise — Dyld
+lists every search path after the first real failure. Read the
+`missing code signature` / `code signature invalid` phrase and ignore the rest.
+
+## Channel C — a new IPA
+
+Same mechanism as Channel B; that is the point. `tools/local/dev-install-ipa.sh`
+drives LiveContainer's import UI. Two picker quirks cost real time and are handled:
+
+* Tapping a file's **label** does nothing. The file opens only by tapping its
+  **icon**, which sits about 94 px above the label.
+* The 215 MB unzip blocks for a while before the duplicate prompt appears, so the
+  prompt must be waited for rather than probed once.
+
+Prefer A when the change is a PE; a reinstall replaces **every** bundled PE at once,
+which makes a one-line change impossible to isolate.
 
 ## Launching and reading back
 
@@ -111,6 +155,16 @@ A running Madeira also reports `0.0%` CPU in `iosdev ps` when it is merely idle;
 `[bg-run]` and `[xp]` lines in the log are the reliable liveness signal.
 
 ## What is on the device as of 2026-11-19
+
+Installed: **build 37**, installed through `tools/local/dev-install-ipa.sh` (replaced
+in place, single container, dylib carrying LiveContainer's signature). A successful
+boot logs `[build] v0.2.0 (37)` and
+`[device] signing: cs-flags=0x32003005 get-task-allow=1 cs-debugged=1
+debugger-attached=1 profile=none`.
+
+Dylib-swap backups from before this channel was retired are under
+`.device-backup/`. They are only useful with `--restore` run together with a
+following IPA reinstall, because restoring one also strips the signature.
 
 ```
 kind   name                        enabled  environment
