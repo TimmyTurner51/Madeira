@@ -19,16 +19,32 @@ if [ ! -f "$SRC/CMakeLists.txt" ]; then
 fi
 
 
-cmake -S "$SRC" -B "$BUILD_DIR/build" -G "Unix Makefiles" \
-  -DCMAKE_SYSTEM_NAME=iOS \
+# Target SDK. The default is the iPhone, which is what ships. MADEIRA_SDK=macosx
+# builds freetype for the macOS arm64 host so build/win32u-unix/build.sh can be
+# built for macOS too; merging an iOS-platform archive into a macOS one would
+# produce a library that cannot link (Mach-O records the platform per object).
+# The macOS result goes to build-macos/ and the iOS build/ is left untouched.
+SDK_NAME="${MADEIRA_SDK:-iphoneos}"
+if [ "$SDK_NAME" = "macosx" ]; then
+    SYS_NAME=Darwin
+    DEPLOY=14.0
+    OUT_DIR="$BUILD_DIR/build-macos"
+else
+    SYS_NAME=iOS
+    DEPLOY=17.0
+    OUT_DIR="$BUILD_DIR/build"
+fi
+
+cmake -S "$SRC" -B "$OUT_DIR" -G "Unix Makefiles" \
+  -DCMAKE_SYSTEM_NAME="$SYS_NAME" \
   -DCMAKE_OSX_ARCHITECTURES=arm64 \
-  -DCMAKE_OSX_DEPLOYMENT_TARGET=17.0 \
-  -DCMAKE_OSX_SYSROOT="$(xcrun --sdk iphoneos --show-sdk-path)" \
+  -DCMAKE_OSX_DEPLOYMENT_TARGET="$DEPLOY" \
+  -DCMAKE_OSX_SYSROOT="$(xcrun --sdk "$SDK_NAME" --show-sdk-path)" \
   -DCMAKE_BUILD_TYPE=Release \
   -DBUILD_SHARED_LIBS=OFF \
   -DFT_DISABLE_ZLIB=ON -DFT_DISABLE_BZIP2=ON -DFT_DISABLE_PNG=ON \
   -DFT_DISABLE_HARFBUZZ=ON -DFT_DISABLE_BROTLI=ON \
   -DCMAKE_C_FLAGS="-fno-stack-protector"
 
-cmake --build "$BUILD_DIR/build" -j8
-echo "Done: $BUILD_DIR/build/libfreetype.a"
+cmake --build "$OUT_DIR" -j8
+echo "Done: $OUT_DIR/libfreetype.a"

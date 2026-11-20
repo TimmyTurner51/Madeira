@@ -5,8 +5,33 @@ BUILD_DIR="$(cd "$(dirname "$0")" && pwd)"
 REPO_ROOT="$(cd "$BUILD_DIR/../.." && pwd)"
 WINE_SRC="$REPO_ROOT/wine"
 WINE_BUILD="$WINE_SRC/build-macos"
-SDK=$(xcrun --sdk iphoneos --show-sdk-path)
+# Target SDK. The default is the iPhone, which is what ships. MADEIRA_SDK=macosx
+# builds the same sources for the macOS arm64 host, so the ARM64EC + FEX stack
+# can be iterated locally instead of through CrossOver's x86_64/Rosetta Wine.
+# On that target the artifacts are written beside the iOS ones and the app's
+# libraries are deliberately left untouched.
+SDK_NAME="${MADEIRA_SDK:-iphoneos}"
+if [ "$SDK_NAME" = "macosx" ]; then
+    TARGET_MIN="-mmacosx-version-min=14.0"
+    # host_page_size is a real Mach function declared by the macOS SDK (the iOS
+    # SDK does not declare it); this code uses the same name for its own value,
+    # so on macOS it has to resolve to a different symbol.
+    TARGET_EXTRA="-Dhost_page_size=madeira_host_page_size"
+    OUT_SUFFIX="-macos"
+else
+    TARGET_MIN="-miphoneos-version-min=17.0"
+    TARGET_EXTRA=""
+    OUT_SUFFIX=""
+fi
+SDK=$(xcrun --sdk "$SDK_NAME" --show-sdk-path)
 OBJ_DIR="$BUILD_DIR/obj"
+# Keep macOS objects away from the iOS ones. wineserver reuses an existing
+# .o instead of recompiling, so a shared directory quietly packed 23 stale
+# iphoneos objects into the first macOS archive -- a library that cannot link.
+if [ -n "${OUT_SUFFIX:-}" ]; then
+    OBJ_DIR="$BUILD_DIR/obj-macos"
+    mkdir -p "$OBJ_DIR"
+fi
 APP_LIB="$REPO_ROOT/app/Madeira/libntdll_unix.a"
 
 mkdir -p "$OBJ_DIR"
@@ -21,8 +46,8 @@ fi
 # Keep SDK versions without this member buildable; it is not a runtime requirement.
 RUSAGE_PAGE_WAIT_FLAGS=()
 if printf '#include <sys/resource.h>\nvoid probe(struct rusage_info_v6 *r) { (void)r->ri_page_wait_time_mach; }\n' | \
-    xcrun -sdk iphoneos clang -arch arm64 -isysroot "$SDK" \
-        -miphoneos-version-min=17.0 -x c -fsyntax-only - >/dev/null 2>&1; then
+    xcrun -sdk "$SDK_NAME" clang -arch arm64 -isysroot "$SDK" \
+        $TARGET_MIN $TARGET_EXTRA -x c -fsyntax-only - >/dev/null 2>&1; then
     RUSAGE_PAGE_WAIT_FLAGS=(-DMADEIRA_HAVE_RUSAGE_PAGE_WAIT_TIME_MACH=1)
 
 fi
@@ -37,8 +62,8 @@ compile_one() {
     shift 2   # anything after src and name: extra flags for this file only
     echo -n "  $name... "
 
-    if xcrun -sdk iphoneos clang \
-        -arch arm64 -isysroot "$SDK" -miphoneos-version-min=17.0 \
+    if xcrun -sdk "$SDK_NAME" clang \
+        -arch arm64 -isysroot "$SDK" $TARGET_MIN $TARGET_EXTRA \
         -O2 -fPIC -fvisibility=hidden -fno-stack-protector -fno-strict-aliasing \
         "${VULKAN_FLAGS[@]}" \
         -Wno-implicit-function-declaration -Wno-int-conversion \
@@ -78,8 +103,8 @@ compile_unixlib() {
     local src=$1 name=$2 prefix=$3
     shift 3
     echo -n "  $name... "
-    if xcrun -sdk iphoneos clang \
-        -arch arm64 -isysroot "$SDK" -miphoneos-version-min=17.0 \
+    if xcrun -sdk "$SDK_NAME" clang \
+        -arch arm64 -isysroot "$SDK" $TARGET_MIN $TARGET_EXTRA \
         -O2 -fPIC -fvisibility=hidden -fno-stack-protector -fno-strict-aliasing \
         "${VULKAN_FLAGS[@]}" \
         -Wno-implicit-function-declaration -Wno-int-conversion \
@@ -221,8 +246,8 @@ compile_unixlib "$BUILD_DIR/winegstreamer_unixlib_ios.c" "winegstreamer_unixlib"
 # VideoToolbox, CoreMedia, CoreVideo, AudioToolbox and CoreFoundation
 # (app/Madeira.xcodeproj, Frameworks phase) next to the FFmpeg archives.
 echo -n "  wg_parser_apple_ios... "
-if xcrun -sdk iphoneos clang \
-    -arch arm64 -isysroot "$SDK" -miphoneos-version-min=17.0 \
+if xcrun -sdk "$SDK_NAME" clang \
+    -arch arm64 -isysroot "$SDK" $TARGET_MIN $TARGET_EXTRA \
     -O2 -fPIC -fvisibility=hidden -fno-stack-protector -fno-strict-aliasing -Wall -Werror=implicit-function-declaration \
     -c "$BUILD_DIR/wg_parser_apple_ios.c" -o "$OBJ_DIR/wg_parser_apple_ios.o" 2>"$OBJ_DIR/wg_parser_apple_ios.err"; then
     echo "OK"
@@ -309,6 +334,11 @@ ar rcs "$OBJ_DIR/libntdll_unix.a" \
     "$OBJ_DIR/tape.o" "$OBJ_DIR/thread.o" "$OBJ_DIR/virtual.o"
 
 echo "Copying to app..."
-cp "$OBJ_DIR/libntdll_unix.a" "$APP_LIB"
+if [ -n "$OUT_SUFFIX" ]; then
+    cp "$OBJ_DIR/libntdll_unix.a" "$OBJ_DIR/libntdll_unix${OUT_SUFFIX}.a"
+    echo "macOS build: wrote $OBJ_DIR/libntdll_unix${OUT_SUFFIX}.a (app untouched)"
+else
+    cp "$OBJ_DIR/libntdll_unix.a" "$APP_LIB"
+fi
 echo "libntdll_unix.a: $(wc -c < "$APP_LIB" | tr -d ' ') bytes"
 echo "Done!"

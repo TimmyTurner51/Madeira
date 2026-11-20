@@ -900,7 +900,15 @@ static int ios_dev_create_locked(const struct ios_stream *s)
     ios_audio_gain_init();   /* MADEIRA_AUDIO_GAIN: read once, when the first endpoint is made */
 
     desc.componentType = kAudioUnitType_Output;
+#if defined(__IPHONE_OS_VERSION_MIN_REQUIRED)
     desc.componentSubType = kAudioUnitSubType_RemoteIO;
+#else
+    /* macOS host build of this same shim (MADEIRA_SDK=macosx, for iterating the
+     * ARM64EC + FEX stack locally). RemoteIO does not exist on macOS; the
+     * default output unit is the nearest equivalent endpoint. iOS is untouched,
+     * since __IPHONE_OS_VERSION_MIN_REQUIRED is only defined for that target. */
+    desc.componentSubType = kAudioUnitSubType_DefaultOutput;
+#endif
     desc.componentManufacturer = kAudioUnitManufacturer_Apple;
     comp = AudioComponentFindNext(NULL, &desc);
     if (!comp) {

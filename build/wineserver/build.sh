@@ -4,16 +4,41 @@ set -e
 BUILD_DIR="$(cd "$(dirname "$0")" && pwd)"
 REPO_ROOT="$(cd "$BUILD_DIR/../.." && pwd)"
 WINE_SRC="$REPO_ROOT/wine"
-SDK=$(xcrun --sdk iphoneos --show-sdk-path)
+# Target SDK. The default is the iPhone, which is what ships. MADEIRA_SDK=macosx
+# builds the same sources for the macOS arm64 host, so the ARM64EC + FEX stack
+# can be iterated locally instead of through CrossOver's x86_64/Rosetta Wine.
+# On that target the artifacts are written beside the iOS ones and the app's
+# libraries are deliberately left untouched.
+SDK_NAME="${MADEIRA_SDK:-iphoneos}"
+if [ "$SDK_NAME" = "macosx" ]; then
+    TARGET_MIN="-mmacosx-version-min=14.0"
+    # host_page_size is a real Mach function declared by the macOS SDK (the iOS
+    # SDK does not declare it); this code uses the same name for its own value,
+    # so on macOS it has to resolve to a different symbol.
+    TARGET_EXTRA="-Dhost_page_size=madeira_host_page_size"
+    OUT_SUFFIX="-macos"
+else
+    TARGET_MIN="-miphoneos-version-min=17.0"
+    TARGET_EXTRA=""
+    OUT_SUFFIX=""
+fi
+SDK=$(xcrun --sdk "$SDK_NAME" --show-sdk-path)
 APP_LIB="$REPO_ROOT/app/Madeira/libwineserver.a"
 SHIMS_DIR="$REPO_ROOT/build/ntdll-unix/shims"
 
 # Object files and library go in build dir
 OBJ_DIR="$BUILD_DIR/obj"
+# Keep macOS objects away from the iOS ones. wineserver reuses an existing
+# .o instead of recompiling, so a shared directory quietly packed 23 stale
+# iphoneos objects into the first macOS archive -- a library that cannot link.
+if [ -n "${OUT_SUFFIX:-}" ]; then
+    OBJ_DIR="$BUILD_DIR/obj-macos"
+    mkdir -p "$OBJ_DIR"
+fi
 mkdir -p "$OBJ_DIR"
 
 CC_FLAGS=(
-    -arch arm64 -isysroot "$SDK" -miphoneos-version-min=17.0 -O2
+    -arch arm64 -isysroot "$SDK" $TARGET_MIN $TARGET_EXTRA -O2
     -I"$WINE_SRC/include" -I"$WINE_SRC/include/wine"
     -I"$WINE_SRC/build-macos/include"
     -I"$BUILD_DIR" -I"$WINE_SRC/server"
@@ -39,7 +64,7 @@ compile_one() {
     local src=$1
     local name=$2
     echo -n "  $name... "
-    if xcrun -sdk iphoneos clang "${CC_FLAGS[@]}" -c "$src" -o "$OBJ_DIR/$name.o" 2>"$OBJ_DIR/err-$name.txt"; then
+    if xcrun -sdk "$SDK_NAME" clang "${CC_FLAGS[@]}" -c "$src" -o "$OBJ_DIR/$name.o" 2>"$OBJ_DIR/err-$name.txt"; then
         echo "OK"
     else
         echo "FAILED (see $OBJ_DIR/err-$name.txt)"
@@ -109,7 +134,11 @@ PATCHED_FILES=(
 # A clean checkout has no base archive. Compile the unchanged server sources
 # with the same iOS flags; the replacements below supply the patched sources.
 if [ ! -f "$OBJ_DIR/libwineserver.a" ]; then
-    if [ -f "$APP_LIB" ]; then
+    # A macOS build must NOT start from app/Madeira/libwineserver.a: that archive
+    # is the iOS one, and every object this script does not replace would stay
+    # iphoneos-platform, producing a library that cannot link. Fall through to the
+    # from-source base build instead (it compiles all uncustomised server files).
+    if [ -z "${OUT_SUFFIX:-}" ] && [ -f "$APP_LIB" ]; then
         cp "$APP_LIB" "$OBJ_DIR/libwineserver.a"
     else
         [ "${1:-all}" = all ] || { echo "ERROR: build all sources first (run without arguments)"; exit 1; }
@@ -133,9 +162,9 @@ fi
 echo "=== Building kill wrapper (without kill macro) ==="
 echo -n "  wineserver_ios_kill... "
 # Compile WITHOUT -include wineserver_ios_kill.h to avoid recursive macro
-KILL_FLAGS=(-arch arm64 -isysroot "$SDK" -miphoneos-version-min=17.0 -O2
+KILL_FLAGS=(-arch arm64 -isysroot "$SDK" $TARGET_MIN $TARGET_EXTRA -O2
     -I"$BUILD_DIR" -DWINE_IOS=1 -Wno-implicit-function-declaration)
-if xcrun -sdk iphoneos clang "${KILL_FLAGS[@]}" -c "$BUILD_DIR/wineserver_ios_kill.c" -o "$OBJ_DIR/wineserver_ios_kill.o" 2>"$OBJ_DIR/err-kill.txt"; then
+if xcrun -sdk "$SDK_NAME" clang "${KILL_FLAGS[@]}" -c "$BUILD_DIR/wineserver_ios_kill.c" -o "$OBJ_DIR/wineserver_ios_kill.o" 2>"$OBJ_DIR/err-kill.txt"; then
     echo "OK"
 else
     echo "FAILED"; cat "$OBJ_DIR/err-kill.txt"; exit 1
@@ -269,5 +298,10 @@ rm -rf "$TMP_RENAME_DIR"
 echo "  symbol rename + repack OK"
 
 echo "Copying to app..."
-cp "$OBJ_DIR/libwineserver.a" "$APP_LIB"
+if [ -n "$OUT_SUFFIX" ]; then
+    cp "$OBJ_DIR/libwineserver.a" "$OBJ_DIR/libwineserver${OUT_SUFFIX}.a"
+    echo "macOS build: wrote $OBJ_DIR/libwineserver${OUT_SUFFIX}.a (app untouched)"
+else
+    cp "$OBJ_DIR/libwineserver.a" "$APP_LIB"
+fi
 echo "Done! libwineserver.a: $(wc -c < "$APP_LIB" | tr -d ' ') bytes"

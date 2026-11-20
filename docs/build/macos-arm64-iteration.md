@@ -90,3 +90,48 @@ carries all of the platform-specific work from this investigation.
 Do not start at step 4. The value of this route is that it would make the *device*
 stack iterable locally; a boot result obtained by a different mechanism would be worse
 than useless, because it would look like progress and transfer to nothing.
+
+## 2026-11-19 (later) — the unix side now builds for macOS, measured
+
+`MADEIRA_SDK=macosx` was added to the three hand-rolled unix builds plus freetype.
+The default is unchanged (`iphoneos`), and every macOS artifact is written under a
+separate name and `obj-macos/`, because `app/Madeira/lib*.a` are the iOS libraries the
+app links and must not be replaced.
+
+```
+libntdll_unix-macos.a    41 objects, 41 platform MACOS, 0 IOS   5.2 MB
+libwineserver-macos.a    50 objects, 50 platform MACOS, 0 IOS   1.4 MB
+libwin32u_unix-macos.a   89 objects, 89 platform MACOS, 0 IOS  16.7 MB
+```
+
+(`vtool -show-build` per object, extracted from each archive; `virtual.o` reports
+`platform MACOS, minos 14.0`. The iOS artifacts still carry their `Nov 15`/`Nov 19`
+timestamps, i.e. untouched.)
+
+### The four real obstacles, all now fixed in-tree
+
+1. **`host_page_size` is a macOS Mach function.** The iOS SDK does not declare it and
+   the macOS SDK does, so this code's own symbol of that name collided. Handled with
+   `-Dhost_page_size=madeira_host_page_size` on the macOS target only.
+2. **`kAudioUnitSubType_RemoteIO` does not exist on macOS.** `audio_null_ios.c` now
+   selects `kAudioUnitSubType_DefaultOutput` when `__IPHONE_OS_VERSION_MIN_REQUIRED`
+   is undefined, so the iOS path is untouched.
+3. **freetype was only built for iOS.** Merging an iOS archive into a macOS one
+   produces a library that cannot link, because Mach-O records the platform per
+   object — the first macOS `win32u` build did exactly that. `build/freetype-ios`
+   gained the same knob and writes `build-macos/`.
+4. **`wineserver` extends a prebuilt base archive.** With no archive of its own it
+   copied `app/Madeira/libwineserver.a` — the iOS one — and only replaced the patched
+   files, leaving 23 iphoneos objects inside a "macOS" library. macOS builds now fall
+   through to the from-source base build instead. Separately, macOS builds use
+   `obj-macos/` because `wineserver` reuses existing `.o` files and a shared directory
+   silently mixed the two platforms.
+
+### What this does and does not prove
+
+Proven: the platform-specific half of the stack compiles as macOS arm64 Mach-O, with
+no iOS objects and no changes to the shipping build.
+
+Not proven: anything about runtime. The ARM64EC PE ↔ unix-lib boundary, the JIT under
+a real launch, and dxmt still have to be exercised. Next milestone is a launcher that
+runs a trivial x86-64 guest; the game is not the next step.

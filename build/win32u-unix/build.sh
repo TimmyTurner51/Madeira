@@ -13,8 +13,33 @@ REPO_ROOT="$(cd "$BUILD_DIR/../.." && pwd)"
 WINE_SRC="$REPO_ROOT/wine"
 WINE_BUILD="$WINE_SRC/build-macos"
 NTDLL_SHIMS="$REPO_ROOT/build/ntdll-unix/shims"
-SDK=$(xcrun --sdk iphoneos --show-sdk-path)
+# Target SDK. The default is the iPhone, which is what ships. MADEIRA_SDK=macosx
+# builds the same sources for the macOS arm64 host, so the ARM64EC + FEX stack
+# can be iterated locally instead of through CrossOver's x86_64/Rosetta Wine.
+# On that target the artifacts are written beside the iOS ones and the app's
+# libraries are deliberately left untouched.
+SDK_NAME="${MADEIRA_SDK:-iphoneos}"
+if [ "$SDK_NAME" = "macosx" ]; then
+    TARGET_MIN="-mmacosx-version-min=14.0"
+    # host_page_size is a real Mach function declared by the macOS SDK (the iOS
+    # SDK does not declare it); this code uses the same name for its own value,
+    # so on macOS it has to resolve to a different symbol.
+    TARGET_EXTRA="-Dhost_page_size=madeira_host_page_size"
+    OUT_SUFFIX="-macos"
+else
+    TARGET_MIN="-miphoneos-version-min=17.0"
+    TARGET_EXTRA=""
+    OUT_SUFFIX=""
+fi
+SDK=$(xcrun --sdk "$SDK_NAME" --show-sdk-path)
 OBJ_DIR="$BUILD_DIR/obj"
+# Keep macOS objects away from the iOS ones. wineserver reuses an existing
+# .o instead of recompiling, so a shared directory quietly packed 23 stale
+# iphoneos objects into the first macOS archive -- a library that cannot link.
+if [ -n "${OUT_SUFFIX:-}" ]; then
+    OBJ_DIR="$BUILD_DIR/obj-macos"
+    mkdir -p "$OBJ_DIR"
+fi
 APP_LIB="$REPO_ROOT/app/Madeira/libwin32u_unix.a"
 
 mkdir -p "$OBJ_DIR"
@@ -30,6 +55,14 @@ FAILED=0
 FAILED_FILES=""
 
 FREETYPE_DIR="$REPO_ROOT/build/freetype-ios"
+# A macOS build must merge the macOS freetype: Mach-O records the platform per
+# object, so mixing an iOS archive into a macOS one yields a library that cannot
+# link (this is exactly what happened on the first macOS win32u build).
+if [ -n "$OUT_SUFFIX" ]; then
+    FREETYPE_BUILD="$FREETYPE_DIR/build-macos"
+else
+    FREETYPE_BUILD="$FREETYPE_DIR/build"
+fi
 
 compile_one() {
     local src=$1
@@ -37,8 +70,8 @@ compile_one() {
     shift 2
     echo -n "  $name... "
 
-    if xcrun -sdk iphoneos clang \
-        -arch arm64 -isysroot "$SDK" -miphoneos-version-min=17.0 \
+    if xcrun -sdk "$SDK_NAME" clang \
+        -arch arm64 -isysroot "$SDK" $TARGET_MIN $TARGET_EXTRA \
         -O2 -fPIC -fvisibility=hidden -fno-stack-protector -fno-strict-aliasing \
         "${VULKAN_FLAGS[@]}" \
         -Wno-implicit-function-declaration -Wno-int-conversion \
@@ -137,7 +170,7 @@ for src in $WINE_SRC/dlls/win32u/*.c $WINE_SRC/dlls/win32u/dibdrv/*.c; do
             # re-defines HAVE_FT2BUILD_H itself; config_ios.h's #undefs win
             # for every other TU.
             compile_one "$BUILD_DIR/freetype_ios.c" "freetype" \
-                -I"$FREETYPE_DIR/build/include" \
+                -I"$FREETYPE_BUILD/include" \
                 -I"$REPO_ROOT/research/freetype/include"
             continue
             ;;
@@ -167,15 +200,20 @@ echo "=== Building libwin32u_unix.a ==="
 ar rcs "$OBJ_DIR/libwin32u_unix.a" "$OBJ_DIR"/*.o
 
 # Merge the static freetype so the app link needs no project changes.
-if [ -f "$FREETYPE_DIR/build/libfreetype.a" ]; then
+if [ -f "$FREETYPE_BUILD/libfreetype.a" ]; then
     libtool -static -o "$OBJ_DIR/libwin32u_unix.a" \
-        "$OBJ_DIR/libwin32u_unix.a" "$FREETYPE_DIR/build/libfreetype.a" 2>/dev/null
+        "$OBJ_DIR/libwin32u_unix.a" "$FREETYPE_BUILD/libfreetype.a" 2>/dev/null
     echo "merged libfreetype.a"
 else
     echo "WARNING: no libfreetype.a — fonts will be disabled"
 fi
 
 echo "Copying to app..."
-cp "$OBJ_DIR/libwin32u_unix.a" "$APP_LIB"
+if [ -n "$OUT_SUFFIX" ]; then
+    cp "$OBJ_DIR/libwin32u_unix.a" "$OBJ_DIR/libwin32u_unix${OUT_SUFFIX}.a"
+    echo "macOS build: wrote $OBJ_DIR/libwin32u_unix${OUT_SUFFIX}.a (app untouched)"
+else
+    cp "$OBJ_DIR/libwin32u_unix.a" "$APP_LIB"
+fi
 echo "libwin32u_unix.a: $(wc -c < "$APP_LIB" | tr -d ' ') bytes"
 echo "Done!"
