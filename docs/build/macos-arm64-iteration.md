@@ -242,3 +242,54 @@ difference from iOS and needs handling.
 * Runs a guest, or FEX: **no**. gnutls/ffmpeg/dxmt and every `winios_*` driver entry
   are stubs, so anything reaching networking, media, rendering or windowing stops
   there by construction. The SIGBUS is upstream of all of that.
+
+## 2026-11-19 (client ↔ server) — the in-process wineserver connects on macOS
+
+Running the engine without a server only ever reaches a connect failure, so the
+launcher now starts one the way the app does (`tools/local/macos-launcher.c`):
+`wineserver_main()` on a thread, `wineserver_set_nls_dir()`, `foreground = 1`, wait
+for `wineserver_ready`, then `__wine_main` on the main thread. Run with
+`WINEPREFIX=/tmp/madeira-mac-prefix tools/local/build-macos-engine.sh --run cmd /c echo hi`.
+
+It gets through, in this order:
+
+```
+[va-profile] / [layerkit-range] / [cage]            address space reservation
+[subfloor] ml938 window #0: guest 0x7ffe0000 -> real 0x7038000000
+[teb-tsd] key=264 offset=0x840 verified=1 teb=0x71fffe0000
+[Wine connect] chdir OK, checking socket...
+[Wine connect] CONNECTED to wineserver!
+[Wine connect] fd_socket=23, receiving version fd...
+[Wine init_process] waiting for request_fd from wineserver...
+```
+
+So on macOS: the TEB is allocated and its TLS slot verifies, `KUSER_SHARED_DATA`
+is aliased into the guest window, and the client **connects to the in-process
+wineserver over its unix socket**. That is the Wine server protocol working.
+
+### Where it stops
+
+The client waits for `request_fd` and never receives it. The server is alive and
+looping -- `[srv-doorbell]` reports ~670 passes/s, ~95 full scans/s, 9 poll users --
+but **`0 rung threads/s (0 rung again)`**: it never wakes a waiting thread. So the
+handshake stalls at the first request, not at connect, not at allocation.
+
+That is the frontier, and it is a much narrower question than "does Wine run on
+macOS": whether the server's doorbell rings a waiting thread. The `0 rung` counter
+is the specific signal to chase, and it is likely the same class of problem as the
+`[veh-chain] EMPTY` finding -- a server/client notification path that depends on a
+platform detail rather than on Wine logic.
+
+### Milestone ledger, honestly
+
+| question | answer |
+|---|---|
+| Does the unix side compile for macOS arm64? | yes, all three archives |
+| Does it link? | yes, with 3 dependency rebuilds + driver layer outstanding |
+| Does the engine run its platform init? | yes -- reservation, TEB, TLS, subfloor |
+| Do the client and wineserver talk? | yes, connect + version fd |
+| Does a guest start? | **no** -- stalls waiting for `request_fd`, server never rings |
+| Does FEX / ARM64EC run? | **no** -- not reached yet |
+
+The furthest proven point is the Wine server handshake. Nothing has executed guest
+code on macOS yet, and the `winios_*` driver stubs have still never been called.

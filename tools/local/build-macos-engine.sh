@@ -48,10 +48,19 @@ ar rcs "$WS" "$W/rename"/*.o
 echo "   $(ar t "$WS" | wc -l | tr -d ' ') objects"
 
 cat > "$W/main.c" <<'EOF'
+#include <stdarg.h>
 #include <stdio.h>
+#include <stdlib.h>
 extern void __wine_main(int argc, char *argv[]);
 /* Stubbed in the link probe, so absent from its undefined-symbol list. */
 void gnutls_perror(int rc) { (void)rc; }
+/* Same varargs contract as the launcher's: print, then die. */
+void fatal_error(const char *err, ...)
+{
+    va_list ap; fprintf(stderr, "[fatal_error] ");
+    va_start(ap, err); vfprintf(stderr, err, ap); va_end(ap);
+    fputc('\n', stderr); fflush(stderr); _Exit(1);
+}
 int main(int argc, char *argv[]) {
     printf("madeira-macos: engine linked, __wine_main=%p\n", (void *)&__wine_main);
     return 0;
@@ -60,9 +69,19 @@ EOF
 
 [ -f "$B/macos-stubs.c" ] || python3 "$ROOT/tools/local/make-macos-stubs.py" "$B/macos-stubs.c"
 
+# --run builds the real launcher (starts the in-process wineserver, then enters
+# Wine) instead of the link-only reporter. Without it, nothing is executed.
+if [ "${1:-}" = "--run" ]; then
+    MAIN="$ROOT/tools/local/macos-launcher.c"
+    echo "== linking the launcher (starts wineserver, then __wine_main)"
+else
+    MAIN="$W/main.c"
+    echo "== linking the link-only reporter"
+fi
+
 echo "== linking"
 xcrun --sdk macosx clang -arch arm64 -mmacosx-version-min=14.0 -O1 \
-    -o "$W/madeira-macos" "$W/main.c" "$B/macos-stubs.c" \
+    -o "$W/madeira-macos" "$MAIN" "$B/macos-stubs.c" \
     "$NTDLL" "$WS" "$WIN32U" "$FREETYPE" \
     -framework CoreFoundation -framework AudioToolbox -framework Security \
     -framework IOKit -framework CoreAudio -framework CoreMIDI \
@@ -73,10 +92,21 @@ xcrun --sdk macosx clang -arch arm64 -mmacosx-version-min=14.0 -O1 \
     -framework AVFoundation -framework CoreVideo -framework OpenGL \
     -lobjc -lz -lbz2 -liconv -lsqlite3 2>&1 | head -20
 
-if [ -x "$W/madeira-macos" ]; then
-    file "$W/madeira-macos" | cut -c1-100
+if [ ! -x "$W/madeira-macos" ]; then
+    echo "LINK FAILED"; exit 1
+fi
+file "$W/madeira-macos" | cut -c1-100
+
+if [ "${1:-}" = "--run" ]; then
+    # nls must be reachable: the unix side loads it at runtime.
+    [ -e "$W/nls" ] || ln -sfn "$ROOT/app/Madeira/nls" "$W/nls"
+    export WINEPREFIX="${WINEPREFIX:-/tmp/madeira-mac-prefix}"
+    export MADEIRA_NLS_DIR="$W/nls"
+    mkdir -p "$WINEPREFIX"
+    echo "== launching (WINEPREFIX=$WINEPREFIX)"
+    shift
+    exec "$W/madeira-macos" "$@"
+else
     echo "== run"
     "$W/madeira-macos"
-else
-    echo "LINK FAILED"; exit 1
 fi
