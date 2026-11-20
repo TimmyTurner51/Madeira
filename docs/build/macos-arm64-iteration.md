@@ -135,3 +135,55 @@ no iOS objects and no changes to the shipping build.
 Not proven: anything about runtime. The ARM64EC PE ↔ unix-lib boundary, the JIT under
 a real launch, and dxmt still have to be exercised. Next milestone is a launcher that
 runs a trivial x86-64 guest; the game is not the next step.
+
+## 2026-11-19 (link probe) — the unix side links on macOS; scope is now enumerated
+
+The archives compile cleanly, which proves very little on its own. The question that
+matters is whether they **link** into a macOS binary, because a link failure caused by
+ABI, relocation or symbol-renaming would mean real porting work, while missing symbols
+just mean "build that dependency for macOS too".
+
+Attempted a real link of `libntdll_unix-macos.a` (+ freetype, win32u, wineserver) into
+a tiny arm64 executable that only takes `&__wine_main` (`__wine_main` is defined in
+`loader.o` as `___wine_main`). Two things came out of it:
+
+1. **Every error was the "Undefined symbols" class.** No relocation, ABI, architecture
+   or duplicate-symbol errors at all. Wine's unix half is not structurally
+   macOS-incompatible; it just needs its dependencies.
+2. The unresolved set is finite, identifiable, and **all 216 of it** falls into exactly
+   four buckets (`tools/local/macos-link-probe.sh` reproduces this table):
+
+| bucket | count | what it is | work |
+|---|---|---|---|
+| `gnutls_*` | 105 | TLS backend | `build/gnutls-ios` needs the macOS knob |
+| `av*`, `swr_*` | 45 | ffmpeg (media decode) | `build/ffmpeg` needs the macOS knob |
+| `dxmt_*` | 3 | d3d translation | `build/dxmt-ios` needs the macOS knob |
+| `winios_*`, `madeira_gl_*`, `winios_gamepad_*` | 49 | the **iOS driver layer**, implemented in the app's Objective-C (WiniosGL.m, hidpad) | the only genuinely new code |
+| `wine_ios_*`, `g_madeira_srv_*`, `fatal_error`, `wine_build` | 11 | launcher/app glue (already defined in WineProcessBridge.m) | copy into the launcher |
+
+Frameworks required were all found and are ordinary: CoreFoundation, AudioToolbox,
+Security, IOKit, CoreAudio, CoreMIDI, DiskArbitration, CoreServices,
+SystemConfiguration, Carbon, ApplicationServices, Metal, QuartzCore, AppKit,
+CoreMedia, VideoToolbox, AVFoundation, CoreVideo, OpenGL, plus `-lobjc -lz -lbz2
+-liconv -lsqlite3`.
+
+### The one real design question this exposes
+
+The last bucket is not a dependency to rebuild — it is the platform backend.
+`winios_pCreateWindow` / `winios_surface_present` / `winios_swapchain_*` are the iOS
+window and present path (EAGL / `CAMetalLayer`), and `winios_hidpad_*` is the iOS
+gamepad. Those have no macOS implementation because they never needed one.
+
+That is good news for the port's *size*: it is a bounded driver layer with an already
+defined interface, not a re-derivation of Wine's platform code. They can start as thin
+stubs that satisfy the linker (the same way `audio_null_ios.c` exists for audio), and
+be filled in as the launcher needs them.
+
+So: 3 dependency rebuilds (mechanical, same SDK knob), plus 1 driver layer with a
+known interface. That is the complete remaining scope for a *linkable* macOS arm64
+Madeira engine.
+
+Reproduce with `tools/local/macos-link-probe.sh` (`--verbose` for the full symbol
+list). It deliberately separates the two failure classes: only undefined symbols are
+acceptable as "dependency work", and a relocation / architecture-mismatch / duplicate
+symbol error is reported as structural, because that would mean real porting.
