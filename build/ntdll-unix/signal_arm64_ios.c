@@ -12792,16 +12792,28 @@ static void segv_handler( int signal, siginfo_t *siginfo, void *sigcontext )
          * matches the same shape and would land the read in the TEB instead, which
          * is what build 41 did ("-> teb+0x2a0 ... retrying", then a second fault).
          *
-         * Gated to a fault that can only be a table lookup: small address, small base
-         * value, base register not x18, and a PEB whose field is still NULL. */
+         * Gated to a fault that can only be a CLIENT-side table lookup: the pc must
+         * be PE code in a JIT-pool copy (gdi32, not our host unix code), the address
+         * and base value small, the base register not x18, and the PEB's field still
+         * NULL.
+         *
+         * The pool test is load-bearing. The same NULL gdi_shared also faults inside
+         * our OWN win32u code (alloc_gdi_handle+0x104, `str x19,[x8]`, x8 = 0), where
+         * the base register is a handle pointer, not a table offset -- adding the
+         * table there would silently corrupt the handle table. That case is fixed at
+         * the source instead, by letting win32u_gdi_check_publish() initialise GDI
+         * lazily in the process that is missing it. */
         if (ios_teb_for_signals && (uintptr_t)pc >= 0x100000000ULL)
         {
             uintptr_t w_addr = (uintptr_t)siginfo->si_addr;
             uint32_t w_insn = *(uint32_t *)pc;
             int w_rn = (w_insn >> 5) & 31;
             uint64_t w_xrn = REGn_sig(w_rn, context);
+            uint64_t w_mod = 0;
+            extern uint64_t ios_jit_reverse_translate( uint64_t addr, uint64_t *module_base );
 
-            if (w_addr < 0x10000 && w_rn != 18 && w_xrn < 0x10000)
+            if (w_addr < 0x10000 && ios_jit_reverse_translate( (uint64_t)pc, &w_mod )
+                && w_rn != 18 && w_xrn < 0x10000)
             {
                 uint64_t w_peb_addr = 0;
                 PEB *w_peb;

@@ -6648,3 +6648,65 @@ without win32u still link, and welds the field into:
 Pinned by `tests/host/check-gdi-shared-weld.py`, including the ordering constraint.
 Expected on the next device run: either `[child-gdi]` or `[gdi-weld]`, then no
 `gdi32+0x335ac` fault and a launch that gets past 4 seconds.
+
+### CORRECTION (same day): `gdi_init()` does run — but not before the first GDI call
+
+The claim above that "no `[gdi-shared]` line at all" meant `gdi_init()` had never
+run was too strong. A **second session of the same build 41** (20:08, a few minutes
+after the 20:02 one) contains it:
+
+```
+[gdi-shared] ml1352 section-backed table by default (session armed for 32-bit code at win32u start: 0)
+[gdi-shared] session table 0x7021800000 (1572864 bytes, section-backed, name=L"\\KernelObjects\\__wine_ios_gdi_shared")
+```
+
+That session got **past** the client-side `gdi32+0x335ac` fault entirely, and died
+somewhere new — in **our own win32u unix code**:
+
+```
+[mach_exc] sym pc=...`alloc_gdi_handle+0x104 lr=...`alloc_gdi_handle+0xb8
+[mach_exc] bt[0] ...`NtGdiCreateBitmap+0x174
+[mach_exc] bt[1] ...`__wine_syscall_dispatcher+0xfc
+0024:err:seh:segv_handler SEGV #1: pc=0x10fbe8964 addr=0x0
+[operand] ml1200 fault insn f9000113 base x8=0x0 fault=0x0
+```
+
+Decoded from the dump, this is `alloc_gdi_handle`:
+
+```
+ldr  x8,[x24,#0xb60]      ; x8 = next_unused
+ldr  x9,[x23,#0xa28]      ; x9 = gdi_shared
+add  x9,x9,#0x180,lsl#12  ;   + GDI_MAX_HANDLE_COUNT * 24
+cmp  x8, x9
+b.hs overflow
+add  x9,x8,#0x18
+str  x9,[x24,#0xb60]      ; next_unused = x8 + 0x18
+...
+str  x19,[x8]             ; entry->Object = obj   <-- x8 = 0, fault addr 0x0
+```
+
+With `gdi_shared == NULL` the bound becomes `0x180000`, so the comparison **passes**
+instead of overflowing, `entry = next_unused++` yields `0` (because `next_unused` is
+also NULL in a process that never initialised), and the store goes to address 0.
+
+So the real statement is narrower and more useful:
+
+> `gdi_init()` runs lazily, once per process, and a process can reach a **GDI
+> syscall** (`NtGdiCreateBitmap`) *before* anything initialises it. `init_user()` is
+> not a prerequisite the syscall path may assume.
+
+`win32u_gdi_check_publish()` is already called at the top of `alloc_gdi_handle`, but
+it only published the PEB field — it never initialised `gdi_shared`. That is fixed at
+the source now: `win32u_gdi_publish_shared()` calls `win32u_ios_gdi_ensure_table()`
+when this process has no table, so the first GDI entry point in any process creates
+it. The `[gdi-weld]` backstop is additionally restricted to pcs **in a JIT-pool copy**,
+because the same NULL `gdi_shared` also faults in host unix code where the base
+register is a handle pointer, not a table offset — adding the table there would
+silently corrupt the handle table rather than crash. Both constraints are pinned in
+`tests/host/check-gdi-shared-weld.py`.
+
+Why the two build-41 sessions differed: it depends on whether the process that first
+calls a GDI function is also the one that initialised user32. The 20:02 session had no
+table at all; the 20:08 session had one. That is ordering, not a different bug — and it
+is exactly why the fix must live where every GDI entry point passes, not at one call
+site.

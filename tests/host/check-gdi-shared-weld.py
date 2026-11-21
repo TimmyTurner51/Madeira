@@ -126,6 +126,28 @@ check("PC_sig(" not in block,
 check("w_addr < 0x10000" in block and "w_xrn < 0x10000" in block,
       "gated to a small fault address AND a small base value")
 check("w_rn != 18" in block, "gated off x18 (that case belongs to x18-offset-repair)")
+# The pool test is load-bearing: the same NULL gdi_shared also faults inside our
+# own win32u (alloc_gdi_handle+0x104, `str x19,[x8]`, x8 = 0), where the base
+# register is a handle pointer, not a table offset. Adding the table there would
+# silently corrupt the handle table, so host-unix pcs must be excluded.
+check("ios_jit_reverse_translate( (uint64_t)pc, &w_mod )" in block,
+      "the backstop only repairs pcs in a JIT-pool (PE) copy, never host unix code")
+
+# --- and the SOURCE fix for the host-unix half ------------------------------
+# A process can reach a GDI entry before user32 (and therefore gdi_init) ever
+# ran, leaving gdi_shared AND next_unused NULL; alloc_gdi_handle then computes
+# `entry = next_unused++` = 0 and stores through it.
+pub = gdiobj[gdiobj.index("void win32u_gdi_publish_shared(void)"):]
+pub = pub[:pub.index("\n}\n") + 3]
+check("win32u_ios_gdi_ensure_table();" in pub,
+      "publish_shared initialises GDI lazily when this process has no table")
+check("if (!gdi_shared) return;" in pub,
+      "it still gives up cleanly if the lazy init fails")
+check(pub.index("win32u_ios_gdi_ensure_table();")
+      < pub.index("GdiSharedHandleTable = view;"),
+      "the lazy init runs before the table is published to the PEB")
+check("win32u_gdi_check_publish();" in gdiobj[gdiobj.index("HGDIOBJ alloc_gdi_handle"):][:400],
+      "alloc_gdi_handle still calls check_publish() before touching gdi_shared/next_unused")
 
 print()
 if FAILS:
