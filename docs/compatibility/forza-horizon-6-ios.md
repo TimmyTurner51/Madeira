@@ -8187,6 +8187,58 @@ form of its own address (`0x453D8887`), Wine's low-address handling bands that t
 nothing is mapped there — so the trap arrives with a RIP that has no entry in the protector's decrypt
 maps (highest `obj` key `0x1453D52DC`, 13,739 bytes below), and its handler declines.
 
+### FEX decommits the L1 lookup table and never recommits it
+
+The strongest lead so far came from the reference implementation, not from the fault. The DroidDeck
+package (`~/Projects/fh6-wine-fex`) ships this as `fex/0003-l1-recommit-on-grow.patch`:
+
+> On Windows, `VirtualDontNeed(..., Recommit=false)` is `VirtualFree(MEM_DECOMMIT)` without a
+> matching commit. The grow path then writes the new upper half from host C++ (`AddL1Entry`) and
+> faults. Recommit the whole grown range so that write is valid. **This stops a hard hang when
+> Forza Horizon 6 enters the world.**
+
+Madeira's FEX had neither half of that fix, and it has two defects, not one:
+
+- **The shrink never recommits.** `LookupCache.h` calls
+  `VirtualDontNeed(FirstZeroL1Entry, (MAX_L1_ENTRIES - CurrentL1Entries) * sizeof(LookupCacheEntry), false)`
+  and the grow branch then just doubles `CurrentL1Entries` over a range that is still
+  `MEM_RESERVE`/`PAGE_NOACCESS`.
+- **`VirtualDontNeed` ignores the region it just queried.** It calls `VirtualQuery`, then passes the
+  caller's `Size` straight to `VirtualFree(MEM_DECOMMIT)`:
+  `max(sizeof(LookupCacheEntry) * (MAX_L1_ENTRIES - CurrentL1Entries), …)` — a size computed from
+  the *current* entry count, so after any earlier shrink the span runs past the end of the L1
+  allocation into whatever is next. Windows fails such a call atomically; Wine is more forgiving.
+
+Both are real fidelity defects and both are fixed here, but **neither is this fault**, and the
+measurement says so:
+
+- `[dontneed-clamp]` **never fired** in a full run with the clamp in place (0 hits). So the
+  over-long-decommit sub-theory is unsupported: the shrink's size arithmetic always lands exactly on
+  `MAX_L1_SIZE`, so it never runs past the allocation. The clamp stays as a guard, not as a fix.
+- The AV page is **157 MB** (`[av-region] size=94680000..9680000` depending on run) while the L1
+  table is capped at `MAX_L1_ENTRIES * sizeof(LookupCacheEntry)` = 2 MB. A 157 MB region cannot be
+  the lookup table. The `MEM_RESERVE`/`PAGE_NOACCESS` resemblance was coincidence, not identity.
+
+With the recommit in place the L1 table does reach the iOS ceiling —
+`L1mask=0x1ffff0` (= `(131072 - 1) * 16`) appears in the log — and the fault is unchanged: same
+`av-region`, same `70453D8887`, `KEY` still decrypts, maps still `isnil=00`. Recorded here so this
+path is not walked again expecting a different result.
+
+And the trigger condition is live on iOS: `FEX_IOS_HOST` caps `MAX_L1_ENTRIES` at 128K, and the fault
+dump reports `L1mask=0x1fff0` (`(0x20000/2)-1`), i.e. **the table is at the iOS ceiling**. At the
+ceiling the shrink branch fires, and the next grow writes into what the shrink decommitted. On
+Windows the ceiling is 1M entries, so the same loop is far rarer — which fits a defect that shows up
+on iOS and in-world on Android but not on a desktop.
+
+Both are fixed here:
+`FEX/FEXCore/include/FEXCore/Utils/AllocatorHooks.h` clamps the decommit to the queried
+`RegionSize` and logs `[dontneed-clamp]` (a clamp firing is proof the hazard is live;
+`MADEIRA_DONTNEED_NO_CLAMP=1` restores the old behaviour), and
+`FEX/FEXCore/Source/Interface/Core/LookupCache.h` recommits and zeroes the doubled range with
+`VirtualDontNeed(..., true)` on grow.
+
+It ships as the FEX component, so this is a `.wcp` push with no app rebuild — which is the point.
+
 ### What the dir4 probe actually found
 
 The offset pass settles the layout. Each cell is a 0x200 slot whose struct begins at `+0x150`:
