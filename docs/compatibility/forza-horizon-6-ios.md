@@ -8350,10 +8350,17 @@ the guest sees. Comparing the two faults:
 | `STATUS_ILLEGAL_INSTRUCTION` | `0x1453D8887` | image | image VAs — comparable |
 | `AV EXEC` | `0x70453D8887` | arena | image VAs — **not** comparable |
 
-The delta is exactly `0x6f00000000`, the arena offset for this image, so both describe the same
-instruction. But the #UD is raised while FEX *decodes* at the image address (so it carries the
-image RIP), while the execute fault is raised when FEX *jumps* into translated arena code (so
-it carries the arena RIP).
+The delta is exactly `0x6f00000000`, so both describe the same instruction. But the #UD is
+raised while FEX *decodes* at the image address (so it carries the image RIP), while the
+execute fault is raised when FEX *jumps* into translated code (so it carries the translated
+RIP).
+
+That delta is **not** an arena offset, and the earlier "arena offset for this image" reading is
+withdrawn. `0x6f00000000` is `(0x70 - 0x1) << 32` -- a pure high-dword change with the low
+dword `0x453D8887` identical on both sides. No arena base can produce that: the probe measured
+the arena at `0x70702E0000`, and `0x70702E0000 - 0x140000000 = 0x5F702E0000`, which is not a
+multiple of `2^32` and so cannot yield a low dword that matches bit for bit. The arithmetic
+only closes for a value whose *high half* was replaced.
 
 That ordering says the #UD is the event to fix, not the AV: once the handler decrypted and
 resumed at the image RIP, the fall-through into an unexecutable arena page would not happen.
@@ -8368,3 +8375,55 @@ rebased.
 So the single open question stays where it was: the map's coverage ends 13,739 bytes below the
 faulting instruction, and the container's dir4 is empty. Whatever should have registered
 `0x1453D8887` did not.
+
+### Who owns the `0x70453D8000` reservation, and what the register dump says
+
+Two open items are closed by the `l1fix1` run, and one of them reframes the fault.
+
+**The 258 MB `MEM_RESERVE` region is ours, in the GUEST/RW-alias band.** `[av-region]` reports
+`rip=0x70453D8887 base=0x70453D8000 size=0x1027C000 prot=0x1 state=0x2000 type=0x0`, i.e. a
+258 MB reservation `0x70453D8000..0x7055654000` that is reserved and never committed at the
+faulting page. It is not an orphan: `virtual_ios.c` classifies `0x7000000000..0x7400000000` as
+the `B_GUEST` band, warns that "the RW alias (0x7000000000) sits numerically inside the guest
+range", and `ios_usable_va_floor` is `0x7038000000`. The same reservation contains the x18
+aliases the run actually patched through (`[x18-patch] ... rw=0x7047a50000`,
+`rw=0x7047f9c000`). The reason this was never attributed is window geometry, not mystery: every
+`[window]`/`ios_window_inventory` pass starts at `0x7048000000`, so the whole band below it --
+`0x7038000000..0x7048000000`, where the fault lives -- was never in any census. Nothing here is
+FEX: the overcommit tracker MISSed the address, no `[valloc]` base exists below `0x7048000000`,
+and FEX's only reserve-only allocations are capped at the 2 MB L1 table.
+
+**The register snapshot shows the pointer was half-written.** `ios_fault_operand_trace` records
+`x6=0x00000070453d8887 x7=0x0000000000000001` at the fault. Read as one address, `x6` holds
+`0x70453D8887`; the *correct* high dword of the intended address is `0x1`, and it is sitting in
+`x7`. The low dword `0x453D8887` in `x6` is already correct. So the slot/register held a 64-bit
+pointer whose low 32 bits were written correctly while its high 32 bits kept a stale value,
+and only then was it dereferenced as an address. The stale `0x70` is not random: `0x70_00000000`
+is the top of the very band the pointer was read back into, consistent with the slot having
+previously held an address in the same band before being partially overwritten.
+
+**What the protector did immediately before, in order:**
+
+1. `NtProtectVirtualMemory [exec-req] addr=0x1453D8887 size=0x919 new_prot=0x40 -> 0x0`. The base
+   is **unaligned** -- 7 bytes into page `0x1453D8000` -- which real Windows accepts by rounding
+   down to the page and up in size. We returned success and registered the SMC interval
+   `1453D8000 - 1453DA000`, which is the correct page-rounded answer, so this call is behaving.
+2. `[veh-chain] handler 0x1453CD858 -> -1 (CONTINUE_EXECUTION: decrypted, resuming)`.
+3. `[set-ctx] ... req pc=0x70722e0020 ... is_ec(frame.pc)=0 ec_cur=1`, then `[ec-bounce]`, then
+   `[guest-rwx] #2 0x70722e0000+0x4000 prot=r-x -- applying r-- instead`.
+4. `[iOS-noexec] BlockEntry=0x70453D8887` and the AV.
+
+So the sequence is: trap at `0x1453D8887 - 3`, handler decrypts `0x919` bytes at
+`0x1453D8887`, marks the two covering pages executable, returns CONTINUE_EXECUTION *for*
+`0x1453D8887` -- and execution instead resumes at the half-written `0x70453D8887`. The resume
+address never survives intact. That makes the ARM64EC exception-return/context-writeback path
+the suspect, which is consistent with the overlay already noted in `exception.c`: at AMD64
+`Rip`'s offset `0xf8` an `ARM64_NT_CONTEXT` holds `Lr`, so an AMD64/ARM64 context mix on the
+bounce can publish a value built from the wrong slot.
+
+**Next probe (one .wcp, no IPA).** `[fault_rip]`/`ios_fault_operand_trace` name the host `pc`
+(`0x12b9b0574`) and the operands, but not the instruction that produced `x6`. Add to the trace:
+the faulting host instruction word at `pc`, and the 32 bytes of guest memory at the address
+`x6`/`x7` were loaded from when it is identifiable. If the load is a 64-bit `LDR`, the slot is
+corrupt and the writer is the guest; if the load is a 32-bit `LDR Wt` sign/zero-extended into the
+64-bit register, the truncation is in the code we translated, and the width is the bug.
