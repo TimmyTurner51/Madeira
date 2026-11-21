@@ -7979,10 +7979,48 @@ This is `dlls/ntdll`, a PE module, so it ships as a `.wcp` component
 | whole run | `forzahorizon6.exe` crashed `0xC000001D` at `0x14537099C` after ~33 s | no crash, FEX still executing at 01:56:44 (9m48s after Play), no window |
 
 So the container decrypts, the maps are populated, and the illegal-instruction crash is gone.
-`dir4 nonzero` is still `0/64` in the probe, and both map walks still report `RIP not
-registered (all keys below it)` for the faulting `0x1453D8884` — that the maps are no longer
-*empty* is the change; whether the walker reads the right offsets is now a live question
-instead of an unanswerable one.
+`dir4 nonzero` is still `0/64` in the probe.
+
+### Correction, 02:10 — the maps were never empty; the probe could not see them
+
+The claim "the maps are empty" was wrong, and it was wrong because of the probe, not the
+guest. The walker descended to the leftmost node and then started its key listing from
+wherever that descent stopped — which is the nil sentinel whenever the root has no left
+child. So it printed nothing while the header still read `isnil=00`. Those two cannot both
+describe one tree, and that contradiction sat in the log unremarked for two days.
+
+With the listing fixed (keep the last non-nil node), the same fault reports:
+
+```
+obj   root key=00000001453D530A  smallest key=000000014042FD60   (16 keys listed)
+root  root key=00000014329B030   smallest key=000000014042FD60   (16 keys listed)
+```
+
+Both maps hold real RIP-keyed entries. The guest was navigating them throughout; the probe
+was reporting on an empty sentinel.
+
+### And the fault is 13.7 KB past the last entry, not "everywhere below"
+
+Adding the distance measurement made `not registered` actionable. Faulting RIP `0x1453D8887`:
+
+| map | highest key | distance from fault |
+|---|---|---|
+| `obj` | `0x1453D52DC` | **13,739 bytes above** (the map's own region) |
+| `root` | `0x1432073C0` | 35,460,292 bytes (a different region entirely) |
+
+The handler entry `0x1453D9270` is only `0x9E9` above the fault, so the faulting instruction
+is inside the protector's own handler region while no map entry covers it. That is a real,
+narrow question — either `f1` should have registered an entry there and did not, or the entry
+is consumed on first decrypt and this is a second pass. It is no longer "the map is empty".
+
+### One behavioural note worth having
+
+The #UD at `0x1453D8887` does not fire on every run: one run logged nothing for 2m46s while
+the next fired 12s after the session log opened, same build, same component. The probe is
+confirmed loaded in the silent run (device bundle `ntdll.dll` md5 matched the build, and
+`[ntdll-src] prefix ntdll is machine 0xaa64, wanted 0x8664 -- bundle` is identical in both),
+so this is game-side variance in how far it gets, not a stale component. Any comparison
+between runs on this title has to allow for it.
 
 ### The next question, stated precisely
 
