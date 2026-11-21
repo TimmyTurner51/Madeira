@@ -8553,3 +8553,36 @@ candidate defects inside FEX, and one probe separates them: either the ARM64EC e
 the stale pre-VEH RIP into the guest frame instead of the context it was handed, or the
 `GetGuestBase() + RIP` site truncates to 32 bits. FEX ships as a `.wcp`, so this stays in the
 fast loop.
+
+### MEASURED: the RIP changes between `pBeginSimulation` and the block compiler
+
+`ml1315` prints the RIP FEX is actually asked to compile, next to the RIP the guest frame holds.
+Paired with `ml1314` in the same run, the hand-off is now bracketed:
+
+| hop | value |
+|---|---|
+| VEH return (`ml1312`) | `0x70722E0020` |
+| `context_arm_to_x64` (`ml1314`) | `0x70722E0020` (identity) |
+| block compiler (`Frontend`, `OpAddress`) | `0x70453D8887` |
+
+`NoExec instruction in entry block: {:X}` is printed from
+`Decoder::DecodeInstructionsAtEntry` with `OpAddress`, i.e. the block entry the compiler was
+given, and `GenerateIR` passes it the caller's `GuestRIP`. So the RIP is correct as FEX is
+entered and wrong by the time a block is compiled at it. **The change happens inside FEX's
+ARM64EC entry/dispatcher, after `pBeginSimulation` and before the frontend.**
+
+**Correction to the arithmetic reading above.** The identity
+`0x7000000000 + 0x453D8887 = 0x70453D8887` still holds numerically, but it is *not* produced by
+`GetGuestBase()` on this host: the probe printed `guestbase=0x0`. Treat the guest-base add as a
+disfavoured hypothesis, not an explanation. What survives is the narrower fact that the value is
+built from the low dword of the **pre-VEH image** address, so whatever substitutes it is working
+from the exception's original address rather than from the context the VEH returned.
+
+The probe also shows FEX does compile ordinary arena code with matching frame RIPs
+(`GuestRIP=0x7068c300e0 frame.rip=0x7068c300e0 same=true`), so arena entries are not
+inherently mis-handled -- this is specific to the post-`#UD` resume.
+
+Probe-iteration note: the first two versions capped on occurrences and then on distinct values,
+and both burned their budget on `0x71e..` JIT-pool images before the fault. The band that
+matters is `0x7040000000..0x7080000000` (arena resume and banded fault); filtering to it is what
+makes the probe reach the event.
