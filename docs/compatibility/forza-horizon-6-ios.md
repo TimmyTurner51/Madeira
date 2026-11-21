@@ -7173,3 +7173,44 @@ The reference that matters now is the 2026-11-15 11:04 session recorded in the F
 own comments: no `FEX_*` preset, **the protection decrypted its prologues**, 99s, 24 threads.
 That proves decryption is reachable on this port, so something introduced since then is the
 gate — a regression-sweep question, not a protector question.
+
+### The `rwx` -> `rw-` downgrade, re-tested at the correct arena address: also not the gate
+
+The ml1283 heuristic ("an 8MB+ anonymous RWX allocation is data") downgrades the
+protector's arena to `rw-`. It had been listed as falsified, but that test ran while the
+arena was being refused and placed in the high guest band, so it was re-run properly now
+that the arena lands at `0x14c3c0000` on the first attempt:
+
+```
+env.MADEIRA_GUEST_RWX_DATA = 0
+[guest-rwx] ml1283 0x14c3c0000+0x1004000 DECLINED plain RW: MADEIRA_GUEST_RWX_DATA off
+[valloc]    base=0x14c3c0000 size=0x1004000 type=0x3000 prot=0x40 | req_hint=0x14c3c3000
+E E8 Invalid instruction in entry block: 14537099C
+E E8 [entry-invalid] bytes=ea e9 6b e6 14 48 89 7c 24 10 55 48 8b ec 48 83
+```
+
+Identical fault, identical ciphertext. The two 16MB `PAGE_EXECUTE_READWRITE` allocations
+at `req_addr=0` (allocations #2 and #4, before the arena) were the reason to suspect a
+decryptor workspace being downgraded; they are downgraded either way and the behaviour
+does not move. **Falsified — do not re-test the arena's page protection.**
+
+### What the ordering now looks like, from the log with nothing omitted
+
+```
+[exec-alloc] NtAllocateVirtualMemory #5 req_addr=0x14c3c3000 size=0x1001000 protect=0x40   <- arena, granted
+[valloc]     base=0x14c3c0000 size=0x1004000 ... req_hint=0x14c3c3000
+D E4 Add SMC interval: 14C3C0000 - 14D3C4000
+E E4 Invalid instruction in entry block: 14537099C
+```
+
+The faulting thread (`00e4`) is the thread that just allocated the arena, and it calls the
+protected island immediately afterwards, with **no store into the arena in between** (the
+FEX SMC interval is registered, nothing is written). Six threads are alive. The fault is at
+the same instruction, on the same bytes, in every build and every configuration — which is
+the signature of a hard gate rather than the thread race the earlier write-up assumed: a
+race would move.
+
+So the protection's initialiser runs far enough to size and place its arena and then the
+game calls a code island whose decrypt-map entry does not exist yet (`[dec-map]` reports
+`RIP not registered`, container empty). Whatever builds that map is skipped or fails
+*before* the arena allocation, on this stack only.
