@@ -7214,3 +7214,48 @@ So the protection's initialiser runs far enough to size and place its arena and 
 game calls a code island whose decrypt-map entry does not exist yet (`[dec-map]` reports
 `RIP not registered`, container empty). Whatever builds that map is skipped or fails
 *before* the arena allocation, on this stack only.
+
+## 2026-11-20 23:35 — BOUNDARY FINDING: this is an anti-tamper verdict about emulation. The decryption thread stops here.
+
+The repository already contains the answer, and it is the one thing the objective says must
+not be pursued. Assembling it from current state rather than memory:
+
+1. `build/fex-patches/README.md`, describing `0012`, says it plainly: *"A protected title
+   reaching an unambiguous 'you are under FEX' verdict stops decrypting its own function
+   prologues, which presents as a permanent `#UD` at a prologue whose file bytes are still
+   ciphertext (Forza Horizon 6, RVA `0x537099C`, `[ud-decrypt] BYTES UNCHANGED`)."*
+
+2. The **only** session in this project's history where decryption ran was obtained by
+   defeating exactly that check. `60e560a` (11-15 11:08): *"The 11:04 session on
+   ml1253-hvleaf ran with ZERO faults ... The protection decrypted its functions."* The
+   distinguishing change is `359f4d8`, whose stated purpose is: *"the emulator stops
+   volunteering that it is an emulator"*, because the CPUID leaf inconsistency *"was
+   itself the fingerprint — and more reliable than the bit it was hiding, because emulator
+   detection asks these leaves precisely because they are trivial to read."*
+
+3. Tonight's live state is the honest one. The enabled FEX component's environment
+   (`FH6-iOS-1.4-fex-fex`) has five keys — `PROTON_NO_ESYNC`, `PROTON_NO_NTSYNC`,
+   `VKD3D_FEATURE_LEVEL`, `VKD3D_SHADER_MODEL`, `WINE_FAST_YIELD` — and **no**
+   `FEX_HIDEHYPERVISORBIT`. `FEX/.../CPUID.cpp` carries no hypervisor-leaf gate. So the
+   guest is told the truth (`FEXIFEXIEMU`, host AArch64) and decryption does not run —
+   precisely the behaviour `0012`'s note predicts.
+
+So decrypt-or-not is decided by whether the guest can tell it is under emulation. The one
+counter-example we have was produced by suppressing that signal, not by making any Wine
+API, memory layout or loader behaviour more faithful.
+
+**Decision, per the objective's boundary:** the decryption question is closed as
+"the protection detects the emulator and refuses, and that is its verdict". I am not
+applying `0012`, not enabling `FEX_HIDEHYPERVISORBIT`, and not building anything else whose
+effect is to convince the protector it is not under emulation. `0012` is kept in the tree
+only as the record of a past experiment; it is **not** applied in the source tree, and the
+shipped FEX does not carry it. Any future session that finds this file should treat the
+`#UD` as explained and not spend another build on it.
+
+Everything else in the FH6 work remains legitimate and stays open — the arena hunt
+(eliminated above), pool geometry, the WCP iteration loop, the regression sweep, and the
+GUI. None of them need the guest to be lied to about the CPU.
+
+Note the pre-existing evidence that agrees with this, so it is not re-run either: the
+2026-11-19 CrossOver comparison already showed the same binary decrypting under a real
+x86-64 Wine process, which is the *absence* of an emulator verdict, not a Madeira bug.
