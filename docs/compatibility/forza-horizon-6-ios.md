@@ -8053,3 +8053,78 @@ fixed, and each one had been silently costing runs:
 All three are handled in `tools/local/device-file.sh` (`get`/`put`/`logs`, every attempt
 bounded, every push verified by read-back), which `push-wine-to-device.sh` and
 `fh6-device-run.sh` now use instead of calling `iosdev app-get/app-put/mad-log` directly.
+
+## 2026-11-21 02:30 — after GLOBALROOT the game still dies, and now the death is specific
+
+The GLOBALROOT fix removed the illegal-instruction crash. The game now gets further and dies
+differently, which is the point: the remaining failure names its own address.
+
+### How it dies
+
+```
+D E8 Exception: Code: C0000005 Address: 70453D8887 AV EXEC of 70453D8887
+[veh] calling handler 00000001453CD858 Rid=70453D8887
+[veh] handler 00000001453CD858 returned 0        <- declined
+wine: Unhandled page fault on execute access to 00000070453D8887
+NtTerminateProcess(handle=-1, exit_code=0xc0000005)
+```
+
+`0x70453D8887 - 0x53D8887 = 0x7040000000`, so the image is mapped into the arena at
+`0x7040000000` and RVA `0x53D8887` is the same instruction the earlier #UD was at
+(`0x1453D8884` is `RVA 0x53D8884`; the AV is 3 bytes further in). The page it lands on is not
+executable, and the handler that should have dealt with it returned 0.
+
+Before the fix this was `STATUS_ILLEGAL_INSTRUCTION` at `0x14537099C` after ~33 s; now it is
+`AV EXEC` inside the same decryptor region. Both are the same missing decryption, reached from
+a different direction.
+
+### Why the handler declines
+
+From the fixed probe, on this fault (RIP expressed as the image VA `0x1453D8887`):
+
+| reading | value | what it rules out |
+|---|---|---|
+| `obj` map entries | 16, root key `0x1453D530A` | "the map is empty" — it is not |
+| `obj` highest key | `0x1453D52DC` | the fault is 13,739 bytes **above** it |
+| `root` highest key | `0x1432073C0` | a different region entirely |
+| container `KEY` | `fdfd7759bd295b75` | the cipher key resolved |
+| container `dir4` | `+0 = 0`, `+8 = 0`, `nonzero = 0/64` | **the directory is still empty** |
+
+So the container header now decrypts, and the RIP-keyed map holds entries — but the map's
+coverage stops 13.7 KB short of the faulting instruction, and the container's fourth directory
+is empty. The handler is being asked to resume an address that neither structure describes.
+
+### What the handler actually checks
+
+Decoding the two magic constants in the handler prologue — it obfuscates the exception code as
+`((uint32)code ^ 0xf58ad36680ab1cf9) * 2` and compares against literals that invert to
+`0x80000003` and `0x80000004`:
+
+```
+1453d92f6  movabs rax, 0xf58ad36680ab1cf9
+1453d9303  add    rbx, rbx                     ; *2 drops bit 63
+1453d9336  cmp    rbx, rax                     ; -> 0x80000004 STATUS_SINGLE_STEP
+1453d933b  cmp    rbx, rdi                     ; -> 0x80000003 STATUS_BREAKPOINT
+```
+
+and one later, on the fall-through path, which then inspects the faulting instruction:
+
+```
+1453d9e0a  mov rax, [rcx + 0xf8]              ; ContextRecord->Rip (0xf8 in x64 CONTEXT)
+1453d9e1a  mov edx, 0xb0f
+1453d9e1f  cmp word ptr [rax], dx              ; first two bytes at Rip == 0F 0B (UD2)
+1453d9e28  add rax, 2
+1453d9e2c  mov [rcx + 0xf8], rax              ; resume two bytes later
+```
+
+So the handler has an explicit "this is a UD2, skip it and continue" path, plus paths keyed on
+breakpoint/single-step. For an instruction it has no directory entry for, neither applies, and
+it returns 0.
+
+### The next question, narrowed again
+
+`dir4` is the structure that should say which block an address belongs to, and it is all zeros
+even though the container `KEY` is now real. Either `f1` decrypts directory 4 with a different
+subkey than the header, or it writes it to a different cell than the one the probe reads
+(`image+0xab88150`, copied from `obj[+0x910]`). That is now the single question, and the probe
+prints the exact cell, so one run separates "wrong cell" from "not decrypted".
