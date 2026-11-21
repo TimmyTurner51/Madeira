@@ -8087,14 +8087,32 @@ So the guest jumped into a region that is **reserved and never committed**. The 
 image is executable. FEX's own tracker agrees and says so without prompting:
 `[fault_rip] ... <== UNMAPPED AT ENTRY (wild pointer)`, and `[iOS-noexec] status=NOEXEC`.
 
-Two theories died here, both cheap to check and both wrong:
+The numbers deserve care, because a first reading of them overstated the conclusion.
 
-- **Write-alias**: the JIT's RW view is `RX + 0x6ED1A58000` (`[atomic-alias] RW=0x701da58000`,
-  `[bp-lock-alias] offset=0x6ed1a58000`). `0x70453D8887 - 0x6ED1A58000 = 0x173980887`, which does
-  land inside the pool — but VirtualQuery reports the page RESERVED/NOACCESS, and an RW alias is
-  committed RW. The alias theory is falsified by the measurement, not by taste.
-- **Arena offset**: `0x70453D8887 - 0x53D8887 = 0x7040000000` is a coincidence. The arena is
-  `0x70702E0000`.
+`0x70453D8887` sits in the write view of the JIT pool, and exactly:
+
+```
+RW alias range       0x701DA58000 .. 0x7051A58000   ([atomic-alias] RW=0x701da58000,
+                                                     pool size 0x34000000)
+faulting region      0x70453D8000 .. 0x7051A58000   (VirtualQuery base + size)
+region base - alias  0x27980000
+pool size - that     0xC680000 == the reported size, to the byte
+```
+
+Both the end of the region and its length match the alias's remaining capacity. So the page is the
+**uncommitted tail of the pool's write view**, past the pool's committed high-water mark — which is
+why it reads RESERVED while the alias itself is mapped. That also means the earlier reading of this
+as "the write-alias theory is falsified" was wrong: `state=MEM_RESERVE` is precisely what an
+out-of-range write alias looks like, because the 832 MB alias is committed only up to `used`.
+
+One thing still argues against identifying them outright: VirtualQuery reports
+`allocbase == base == 0x70453D8000`, and a sub-region of the alias would report the alias base as
+its allocation base. So either the alias is reserved in chunks and `0x27980000` is a chunk
+boundary, or a reservation made by the guest was placed in the alias's not-yet-reserved tail and
+the two abutting ranges merely share an end. `[av-map]` walks 32 MB either side of the fault and
+prints each region's base, length, allocation base, state and protection, which separates those two
+cases: chunked alias shows consecutive RESERVE regions with different allocation bases and no gap,
+a guest island shows its neighbours and the hole it was placed in.
 
 What actually matches: `0x70453D8887` and `0x1453D8887` have **identical low 32 bits**
 (`0x453D8887`) and differ only in the upper half (`0x70` vs `0x01`). `0x7000000000..0x7400000000`
@@ -8125,36 +8143,67 @@ consults `ios_guest_rwx_data_enabled()`, so the env can only disable the pool-ba
 puts the guest at `0x70453D8887`, the exec strip is not the lever. Do not re-run this A/B; the
 switch has been restored to default and the profile verified by read-back.
 
+### The exec AV is downstream of a failed data read
+
+`WINEDEBUG=+virtual` in the wine component needs no build and pays for itself: the log grows from
+3 MB to 28 MB and the fault counter shows the two faults in sequence.
+
+```
+[fault_rip] cnt=151 rip=0x1453D8884 pc=0x12c1ac4e8 addr=0xD4400000 kr=1(INVALID_ADDRESS)
+            entryprot=5 nowprot=5 region=0x100EC8000+0xC000          <- image code, bad data read
+[fault_rip] cnt=153 rip=0x70453D8887 ...                             <- the exec AV, three later
+```
+
+The guest is executing the **image** address `0x1453D8884` — the same instruction the #UD used to
+land on — and it needs memory at `0xD4400000`, which is not mapped. Only after that does it branch
+to the band address. So `0x70453D8887` is a consequence of a register being filled from a read that
+faulted, not the root failure. Chasing the band address directly was chasing the symptom.
+
+Two useful traces around it:
+
+```
+trace:virtual:try_map_free_area Found free area is already mapped, start 0x703d440000.
+trace:virtual:try_map_free_area Found free area is already mapped, start 0x704d440000.
+00e4:err:virtual:NtProtectVirtualMemory NtProtectVirtualMemory(orig=0x1453d8000 reversed=0x1453d8000 sz=0x4000 prot=0x20)
+```
+
+The first two are Wine trying to place the guest's `0xD4400000` at the band addresses that encode it
+(`0x703...` / `0x704...` + low 32 bits) and finding them occupied — the same
+`0x70<<32 | low32` shape as the AV, which means the band rebasing of a *low* guest address is
+ordinary here and not by itself evidence of corruption. The third rules out the reversal path:
+`ios_jit_reverse_translate_addr()` is applied to every `NtProtectVirtualMemory`, and for
+`0x1453D8000` it returns the input unchanged, so it is not what manufactures the band address.
+
+`Found free area is already mapped` is TRACE, so it is invisible normally: **88,512** of them in a
+180 s run, which is the known arena hunt (a failed `mmap` per candidate, each logged only at TRACE).
+It is a cost, not a correctness finding.
+
+So the open question is now narrow and different from before: **what is supposed to be at
+`0xD4400000`, and who was supposed to map it?** The next probe belongs on that address, not on the
+band address: `VirtualQuery(0xD4400000)` at fault time, plus the guest's register dump at
+`cnt=151` (which the existing `[fault_rip]` line already reaches — `pc=0x12c1ac4e8` is the host PC).
+
 ### What the dir4 probe actually found
 
-The scan is not empty as first reported. In `image+0xab80000..0xab90000` it finds **11 non-empty
-0x200 blocks** — `ab84000` (6/64 qwords), `ab88000` (2/64), `ab88400` (15/64), `ab88600` (5/64,
-first nonzero `0x7073c40ed0` — a heap pointer), `ab88e00` (1/64), `ab8aa00` (24/64), `ab8b200`
-(24/64), `ab8ba00` (1/64), and three more — while the cell the probe reads for dir4, `ab88150`
-copied from `obj[+0x910]`, holds zero at both `+0` and `+8`. The two non-zero qwords in the
-`ab88000` block are elsewhere in that block, not at `+0x150`.
+The offset pass settles the layout. Each cell is a 0x200 slot whose struct begins at `+0x150`:
 
-So the open question narrows from "dir4 is never decrypted" to "**dir4 is not at the cell
-`obj[+0x910]` names, or the 0x200 block is not laid out at offset 0**. The next probe should print
-the non-zero qword offsets inside `ab88000` and `ab88400`, so the descriptor's real base can be
-identified by its contents instead of by a copied pointer.
+```
+ab88400 +150 = fdfd7759bd295b75   <- the KEY cell (image+0xab88550), confirmed
+ab88000 +110 = 10000000000  +140 = 147174b56        <- dir4's slot: struct NOT at +0x150
+ab88400 also holds the pointers that go with KEY (+158..+170, +190..+1a8)
+ab8aa00/ab8b200 +130.. = "\\.\GLOBALROOT\??\C:\Program Files ..." in UTF-16
+```
 
-What is true and measured is that the
-page is not executable and the handler that should have handled it returned 0. Which mapping
-owns `0x70453D8887` is not yet known — it is not inside any `[valloc]` region the log lists,
-and it sits just below the `exe-window` range `0x7048000000..0x7400000000`. The probe in the
-next section answers it with `VirtualQuery` rather than arithmetic.
+So the KEY copy lands exactly where the probe reads it, while dir4's slot holds two unrelated values
+at `+0x110` and `+0x140` and nothing at `+0x150`. That is not a shifted struct — the slot is a
+different shape. Two readings remain, and they need different fixes: either `lookup(obj,4)` copies
+nothing (dir 4 absent from the container, so the empty slot is correct and *expected*), or it copies
+to a cell this probe does not read.
 
-Before the fix this was `STATUS_ILLEGAL_INSTRUCTION` at `0x14537099C` after ~33 s; now it is
-`AV EXEC` inside the same decryptor region. Both are the same missing decryption, reached from
-a different direction.
+The bonus finding is that `\\.\GLOBALROOT\??\C:\Program Files ...` is sitting in `.data` as a
+UTF-16 string, which is the GLOBALROOT fix visible in live game memory rather than just in the log.
 
-### Why the handler declines
-
-From the fixed probe, on this fault (RIP expressed as the image VA `0x1453D8887`):
-
-| reading | value | what it rules out |
-|---|---|---|
+---|---|---|
 | `obj` map entries | 16, root key `0x1453D530A` | "the map is empty" — it is not |
 | `obj` highest key | `0x1453D52DC` | the fault is 13,739 bytes **above** it |
 | `root` highest key | `0x1432073C0` | a different region entirely |
