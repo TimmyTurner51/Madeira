@@ -6818,3 +6818,82 @@ Shipped in build 45 (`0.2.0 (45)`). What to look for:
 * GDI calls returning 0 instead of faulting, i.e. a log that continues past the point
   build 43 died even if GDI objects are unavailable.
 
+
+## 2026-11-20 (device, build 45): FH6 LAUNCHES THROUGH STEAM AND REACHES THE PROTECTOR
+
+This is the first run in which the whole stack worked end to end. Build 45 fixed the GDI
+handle-table faults (above), and the result is a launch that goes all the way from the
+Library Play button to the protection's first protected call:
+
+```
+[steam-games] play app=2483190
+[madeira-dock] starting the host for app 2483190; Valve's client authenticates and
+               authorizes the launch
+[gdi-shared] session table 0x704ef00000 (1572864 bytes, section-backed, name=L"\\KernelObjects\\__wine_ios_gdi_shared")
+[steam-host] ml1830 session-logon-start-result=1
+[dock-report] launch-client-error=0
+[dock-report] session-auth-test-result=0
+[phase] spawn:L"C:\\Program Files (x86)\\Steam\\steamapps\\common\\ForzaHorizon6\\forzahorizon6.exe" t+ 71.449s
+[jit-pool] image 0x140000000+0xb3c0000 (forzahorizon6.exe) -> pool 0x16b8e0000 used=0x2aca0000/0x34000000
+I F8 FEX: branch-history-v1 madeira-bcd enabled=false exe=forzahorizon6.exe
+```
+
+`[dock-report] launch-client-error=0` and `session-auth-test-result=0` mean Steam itself
+authenticated the launch and handed the game token to the host — the Dock path is working,
+not merely the argument builder. The subsequent `Madeira Dock stopped` / `Export the
+diagnostic log` is the ordinary consequence of the guest dying at the wall below, on a
+timer that had already been reported: `shutdown-complete=1`, `exit_process raw_status=0x0`.
+
+### What the GDI fix bought (measured, not inferred)
+
+| check | build 43 | build 45 |
+|---|---|---|
+| `alloc_gdi_handle` / `get_any_obj_ptr` frames in `[mach_exc] sym pc=` | 4 | **0** |
+| `[gdi-shared] session table` | after the crash | **before**, line 752, 3000 lines early |
+| reaches `forzahorizon6.exe` `NtCreateUserProcess` | yes, dies at GDI | **yes, runs** |
+| `mach_exc` faults total in the session | many | **2**, both at the protector |
+
+Both `handle_entry()` guards are therefore load-bearing, and the lazy `gdi_init()`
+succeeded this time (section-backed, not the private fallback), which is the ordering the
+build-43 log said was missing.
+
+### The wall is unchanged, and it is now reachable on demand
+
+```
+[alloc-fail] ml814 #28416 ... STAGE=none err=3 at 0x704c2b0000+0x1010000
+[guest-rwx] #1 0x706c2d0000+0x1010000 prot=rwx — anonymous guest memory, EXEC is FEX
+            bookkeeping; applying rw- instead
+D F8 Add SMC interval: 706C2D0000 - 706D2DD000
+E F8 Invalid instruction in entry block: 14537099C
+E F8 [entry-invalid] op=14537099C decoded=1 bytes=ea e9 6b e6 14 48 89 7c 24 10 55
+[veh-chain] ml1251 #1 code=c000001d addr=000000014537099C tid=00f8
+[veh-chain] ml1251 EMPTY -- nothing can decrypt a function here (0 handler(s))
+```
+
+Identical arena walk (28,416 hints, same `#28416` end point, same ~1 GB span), identical
+ciphertext at `0x537099C`, identical empty chain. Two `fault_rip` entries total.
+
+### NEW measured fact: the protector never calls RtlAddVectoredExceptionHandler
+
+`[veh-add]` (patch 0007) is compiled into the shipped ntdll behind a 24-line rate limit and
+prints on **every** registration and removal. In this full, real launch it printed
+**zero** lines — while `[veh-chain]` reports the chain empty at the `#UD`.
+
+So on this run *nothing at all* registered a handler. Earlier builds showed the Dr0–Dr3
+harness (`forzahorizon6.exe+0x53CD858`) in the chain at the same fault address, and this
+run does not, so the present state is *strictly worse* than the run that produced the doc's
+"the handler that should decrypt is not there" section. That is worth treating as a
+regression to bisect rather than as the steady state, and it is the cheapest next check:
+the harness registration is a *direct splice* into ntdll's list, never an API call, so
+whatever finds the list is what has stopped finding it.
+
+This also confirms, from a real run rather than from the absence of import strings, that the
+protection splices the list by hand. The remaining question is unchanged and now better
+posed: **what does the splice locate, and does it still work against an ARM64EC ntdll?**
+
+### Reproducibility
+
+`/tmp/fh6-b45b.log`, 22,097 lines, one launch, 21:58:36 → 22:01:09. The run needs an
+unlocked phone, a free Steam session (the Mac's CrossOver Steam holds the same account and
+makes the guest wait up to 3 minutes at "Steam says this account is still playing"), and
+build 45 installed.
