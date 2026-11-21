@@ -7918,3 +7918,100 @@ The device also needs the approval-to-Play gap kept short for the pool: this run
 `BRK suspension lasted 4.22s` and placed an 824 MB pair, while the previous attempt with the
 same build took 40.40s between approving the JIT prompt and pressing Play and died with
 `BAD POOL`. Nothing to do with the guest.
+
+## 2026-11-21 02:00 — THE GATE WAS A PATH PREFIX: `\\.\GLOBALROOT` names no device in Wine
+
+Every probe for two days ran *inside* the protector: the VEH, the maps, `obj[+0x5d0]`, the
+decoder's key cell. All of it was downstream of a file open that never happened, three
+functions earlier. This is the run that showed it.
+
+### What the trace says
+
+`env.WINEDEBUG = -all,trace+file` in the FH6 profile, one run, 18.5 MB, 36,216 `trace:file`
+lines. The container and the image are opened like this, and nothing else is touched:
+
+```
+NtCreateFile ... name=L"\\??\\GLOBALROOT\\??\\C:\\Program Files (x86)\\Steam\\steamapps\\common\\ForzaHorizon6\\Fanatec.Devices.bin"
+get_nt_and_unix_names ... -> ret c00000cb
+NtCreateFile ... name=L"\\??\\GLOBALROOT\\??\\C:\\Program Files (x86)\\Steam\\steamapps\\common\\ForzaHorizon6\\forzahorizon6.exe"
+get_nt_and_unix_names ... -> ret c00000cb
+```
+
+`0xc00000cb` is `STATUS_BAD_DEVICE_TYPE`. The guest asked for `\\.\GLOBALROOT\??\C:\...`;
+`RtlDosPathNameToNtPathName_U_WithStatus` applied its generic local-device rule for `\\.\foo`
+— prefix `\??\` and append everything after the `\\.\` — and produced a path whose *device* is
+named `GLOBALROOT`. Nothing answers to that name, so the open fails.
+
+Windows treats `\\.\GLOBALROOT` as the NT namespace root, so `\\.\GLOBALROOT\??\C:\...` is
+simply `\??\C:\...`. Wine has no support for it at all: `GLOBALROOT` does not appear anywhere
+in the tree before this change.
+
+### Why it looked like a decryption bug
+
+With both opens failing, `f1` published no directory table. That is exactly the measured state
+that was being chased: `KEY=0000000000000000`, `isnil=01` on both maps, handler called and
+declining, container cells all zero, `init-exit=1`. Every one of those readings is a truthful
+description of the *consequence*. None of them was the cause.
+
+The same two failures also explain why the exe's own integrity check could not have passed, and
+why probing `obj[+0x5d0]` found nothing: the object was never populated because its input file
+could not be opened.
+
+### The fix
+
+`wine/dlls/ntdll/path.c`, in both spellings, because they are the same defect:
+
+- `RtlPathTypeLocalDevice` (`\\.\foo`): when the remainder is `GLOBALROOT\...`, skip the alias
+  and use the remainder as the NT path instead of prefixing `\??\`.
+- the `\\?\` early-return branch: `\\?\GLOBALROOT\Device\HarddiskVolumeShadowCopyN` is how
+  Windows itself writes these, so the same alias strip applies there.
+
+This is `dlls/ntdll`, a PE module, so it ships as a `.wcp` component
+(`tools/wcp/push-wine-to-device.sh ... --name globalroot1`, versionCode 23, hash
+`670dbeffd7a1d95d`) and needs no IPA build.
+
+### Measured, before and after, same device and same profile otherwise
+
+| | before (01:04 run) | after (01:47 run) |
+|---|---|---|
+| container KEY | `0000000000000000` | `fdfd7759bd295b75` |
+| map `isnil` | `01` (both) | `00` (both) |
+| whole run | `forzahorizon6.exe` crashed `0xC000001D` at `0x14537099C` after ~33 s | no crash, FEX still executing at 01:56:44 (9m48s after Play), no window |
+
+So the container decrypts, the maps are populated, and the illegal-instruction crash is gone.
+`dir4 nonzero` is still `0/64` in the probe, and both map walks still report `RIP not
+registered (all keys below it)` for the faulting `0x1453D8884` — that the maps are no longer
+*empty* is the change; whether the walker reads the right offsets is now a live question
+instead of an unanswerable one.
+
+### The next question, stated precisely
+
+The run does not crash and does not show a window. What is not known:
+
+- whether the registered keys are real, or the tree walk is reading the wrong node fields —
+  `all keys below it` cannot distinguish "the protector registered only lower addresses" from
+  "the probe compares the wrong field". The probe should print the first few keys it reads.
+- whether the single `Invalid instruction in entry block: 1453D8884` was resumed by the guest's
+  handler or re-translated successfully by FEX afterwards. Two handler entries were logged;
+  the protector's handler declined on its own lookup both times.
+
+### Operational finding that mattered more than it looks
+
+The evidence for all of this was only obtainable after three separate transfer defects were
+fixed, and each one had been silently costing runs:
+
+- `devicectl copy --domain-type appDataContainer` wedges — no error, no timeout, seven minutes
+  per call — while `devicectl list devices` still says connected and the screen channel keeps
+  answering. `pymobiledevice3 apps push/pull` reaches the same container and keeps working.
+- AFC refuses to open any file with `st_nlink > 1`. `startSessionLog()` hardlinks
+  `madeira-log.txt` to `logs/<program>-<stamp>.txt`, so the live log and the rotated previous
+  log are both unreadable for the entire life of a session: `logs/..._23-24-19.txt` had
+  `nlink 1` and read fine, `logs/..._01-33-25.txt` had `nlink 2` and failed with identical
+  bytes on disk. Unlinking the twin (verified by `st_birthtime`, not size — the file is being
+  appended to between the two stats) makes it readable.
+- a command backgrounded with `&` gets `/dev/null` for stdin when job control is off, so piping
+  an AFC script into a timeout wrapper fed the shell nothing at all.
+
+All three are handled in `tools/local/device-file.sh` (`get`/`put`/`logs`, every attempt
+bounded, every push verified by read-back), which `push-wine-to-device.sh` and
+`fh6-device-run.sh` now use instead of calling `iosdev app-get/app-put/mad-log` directly.

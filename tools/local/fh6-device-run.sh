@@ -46,7 +46,8 @@ command -v iosdev >/dev/null || { echo "iosdev not on PATH" >&2; exit 1; }
 # The log's path inside LiveContainer's container, and the transfer helper that can
 # still reach it when devicectl's appDataContainer domain is wedged.
 DFILE="$ROOT/tools/local/device-file.sh"
-LOG_REMOTE="Documents/Data/Application/EDAFB512-48D7-4839-98DA-E66816D6174E/Documents/madeira-log.txt"
+LOG_DIR="Documents/Data/Application/EDAFB512-48D7-4839-98DA-E66816D6174E/Documents"
+LOG_REMOTE="$LOG_DIR/madeira-log.txt"
 [ -x "$DFILE" ] || { echo "missing $DFILE" >&2; exit 1; }
 
 launch_error() {
@@ -83,12 +84,34 @@ sleep 9
 iosdev tap 605 2401 >/dev/null 2>&1   # StikDebug "Enable and Run Script"
 echo "==> JIT approved $(date +%H:%M:%S)"
 
-# Uninterrupted tail. Keep it short: see the header.
+# Uninterrupted tail. Keep it short: see the header. OCR first, because both the
+# library scroll position and which screen is showing (grid vs. detail page) vary
+# between runs, and a blind tile tap has launched the wrong app before.
 sleep 12
-iosdev tap 304 1295 >/dev/null 2>&1   # FH6 tile in the library grid
-sleep 2
-iosdev tap 755 1142 >/dev/null 2>&1   # Play
-echo "==> Play $(date +%H:%M:%S)"
+play_at() {
+    iosdev see 2>/dev/null | grep -E '^ *[0-9]+, *[0-9]+ +\[[^]]*\] +Play$' | head -1 |
+        awk '{print $1, $2}' | tr -d ','
+}
+tap_play() {
+    local xy; xy=$(play_at)
+    [ -z "$xy" ] && return 1
+    iosdev tap $xy >/dev/null 2>&1
+    echo "==> Play at ${xy% *},${xy#* } ($(date +%H:%M:%S))"
+}
+if ! tap_play; then
+    tile=$(iosdev see 2>/dev/null | grep -iE "forza|horizon" | head -1)
+    if [ -n "$tile" ]; then
+        iosdev tap "$(printf '%s' "$tile" | awk '{print $1}' | tr -d ',')" \
+                  "$(printf '%s' "$tile" | awk '{print $2}' | tr -d ',')" >/dev/null 2>&1
+        sleep 2
+        tap_play || { iosdev tap 755 1142 >/dev/null 2>&1; echo "==> Play (fixed fallback)"; }
+    else
+        iosdev tap 304 1295 >/dev/null 2>&1   # tile, measured on one layout
+        sleep 2
+        iosdev tap 755 1142 >/dev/null 2>&1
+        echo "==> Play (fixed fallback)"
+    fi
+fi
 
 # The two taps above are fixed coordinates, and they were measured on one
 # layout. They have launched the wrong target before (a session that stayed on
@@ -105,6 +128,11 @@ game_started() {
 # which is how a run once produced zero log snapshots in seven minutes. So: try
 # devicectl once, and after a single miss stop paying its timeout and go straight
 # to the app-container service for the rest of the run.
+#
+# The pmd3 route goes through `device-file.sh logs`, not a plain get: the session
+# log is hardlinked to an archive name and AFC will not open nlink > 1, so the
+# raw path reads as FILE_OPEN failed for the whole life of a session. That repair
+# is the difference between an archived run and an empty .device-runs/<tag>/.
 LOG_VIA="${LOG_VIA:-auto}"
 fetch_log() {
     local dst=/tmp/fh6-run-log.txt
@@ -118,7 +146,7 @@ fetch_log() {
         LOG_VIA=pmd3
     fi
     DEVICE_FILE_TIMEOUT=25 DEVICE_FILE_ROUTE=pmd3 \
-        "$DFILE" get "$LOG_REMOTE" "$dst" >/dev/null 2>&1 || return 1
+        "$DFILE" logs "$LOG_DIR" "$dst" >/dev/null 2>&1 || return 1
     cat "$dst"
 }
 

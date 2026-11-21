@@ -53,6 +53,30 @@ bounded() {
     wait "$pid"
 }
 
+# Same, but the command needs the piped AFC script on stdin. A command started
+# with & gets /dev/null for stdin when job control is off, so the pipe above would
+# be discarded and the shell would print nothing -- the twin repair silently
+# never ran because of exactly that. Redirect from a file instead: an explicit
+# redirect survives the backgrounding.
+bounded_in() {
+    local in="$1" secs="$2"; shift 2
+    "$@" < "$in" &
+    local pid=$!
+    local waited=0
+    while kill -0 "$pid" 2>/dev/null; do
+        if [ "$waited" -ge "$secs" ]; then
+            kill -TERM "$pid" 2>/dev/null
+            sleep 1
+            kill -KILL "$pid" 2>/dev/null
+            wait "$pid" 2>/dev/null
+            return 124
+        fi
+        sleep 1
+        waited=$((waited + 1))
+    done
+    wait "$pid"
+}
+
 devicectl_get() {
     bounded "$LIMIT" xcrun devicectl device copy from \
         --device "$DEVID" --domain-type appDataContainer \
@@ -149,23 +173,32 @@ logs)
     # log readable. The log's contents are untouched; only the second name goes.
     remote_dir="${2:-Documents/Data/Application/EDAFB512-48D7-4839-98DA-E66816D6174E/Documents}"
     out="${3:-/tmp/madeira-log.txt}"
-    listing=$(printf 'cd %s\nstat madeira-log.txt\nls logs\n' "$remote_dir" |
-        bounded "$LIMIT" "$PMD3" apps afc --udid "$DEVID" "$LC_BUNDLE" 2>/dev/null)
-    live_size=$(printf '%s\n' "$listing" | sed -n 's/^st_size: *//p' | head -1)
+    script=$(mktemp /tmp/.device-file-afc.XXXXXX)
+    printf 'cd %s\nstat madeira-log.txt\nls logs\n' "$remote_dir" > "$script"
+    listing=$(bounded_in "$script" "$LIMIT" "$PMD3" apps afc --udid "$DEVID" "$LC_BUNDLE" 2>/dev/null)
+    rm -f "$script"
+    # Match the twin by birthtime, not size: the log is being appended to while
+    # this runs, so two stats of the same inode seconds apart differ (measured
+    # 2964112 vs 2969005 during a live run). Birthtime is fixed per inode.
+    live_birth=$(printf '%s\n' "$listing" | sed -n 's/^st_birthtime: *//p' | head -1)
     names=$(printf '%s\n' "$listing" |
         grep -oE '[A-Za-z0-9._-]+-[0-9]{4}-[0-9]{2}-[0-9]{2}_[0-9]{2}-[0-9]{2}-[0-9]{2}\.txt')
-    if [ -n "$names" ] && [ -n "$live_size" ]; then
+    if [ -n "$names" ] && [ -n "$live_birth" ]; then
         # Stamps sort chronologically, so the greatest name is the session in
-        # progress -- and its twin must be the same size as madeira-log.txt.
-        # Check before deleting: an older archive name is the only copy of that
-        # run's log, so removing one that is not the live twin destroys it.
+        # progress -- and its twin must have the same birthtime. Check before
+        # deleting: an older archive name is the only copy of that run's log, so
+        # removing one that is not the live twin destroys it.
         twin=$(printf '%s\n' "$names" | sort | tail -1)
-        twin_stat=$(printf 'cd %s\nstat logs/%s\n' "$remote_dir" "$twin" |
-            bounded "$LIMIT" "$PMD3" apps afc --udid "$DEVID" "$LC_BUNDLE" 2>/dev/null |
-            sed -n 's/^st_size: *//p' | head -1)
-        if [ "$twin_stat" = "$live_size" ]; then
-            printf 'cd %s\nrm logs/%s\n' "$remote_dir" "$twin" |
-                bounded "$LIMIT" "$PMD3" apps afc --udid "$DEVID" "$LC_BUNDLE" >/dev/null 2>&1
+        script=$(mktemp /tmp/.device-file-afc.XXXXXX)
+        printf 'cd %s\nstat logs/%s\n' "$remote_dir" "$twin" > "$script"
+        twin_birth=$(bounded_in "$script" "$LIMIT" "$PMD3" apps afc --udid "$DEVID" "$LC_BUNDLE" 2>/dev/null |
+            sed -n 's/^st_birthtime: *//p' | head -1)
+        rm -f "$script"
+        if [ -n "$twin_birth" ] && [ "$twin_birth" = "$live_birth" ]; then
+            script=$(mktemp /tmp/.device-file-afc.XXXXXX)
+            printf 'cd %s\nrm logs/%s\n' "$remote_dir" "$twin" > "$script"
+            bounded_in "$script" "$LIMIT" "$PMD3" apps afc --udid "$DEVID" "$LC_BUNDLE" >/dev/null 2>&1
+            rm -f "$script"
             echo "logs: dropped hardlink twin logs/$twin (AFC will not read nlink 2)" >&2
         fi
     fi
