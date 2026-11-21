@@ -1,0 +1,14 @@
+{
+  "description": "EXPERIMENT 2026-11-21 11:2x: the reference's SMC regime, on top of the proven no-copy fix. Two changes from fh6-fex-env-nocopy.json, and only one of them is new: MADEIRA_X64_IMAGE_NOCOPY=1 is carried over because it is what removed the c0000017 pool exhaustion (the owner's 'blue screen'), so it is no longer a variable. The new variable is FEX_SMCCHECKS=full plus FEX_SMC_WRITABLE_ONLY=1 (Madeira's half of fh6-fex/0002). This port has never run that regime: our default is SMCChecks=mtrack, and the 11:0x run shows the anti-tamper never decrypting the function it faults on ([ud-decrypt] BYTES UNCHANGED eae96be61448897c), with an empty key map (KEY=0, nonzero=0/64) and the VEH handler declining. DroidDeck's Denuvo preset sets exactly this pair and the reference README says an anti-tamper/integrity error means the preset is not active. If full code checks are what makes the protector's own integrity pass succeed, this run decrypts and the #UD at 0x537099C disappears; if the log is unchanged, the decryption refusal is upstream of SMC and this axis is falsified.",
+  "version_name": "FH6 no-copy + smcfull",
+  "environment": {
+    "PROTON_NO_NTSYNC": "1",
+    "PROTON_NO_ESYNC": "1",
+    "WINE_FAST_YIELD": "1",
+    "VKD3D_FEATURE_LEVEL": "12_2",
+    "VKD3D_SHADER_MODEL": "6_9",
+    "MADEIRA_X64_IMAGE_NOCOPY": "1",
+    "FEX_SMCCHECKS": "full",
+    "FEX_SMC_WRITABLE_ONLY": "1"
+  }
+}

@@ -61,27 +61,59 @@ sleep 7
 err=$(launch_error "$(iosdev see 2>/dev/null)")
 [ -n "$err" ] && { echo "ABORT: LiveContainer shows a launch error: $err" >&2; exit 2; }
 
-run_y=""
-for attempt in 1 2 3 4 5 6; do
-    see=$(iosdev see 2>/dev/null)
-    sub=$(printf '%s\n' "$see" | grep -F "com.willfaust.madeora" | head -1)
-    if [ -n "$sub" ]; then
-        sub_y=$(printf '%s\n' "$sub" | awk '{print $2}' | tr -d ',')
-        run=$(printf '%s\n' "$see" | grep -E '  Run$' | awk -v ty="$sub_y" '{y=$2+0} y>ty-120 && y<ty+120 {print; exit}')
-        if [ -n "$run" ]; then
-            run_y=$(printf '%s\n' "$run" | awk '{print $2}' | tr -d ',')
-            break
-        fi
-    fi
-    iosdev swipe 600 2100 600 1100 >/dev/null 2>&1
-    sleep 1
-done
-[ -z "$run_y" ] && { echo "ABORT: no verified Madeira Run row" >&2; exit 1; }
+# Find the app's row by checking the screen after every small scroll, never by
+# scrolling a fixed distance and hoping.
+#
+# The list has no search box (the one that looks like one belongs to StikDebug's app
+# picker), and the old loop dragged 1000 px per attempt: with momentum that overshoots
+# on a short list, which is how a search for the game walked straight past it. The
+# fallback taps below then used coordinates measured on a single layout, and have
+# started the wrong program before.
+#
+# So: normalise to the top, then step down in 300 px increments, re-reading the screen
+# after each one. Success is the target row being visible; failure is exhausting the
+# budget, which aborts instead of tapping a guess.
+scroll_home() {
+    local i
+    for i in 1 2 3 4; do
+        iosdev swipe 600 700 600 1900 >/dev/null 2>&1
+        sleep 1
+    done
+}
 
-echo "==> Run at 1006,$run_y"
-iosdev tap 1006 "$run_y" >/dev/null 2>&1
+# Sets SEE to the screen that shows the pattern. Returns 1 if it never appears.
+find_row() {
+    local pat="$1" max="${2:-14}" i
+    scroll_home
+    for i in $(seq 1 "$max"); do
+        SEE=$(iosdev see 2>/dev/null)
+        if printf '%s\n' "$SEE" | grep -qiF "$pat"; then return 0; fi
+        iosdev swipe 600 1700 600 1400 >/dev/null 2>&1   # 300 px, small enough to stop on a row
+        sleep 1
+    done
+    return 1
+}
+
+find_row "com.willfaust.madeora" || {
+    echo "ABORT: scrolled the app list without finding Madeira" >&2
+    printf '%s\n' "$SEE" | sed 's/^/    /' >&2; exit 1; }
+
+sub_y=$(printf '%s\n' "$SEE" | grep -F "com.willfaust.madeora" | head -1 | awk '{print $2}' | tr -d ',')
+run=$(printf '%s\n' "$SEE" | grep -E '  Run$' | awk -v ty="$sub_y" '{y=$2+0} y>ty-120 && y<ty+120 {print; exit}')
+[ -z "$run" ] && {
+    echo "ABORT: Madeira's row is visible at y=$sub_y but has no Run button beside it" >&2
+    printf '%s\n' "$SEE" | sed 's/^/    /' >&2; exit 1; }
+run_x=$(printf '%s' "$run" | awk '{print $1}' | tr -d ',')
+run_y=$(printf '%s' "$run" | awk '{print $2}' | tr -d ',')
+
+echo "==> Run at $run_x,$run_y"
+iosdev tap "$run_x" "$run_y" >/dev/null 2>&1
 sleep 9
-iosdev tap 605 2401 >/dev/null 2>&1   # StikDebug "Enable and Run Script"
+# StikDebug's approval button, located the same way: read it, do not assume 605,2401.
+btn=$(iosdev see 2>/dev/null | grep -iE 'Enable and Run|Run Script' | head -1)
+[ -z "$btn" ] && { echo "ABORT: StikDebug approval button not on screen" >&2; exit 1; }
+iosdev tap "$(printf '%s' "$btn" | awk '{print $1}' | tr -d ',')" \
+          "$(printf '%s' "$btn" | awk '{print $2}' | tr -d ',')" >/dev/null 2>&1
 echo "==> JIT approved $(date +%H:%M:%S)"
 
 # Uninterrupted tail. Keep it short: see the header. OCR first, because both the
@@ -99,18 +131,46 @@ tap_play() {
     echo "==> Play at ${xy% *},${xy#* } ($(date +%H:%M:%S))"
 }
 if ! tap_play; then
-    tile=$(iosdev see 2>/dev/null | grep -iE "forza|horizon" | head -1)
+    # Every coordinate below is read from the screen, never remembered.
+    #
+    # The previous version fell back to a tile position and a Play position measured on
+    # one layout; a session once stayed on explorer.exe while the run was scored as "the
+    # game did nothing". The screen tells us where the tile and the Play button are, so
+    # ask it instead.
+    field=$(iosdev see 2>/dev/null | grep -iE 'Search your library' | head -1)
+    if [ -n "$field" ]; then
+        iosdev tap "$(printf '%s' "$field" | awk '{print $1}' | tr -d ',')" \
+                  "$(printf '%s' "$field" | awk '{print $2}' | tr -d ',')" >/dev/null 2>&1
+        sleep 1
+        clear=$(iosdev see 2>/dev/null | grep -E '\] +×$' | head -1)
+        if [ -n "$clear" ]; then
+            iosdev tap "$(printf '%s' "$clear" | awk '{print $1}' | tr -d ',')" \
+                      "$(printf '%s' "$clear" | awk '{print $2}' | tr -d ',')" >/dev/null 2>&1
+            sleep 1
+        fi
+        iosdev type "Forza Horizon" >/dev/null 2>&1
+        sleep 3
+    fi
+
+    # The keyboard covers the bottom of the screen, but the result tile sits above it,
+    # so tap the tile straight from OCR. (Escape would dismiss the keyboard but also
+    # clears the filter, which is why it is not used here.)
+    tile=$(iosdev see 2>/dev/null | grep -iE '\] +(HORIZON|FORZA) *[0-9]*$' | head -1)
     if [ -n "$tile" ]; then
         iosdev tap "$(printf '%s' "$tile" | awk '{print $1}' | tr -d ',')" \
                   "$(printf '%s' "$tile" | awk '{print $2}' | tr -d ',')" >/dev/null 2>&1
-        sleep 2
-        tap_play || { iosdev tap 755 1142 >/dev/null 2>&1; echo "==> Play (fixed fallback)"; }
-    else
-        iosdev tap 304 1295 >/dev/null 2>&1   # tile, measured on one layout
-        sleep 2
-        iosdev tap 755 1142 >/dev/null 2>&1
-        echo "==> Play (fixed fallback)"
+        echo "==> tile $tile"
+        sleep 3
     fi
+
+    see=$(iosdev see 2>/dev/null)
+    plays=$(printf '%s\n' "$see" | grep -cE '^ *[0-9]+, *[0-9]+ +\[[^]]*\] +Play$')
+    if [ "$plays" -ne 1 ]; then
+        echo "ABORT: expected exactly 1 Play after opening the game page, saw $plays" >&2
+        printf '%s\n' "$see" | sed 's/^/    /' >&2
+        exit 1
+    fi
+    tap_play || { echo "ABORT: filtered Play row has no coordinate" >&2; exit 1; }
 fi
 
 # The two taps above are fixed coordinates, and they were measured on one

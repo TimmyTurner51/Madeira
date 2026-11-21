@@ -9100,3 +9100,64 @@ FEX ml1326, environment verified in the device's `state.json`:
 Test pending: needs one launch. Read it by looking for `virtual_map_module`'s status — a load is
 the whole point, so the pass condition is `[x64-image] ... mapped without a pool copy` followed by
 no `EXHAUSTED`, not the absence of the `#UD`.
+
+## Result: no-copy fixes the load; the #UD is a genuine ciphertext decode (2026-11-21 11:10)
+
+`MADEIRA_X64_IMAGE_NOCOPY=1` does what it was deployed for. Run `.device-runs/nocopy4/002.log`:
+
+```
+[x64-image] L"\??\C:\windows\system32\dockhost.exe" 0x1266c0000+0xb7000 mapped without a pool copy
+```
+
+and no `[jit-pool] EXHAUSTED`, no `c0000017`. The owner's empty-desktop "blue screen" was the
+179.8 MB `SizeOfImage` claim dying 6.8 MB short; with the claim gone the process loads and runs
+5,425 guest blocks. So the blue screen is closed.
+
+**What the #UD actually is.** The chain is now read off the log rather than inferred, and it
+retracts a tempting misreading. `[ill_handler] ILL at pc=0x12d9ac4e8` is *FEX's own* `UDF` in a
+generated block — the instruction FEX emits for an opcode it could not decode. Our handler then
+reconstructs the guest RIP from `x6` (`L1 entry: guest=0x14537099c (guest==x6? 1 host==pc? 0)`)
+and raises `#UD` with that address. So `0x537099C` is the *guest address whose bytes failed to
+decode*, not a JIT code-buffer that went stale; the "replaced buffer still linked" story from
+fh6-fex/0004 does not apply. `[entry-invalid]` confirms it by reading guest memory at fault time:
+
+```
+[entry-invalid] entry=14537099C decoded=1 bytes=ea e9 6b e6 14 48 89 7c 24 10 55 48 8b ec 48 83
+```
+
+Those first five bytes are poison; the tail is a valid x64 prologue (`mov [rsp+0x10],rdi; push rbp;
+mov rbp,rsp; sub rsp,...`). That is a protected function whose entry stub was never replaced —
+i.e. the anti-tamper decided not to decrypt it. `[ud-decrypt]` agrees: `BYTES UNCHANGED
+(eae96be61448897c) -- the protection never decrypted this function`.
+
+The protector raises its own `c000001d` from a `0x4000` committed page of a private 16 MB region
+(`[exc-disp] raise ... addr=0x12d9ac4e8` in this run, `0x12fdb04e8` in the previous one — it moves
+with the region base, so it is the protector's stub, not game code), registers exactly one VEH
+(`0x1453CD858`), and that handler returns 0 / `CONTINUE_SEARCH`. Its own decrypt container is empty
+at that moment: `KEY=0`, `dir4` head points at itself, `nonzero=0/64`. `UnhandledExceptionFilter`
+then returns 0 and the pseudo-process terminates with `0xc000001d`.
+
+## Result: FEX_SMCCHECKS=full does not restore decryption (negative)
+
+Deployed `tools/wcp/fh6-fex-env-nocopy-smc.json` (no-copy carried over as the proven baseline, so
+the single new axis is the reference's SMC regime) and ran `.device-runs/smcfull1/002.log`. The
+regime was genuinely active — `[wcp-env] FEX_SMCCHECKS=full FEX_SMC_WRITABLE_ONLY=1` and the run
+grew from 27,518 to 36,844 lines of work — and the outcome is byte-for-byte the same failure:
+
+```
+[veh-add] #1 func=00000001453CD858
+Invalid instruction in entry block: 14537099C
+[dec-map] container KEY=0000000000000000 ... nonzero=0/64
+[veh-chain] handler 00000001453CD858 -> 0 (CONTINUE_SEARCH: declined)
+```
+
+One `[entry-invalid]`, one terminate, `exit_code=0xc000001d`. So full code checks are not what
+makes this protector's integrity pass succeed, and the SMC axis is falsified for *this* symptom.
+It is not wasted: `full` costs enough to show the setting reached the JIT, and the reference's
+Denuvo preset claim ("an anti-tamper/integrity error means the preset is not active") is now
+measured on our side rather than assumed.
+
+**Consequence for the next probe.** Decryption is refused before any SMC question is asked, so the
+instrument has to sit on the protector's init, not on code validation: find what it needs that an
+iOS Wine session does not give it (its container is empty and the stub it raises from is its own).
+The loader/syscall side is where the difference from the working DroidDeck run can live.
