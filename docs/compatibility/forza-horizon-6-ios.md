@@ -8680,3 +8680,59 @@ never logged. A widened RW-pool test now exists in `build/ntdll-unix/signal_arm6
 (`[rip-rwalias]` ml1317); it is expected to stay silent for *this* bug, and will only fire if a
 future RIP actually tracks the base.
 
+
+### NARROWED: `State.rip` is correct; the corruption is in the RIP handed to compilation
+
+Probe `ml1315` (pre-existing) and `ml1318` (new) split the handoff at its two seams, and the
+answer is unambiguous. Run `ecdin1`, one launch:
+
+```
+[veh-chain] ml1312 handler ... -> CONTINUE_EXECUTION: decrypted, resuming  Rip=0x70692D0020
+[veh-resume] ml1313 rip=0x70692D0020 e9c48b48 dc10885f ...        <- decrypted code present
+[set-ctx] ml946 req pc=0x70692d0020 ... frame pc=0x70692d0020
+[ec-bounce] ml944 handoff ctx pc=0x70692d0020 sp=0x706668eac8
+[ec-hop] ml1314 armPc=0x70692D0020 -> x64Rip=0x70692D0020 (identical=1)
+[ec-sync] ml1318 ctx.Rip=0x70712e0020 has_CONTROL=true state.rip_before=...
+[ec-sync] ml1318 AFTER load: ctx.Rip=0x70712e0020 -> state.rip=0x70712e0020 match=true
+[fe-rip] ml1315 GuestRIP=0x70692d0020 frame.rip=0x70692d0020 same=true   <- FIRST compile, correct
+[guest-rwx] #2 0x70692d0000+0x4000 prot=r-x -- applying r-- instead
+[fe-rip] ml1315 GuestRIP=0x70453d8887 frame.rip=0x70692d0020 same=false  <- SECOND compile
+NoExec instruction in entry block: 70453D8887
+```
+
+So, precisely:
+
+- Wine's VEH, the ARM64 context conversion, `BeginSimulation` and `LoadStateFromECContext` are
+  **all correct**, end to end. `ContextFlags=0x10000b` includes `CONTEXT_CONTROL`, and the
+  `CONTEXT_CONTROL` guard in `LoadStateFromECContext` is satisfied -- `state.rip` really is
+  written with the arena address (`match=true`).
+- The FIRST block compiled after the handoff is the arena, at the right address.
+- The SECOND compile is handed `0x70453d8887` **while `State.rip` still holds the arena**. That
+  is the whole bug in one line: the RIP *argument* to `CompileBlock` diverges from the emulated
+  state. Nothing upstream of `CompileBlock` needs to be fixed.
+
+**This retires a long-standing model.** The previous working hypothesis was that `State.rip` (or
+`CurrentFrame->State.rip`) was being clobbered between `pBeginSimulation` and the frontend
+decode. It is not. `frame.rip` is correct at the moment of the bad compile. Any future session
+should start at `CompileBlock`'s RIP argument and the emitted dispatcher site that supplies it
+(x2 in the `NoBlock` path), not at the context handoff.
+
+**Why `0x70453d8887` specifically.** It is the invariant band form of a real page: the image
+mapping `0x1453d8887` is a committed `PAGE_EXECUTE_READ` `MEM_IMAGE` (`[av-region] image-side
+00000001453D8887 base=00000001453D8000 size=0000000000FC4000 prot=00000020 type=01000000`), and
+`0x70453d8887 == 0x7000000000 + (0x1453d8887 & 0xffffffff)`. Wine answers a query for it with
+"unmapped", consistent with the documented fact that Wine has no view of pool/band addresses
+(`MEM_RESERVE/PAGE_NOACCESS`, `AllocationBase=0`). So the bad RIP is a truncated session-constant
+VA, which is why it is invariant while every pool base moves.
+
+**Not the arena branch either.** The decrypted first instruction is a `JMP rel32` and it is
+re-randomised per launch (`e9 c4 8b 48 d2` -> target `0x7045768be9`; `e9 c4 8b 48 dc` -> target
+`0x7045758be9`). Neither target is `0x70453d8887`, so the bad RIP does not come from the code the
+VEH just decrypted. It arrives from a dispatcher compile request.
+
+**Next probe (already built):** `ml1319` logs, only when `GuestRIP != Frame->State.rip`,
+`GuestRIP`, `frame.rip`, the host return address of `CompileBlock` and that address's offset into
+the RX pool. Two distinct call sites are already visible in the unfiltered variant
+(`host_ret=0x12d9b8354`, not in the pool -- the PE's own EC entry code in `Module.S` -- and
+`host_ret=0x1794a9d34`, in the pool at offset `0x2d4a9d34` -- the emitted dispatcher), so the
+return address alone discriminates "EC entry path" from "normal NoBlock dispatch".
