@@ -6335,16 +6335,103 @@ void *ios_jit_pool_copy_owner(const void *addr, void **pe_base_out)
 }
 
 /* Reverse-translate a JIT pool address back to the original PE address.
- * Used when PE code passes ADRP-computed addresses to syscalls. */
+ * Used when PE code passes ADRP-computed addresses to syscalls.
+ *
+ * ml1402 PAGE CACHE. This is on the syscall path (every ADRP-computed pointer
+ * a guest hands to NtProtectVirtualMemory/NtQueryVirtualMemory) and on the
+ * fault path, and the entries are 0x660 bytes each with the live ones
+ * scattered over ~200 KB, so a linear scan is 100+ cache misses per call.
+ * A wedged guest that faults or queries in a tight loop then pegs a core
+ * entirely inside this function: measured on the iPhone 17 Pro as
+ * `[thread-stacks] pc=ios_jit_reverse_translate_addr+0x1c` at 99-99.7% CPU with
+ * ios_jit_mapping_count >= 121, sampled at +0x1c/+0x28/+0x44 (three different
+ * iterations of the same scan, i.e. consecutive calls), while the dock's
+ * launch host never started.
+ *
+ * A hit is only a HINT: it names a slot, and the live fields of that slot are
+ * re-read and re-checked before the answer is returned. Table entries are
+ * written in place (tombstoned, reused, resized), so a cached slot may name a
+ * different image or a dead range by now -- validating against the current
+ * jit_base/size/pe_base makes that a miss, never a wrong address. No
+ * invalidation hooks are needed, which is the point: every mutation site would
+ * have to remember to bump a generation counter, and one that forgot would
+ * hand out a stale translation.
+ *
+ * MADEIRA_XLATE_CACHE=0 disables the cache (restores the plain scan). */
+#define IOS_JIT_XLAT_CACHE 1024
+static struct { uintptr_t page; unsigned int slot; } ios_jit_xc[IOS_JIT_XLAT_CACHE];
+
+static void ios_jit_reverse_hot( uintptr_t a, void *ra )
+{
+    /* Rate-limited caller report: which code drives the storm. Reported both as
+     * a raw address and as an image-relative offset, so it can be resolved
+     * without knowing the runtime slide (`nm -n` on the dylib, or the log's own
+     * symbolizer).
+     *
+     * `ra` is passed in: __builtin_return_address(0) evaluated HERE would name
+     * this function's caller (reverse_translate itself), which is the one
+     * address that is always the same and therefore useless. */
+    static unsigned long long calls;
+    static unsigned int lines;
+    unsigned long long n = __atomic_add_fetch( &calls, 1, __ATOMIC_RELAXED );
+    if (!(n & 0x3fffff) && __atomic_load_n( &lines, __ATOMIC_RELAXED ) < 6)
+    {
+        void *fb = NULL;
+        const char *fn = "?";
+        Dl_info di;
+        if (dladdr( ra, &di ))
+        {
+            fb = di.dli_fbase;
+            if (di.dli_fname) fn = di.dli_fname;
+        }
+        __atomic_add_fetch( &lines, 1, __ATOMIC_RELAXED );
+        dprintf( 2, "[revxlate] ml1402 hot n=%llu addr=%p caller=%p img=%s+0x%llx maps=%d\n",
+                 n, (void *)a, ra, fn,
+                 fb ? (unsigned long long)( (uintptr_t)ra - (uintptr_t)fb ) : 0ull,
+                 ios_jit_mapping_count );
+    }
+}
+
 void *ios_jit_reverse_translate_addr(const void *addr)
 {
+    static int cache_on = -1;
+    uintptr_t a = (uintptr_t)addr;
+    unsigned int ci;
     int i;
+
+    if (cache_on < 0)
+    {
+        const char *e = getenv( "MADEIRA_XLATE_CACHE" );
+        cache_on = !(e && e[0] == '0');
+    }
+    if (ios_jit_mapping_count > 0) ios_jit_reverse_hot( a, __builtin_return_address( 0 ) );
+
+    if (cache_on)
+    {
+        ci = (unsigned int)( ( a >> 12 ) * 2654435761u ) % IOS_JIT_XLAT_CACHE;
+        if (ios_jit_xc[ci].page == ( a >> 12 ))
+        {
+            unsigned int s = ios_jit_xc[ci].slot;
+            if (s < (unsigned int)ios_jit_mapping_count)
+            {
+                const struct ios_jit_mapping *m = &ios_jit_mappings[s];
+                uintptr_t jb = (uintptr_t)m->jit_base;
+                if (m->pe_base && a >= jb && a < jb + m->size)
+                    return (void *)( (uintptr_t)m->pe_base + ( a - jb ) );
+            }
+        }
+    }
+
     for (i = 0; i < ios_jit_mapping_count; i++)
     {
-        uintptr_t a = (uintptr_t)addr;
         uintptr_t jit_base = (uintptr_t)ios_jit_mappings[i].jit_base;
         if (a >= jit_base && a < jit_base + ios_jit_mappings[i].size)
         {
+            if (cache_on)
+            {
+                ios_jit_xc[ci].page = a >> 12;
+                ios_jit_xc[ci].slot = (unsigned int)i;
+            }
             return (void *)((uintptr_t)ios_jit_mappings[i].pe_base + (a - jit_base));
         }
     }

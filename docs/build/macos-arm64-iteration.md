@@ -1092,3 +1092,25 @@ has them, though `wine/dlls/kerberos` and `wine/dlls/msv1_0` both exist upstream
 unixlibs need krb5/gssapi, which is presumably why they were dropped. Not proven to be
 fatal (the fault that follows is a NULL indirect call from host code, lr=0x153a99a44), but
 it is a fidelity gap in the 64-bit farms that a real Windows install does not have.
+
+### The spin lives in Madeira, not in the guest: `ios_jit_reverse_translate_addr`
+
+Finding the spinner's stack named the function outright:
+
+```
+[thread-stacks] port=0xc59b pc=Madeira.debug.dylib`ios_jit_reverse_translate_addr+0x1c run=1 cpu=997
+[thread-stacks] port=0xc59b pc=Madeira.debug.dylib`ios_jit_reverse_translate_addr+0x28 run=1 cpu=997
+[thread-stacks] port=0xc59b pc=Madeira.debug.dylib`ios_jit_reverse_translate_addr+0x44 run=1 cpu=997
+```
+
+That is the whole function (`virtual_ios.c:6339`): `adrp/ldr` of the count, then the 0x660-stride loop body at +0x1c (skip), the range *test* at +0x28, and the hit at +0x44. Sampling it at three different offsets means three different iterations of one scan, i.e. consecutive calls, not a hang inside one call. The loop is bounded by `ios_jit_mapping_count`, which the same log shows at 121+ live mappings and 512 capacity, so a single call is bounded work — the guest is calling it in an unbounded loop, and the dock's launch host never gets its thread back.
+
+The caller is not identifiable from the report: `[spin] BlockBegin=0x20676e696c6c6163` is a TEXT address (`"calling "`), because the spinning thread has no FEX state (`x28=0x15108eea0` points at a Wine debug-format string table, and `TS+0x0..0x1e0` decodes as `"calling %s\n"`, `"TEB handle %p ..."`, `"RtlRestoreContext"`, `"removing TEB frame: %p"`, `"RtlUnwindEx"` … — the `TRACE`/`ERR` format strings, not a CPU state). So the spinner is a *guest* thread in Wine code whose return address is what matters, and the sampler's FEX-based RIP reconstruction cannot answer that.
+
+FIX (ml1402): a 1024-entry, direct-mapped page cache in front of the scan. Mappings are 0x660 bytes each, so with 100+ live entries the live ones are scattered over ~200 KB and every syscall/fault path touching this function is a guaranteed ~100 deduped cache misses. A hit is only a *hint* naming a slot: the slot's live `pe_base`/`jit_base`/`size` are re-read and re-validated before the answer is returned, so a tombstoned, reused, or resized entry becomes a miss rather than a wrong translation — no invalidation hooks, which is the point, since a mutation site that forgot to bump a generation counter would silently hand out a stale address.
+
+`MADEIRA_XLATE_CACHE=0` restores the plain scan. A/B on the local x64-child repro (the iOS topology) is identical both ways — same three zero-bitmap faults, same `0xC0000005`, no output file — so the cache is behaviour-neutral on a workload that exercises it heavily. The page cache cannot be blamed for anything it does not change.
+
+Instrumentation: `[revxlate] ml1402 hot n=... caller=<img>+0xNNN maps=N` after every 4M calls (max 6 lines per process), resolved with `dladdr`, so the *driver* of the storm is named on the next device run. The address is passed in rather than taken with `__builtin_return_address(0)` inside the reporter, which would have named the reporter's own caller (`reverse_translate` itself) — the one address that is always the same.
+
+One local/ddevice divergence to keep in mind while reading the repro: in `repro-x64-child.sh` the three remaining `peb->EcCodeBitMap=0x0` faults are on the SESSION PEB (`0x71ffff0000`), which never passes through `wine_ios_child_main` and so is not covered by the build-38 fix. On the device the session PEB does get a bitmap and those faults were gone. Do not read the local line as a regression of that fix.
