@@ -6783,3 +6783,38 @@ guard precedes the store (ordering, not just presence) and that there is exactly
   `NtGdiCreateBitmap`, and
 * no `alloc_gdi_handle` frame in any `[mach_exc] sym pc=`, and
 * the launch host getting past `get_desktop_window` into dock/user32 start-up.
+
+### The build-43 log had a SECOND fault of the same class (build 45)
+
+Build 44's fix covered the allocator, but re-reading the same build-43 log turned up a
+twin crash one frame later, in the *reader*:
+
+```
+get_any_obj_ptr+0xa8   ldrb w9,[x8,#0xe]
+x8 = 0x78              fault addr 0x86
+```
+
+`0x78` is `handle_index(5) * sizeof(GDI_HANDLE_ENTRY)` added to a NULL table — the same
+arithmetic, in `handle_entry()`. Two things follow, and neither is what build 44 assumed:
+
+1. `get_any_obj_ptr()` **does** call `win32u_gdi_check_publish()` first, so this fault
+   proves the lazy `gdi_init()` can genuinely **fail** on device (it prefers a named
+   section, which needs the wineserver). Guarding the allocator was necessary but not
+   sufficient: a process can reach a *lookup* with no table at all.
+2. gdi32 validates handles on the **client** side (`wine/dlls/gdi32/objects.c`) before any
+   `NtGdi` call could reach `check_publish()`. That path produced the build-41
+   `gdi32.dll+0x335ac` fault (`x9 = 0x2a0`, fault `0x2ae`) and was still unguarded.
+
+Both copies of `handle_entry()` now return NULL when the table is absent, which is exactly
+what Windows reports for a handle that does not exist, so callers degrade to
+`GetStockObject`/`ERROR_INVALID_HANDLE` behaviour instead of dying. `dump_gdi_objects()` got
+the same guard so a diagnostic cannot become the crash. Pinned by three new assertions in
+`tests/host/check-gdi-shared-weld.py` (one per copy, plus the diagnostic), each of which
+also checks the guard precedes the table read.
+
+Shipped in build 45 (`0.2.0 (45)`). What to look for:
+
+* no `get_any_obj_ptr` **or** `alloc_gdi_handle` frame in any `[mach_exc] sym pc=`, and
+* GDI calls returning 0 instead of faulting, i.e. a log that continues past the point
+  build 43 died even if GDI objects are unavailable.
+

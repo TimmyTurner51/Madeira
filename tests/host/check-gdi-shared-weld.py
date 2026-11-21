@@ -185,6 +185,41 @@ check(ens.index("gdi_init();") < ens.index("NtAllocateVirtualMemory("),
 check("static int busy;" in ens and "if (busy) return NULL;" in ens,
       "the fallback stays re-entrancy guarded")
 
+# --- every handle LOOKUP survives a missing table --------------------------
+# Build 43 carried a second fault of exactly the same class, one frame after the
+# allocator one, in the reader this time:
+#
+#   get_any_obj_ptr+0xa8   ldrb w9,[x8,#0xe]   x8 = 0x78,  fault addr 0x86
+#
+# 0x78 is handle_index(5) * sizeof(GDI_HANDLE_ENTRY) with a NULL table. Note
+# get_any_obj_ptr DOES call win32u_gdi_check_publish() first, so this proves the
+# lazy init can FAIL on device (it wants a named section and the wineserver),
+# which is precisely why the lookup needs its own guard.
+#
+# Both copies of the lookup are pinned: win32u's (every NtGdi path) and gdi32's
+# (client-side validation, the build-41 gdi32+0x335ac fault). The client copy
+# matters because it runs before any NtGdi call could reach check_publish().
+def guarded(text, start, label):
+    body = text[text.index(start):]
+    body = body[:body.index("\n}\n") + 3]
+    guard = body.find("if (!gdi_shared) return NULL;")
+    deref = body.find("Handles[idx].Type")
+    check(guard != -1, f"{label} handle_entry refuses to index a NULL table")
+    check(guard != -1 and deref != -1 and guard < deref,
+          f"{label} the guard runs before the table is read")
+
+guarded(gdiobj, "static inline GDI_HANDLE_ENTRY *handle_entry( HGDIOBJ handle )", "win32u's")
+guarded(gdi32, "static inline GDI_HANDLE_ENTRY *handle_entry( HGDIOBJ handle )", "gdi32's")
+check("if (!gdi_shared) return NULL;" in gdi32,
+      "gdi32's lookup is guarded too (client-side validation runs first on device)")
+# dump_gdi_objects walks the table through next_unused; it is diagnostic-only
+# but reachable from the TRACE_ON path on an out-of-handles error, so it must
+# not turn a diagnostic into a crash.
+dump = gdiobj[gdiobj.index("static void dump_gdi_objects( void )"):]
+dump = dump[:dump.index("\n}\n") + 3]
+check("if (!gdi_shared) return;" in dump,
+      "dump_gdi_objects does not walk a NULL table")
+
 print()
 if FAILS:
     print("%d failure(s)" % len(FAILS))
