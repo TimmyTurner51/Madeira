@@ -8143,45 +8143,49 @@ consults `ios_guest_rwx_data_enabled()`, so the env can only disable the pool-ba
 puts the guest at `0x70453D8887`, the exec strip is not the lever. Do not re-run this A/B; the
 switch has been restored to default and the profile verified by read-back.
 
-### The exec AV is downstream of a failed data read
+### The fault before the AV is a #UD, not a bad read
 
 `WINEDEBUG=+virtual` in the wine component needs no build and pays for itself: the log grows from
-3 MB to 28 MB and the fault counter shows the two faults in sequence.
+3 MB to 28 MB and the fault counter shows the two faults in order, reproducibly (same addresses,
+same counter values, two runs):
 
 ```
-[fault_rip] cnt=151 rip=0x1453D8884 pc=0x12c1ac4e8 addr=0xD4400000 kr=1(INVALID_ADDRESS)
-            entryprot=5 nowprot=5 region=0x100EC8000+0xC000          <- image code, bad data read
-[fault_rip] cnt=153 rip=0x70453D8887 ...                             <- the exec AV, three later
+[fault_rip] cnt=151 rip=0x1453D8884 ... addr=0xD4400000 kr=1(INVALID_ADDRESS)
+[exc-disp]  raise tid=00e4 code=c000001d ...        <- STATUS_ILLEGAL_INSTRUCTION
+[veh-chain] #1 code=c000001d addr=00000001453D8884  handler=00000001453CD858
+[fault_rip] cnt=153 rip=0x70453D8887 ... kr=1(INVALID_ADDRESS) <== UNMAPPED AT ENTRY
 ```
 
-The guest is executing the **image** address `0x1453D8884` — the same instruction the #UD used to
-land on — and it needs memory at `0xD4400000`, which is not mapped. Only after that does it branch
-to the band address. So `0x70453D8887` is a consequence of a register being filled from a read that
-faulted, not the root failure. Chasing the band address directly was chasing the symptom.
+Two corrections to an earlier reading of this, both mine:
 
-Two useful traces around it:
+- The exception delivered at `cnt=151` is **`c000001d` (#UD)**, not an access violation. `0xD4400000`
+  and `kr=1` on that `[fault_rip]` line are the *host* Mach fault's address and code; the guest is
+  executing `0x1453D8884` and takes an illegal-instruction trap. So there is no "failed data read at
+  0xD4400000" to chase — that address is an artifact of how the host fault was attributed.
+- The #UD is **handled**: `[veh-chain]` shows the protector's own handler `0x1453CD858` receiving it,
+  which is ordinary for a UD2-obfuscated protector (the handler's decoded UD2 path reads
+  `ContextRecord->Rip` at `+0xf8`, checks for `0F 0B` and resumes at `+2`). Execution continues to
+  `cnt=153`.
 
-```
-trace:virtual:try_map_free_area Found free area is already mapped, start 0x703d440000.
-trace:virtual:try_map_free_area Found free area is already mapped, start 0x704d440000.
-00e4:err:virtual:NtProtectVirtualMemory NtProtectVirtualMemory(orig=0x1453d8000 reversed=0x1453d8000 sz=0x4000 prot=0x20)
-```
+So the sequence is: protector takes a #UD at its own address, its handler resumes, and the next thing
+it does is branch to `0x70453D8887`, where nothing is mapped. The band address is the failure; the
+#UD before it is the protector working as designed.
 
-The first two are Wine trying to place the guest's `0xD4400000` at the band addresses that encode it
-(`0x703...` / `0x704...` + low 32 bits) and finding them occupied — the same
-`0x70<<32 | low32` shape as the AV, which means the band rebasing of a *low* guest address is
-ordinary here and not by itself evidence of corruption. The third rules out the reversal path:
-`ios_jit_reverse_translate_addr()` is applied to every `NtProtectVirtualMemory`, and for
-`0x1453D8000` it returns the input unchanged, so it is not what manufactures the band address.
+What `0xD4400000` *is not*: an allocation the guest asked Wine for. Across **31,448**
+`NtAllocateVirtualMemory` calls in a full run, **zero** specified an explicit base below 4 GB, and no
+`NtMapViewOfSection` used a low base either. Nothing in Wine ever placed a mapping at `0xD4400000`.
 
-`Found free area is already mapped` is TRACE, so it is invisible normally: **88,512** of them in a
-180 s run, which is the known arena hunt (a failed `mmap` per candidate, each logged only at TRACE).
-It is a cost, not a correctness finding.
+Also ruled out: `ios_seed_syscall_stub_slots()` reporting "seeded 1 dispatcher slot(s)" is correct
+behaviour, not a defect — it writes only slots that are still zero and counts distinct variables, and
+the sweep finds one such variable in ntdll. Do not chase the count.
 
-So the open question is now narrow and different from before: **what is supposed to be at
-`0xD4400000`, and who was supposed to map it?** The next probe belongs on that address, not on the
-band address: `VirtualQuery(0xD4400000)` at fault time, plus the guest's register dump at
-`cnt=151` (which the existing `[fault_rip]` line already reaches — `pc=0x12c1ac4e8` is the host PC).
+The band encoding is worth stating precisely, because it explains the shape: `0x70453D8887` and
+`0x1453D8887` share all 32 low bits (`0x453D8887`). That is what `0x70 << 32 | low32(addr)` produces,
+and `0x7000000000..0x7400000000` is the guest VA carve band (`CARVE_HI = 0x7000000000`). The most
+consistent explanation of the whole sequence is that the protector branches to a **32-bit-truncated**
+form of its own address (`0x453D8887`), Wine's low-address handling bands that to `0x70_453D8887`, and
+nothing is mapped there — so the trap arrives with a RIP that has no entry in the protector's decrypt
+maps (highest `obj` key `0x1453D52DC`, 13,739 bytes below), and its handler declines.
 
 ### What the dir4 probe actually found
 
