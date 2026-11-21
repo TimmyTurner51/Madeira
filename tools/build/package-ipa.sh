@@ -23,8 +23,15 @@ for path in "${required[@]}"; do
   [[ -f "$path" ]] || { echo "ERROR: required build artifact missing: $path" >&2; exit 1; }
 done
 
-# FH6 hashes kernel32 export names for wine_get_unix_file_name. Windows does
-# not export it; leaving the Wine name makes the game skip decrypt VEH setup.
+# kernel32 export names: keep them as built (2026-11-21).
+#
+# This used to rename wine_get_unix_file_name -> xine_*, on the belief that the
+# protector's FNV hash probe finding it skipped decrypt-VEH setup. A device A/B
+# with nothing else changed measured the opposite: with the name hidden there
+# are ZERO [veh-add] lines and an empty chain for the whole session, and with it
+# visible the protector registers image+0x53CD858 (the decryptor) immediately.
+# Both working references are Wine and both export the name. The tool now keeps
+# names by default; MADEIRA_HIDE_WINE_EXPORTS=1 restores the old rename.
 python3 "$ROOT/tools/wcp/hide-wine-exports.py" \
   "$ROOT/app/Madeira/arm64ec-windows/"*.dll \
   "$ROOT/app/Madeira/aarch64-windows/"*.dll \
