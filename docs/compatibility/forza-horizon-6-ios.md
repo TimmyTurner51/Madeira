@@ -8799,3 +8799,25 @@ attempts colliding with the JIT pool band, and the allocator's 1GB-stride scan n
 They are not yet shown to cause the fault (a fallback mapping does succeed and the VEH registers
 immediately before it), but the band is clearly contended and is the reason the same guest VA lands
 at different host addresses between runs.
+
+**`wine/arm64ec-frame-regs.patch` is now on device, and changes nothing yet.** The IPA deploy
+(`dev-install-ipa.sh --from-app`, build 48) succeeded and the reinstalled app did **not** revert the
+FEX bundle copy (verified: bundle `xtajit64.dll` sha256 `1069ee1c…` == the local ml1322 build). The
+patch is genuinely compiled in — `signal_arm64_ios.c` builds to `signal_arm64.o`, and that object
+carries 5 relocations to `ios_is_arm64ec_cur` against 2 at baseline, which is the three guards this
+patch adds. A run with both halves live (`.device-runs/fh6frameregs/004.log`) reproduces the
+identical fault, byte for byte:
+
+```
+[port] fh6-fex 0001 L1-mask-sync + 0002 ContainsWritableCode + 0004 trampoline-VMA-fallback rev=ml1322
+[entry-invalid] bytes=ea e9 6b e6 14 48 89 7c 24 10 55 48 8b ec 48 83
+[store-noalias] #1 addr=0xd4400000 insn=0xd4400000 NO pool/anon alias
+```
+
+Same five wrong bytes, same `[store-noalias]`, zero occurrences of the phantom `0x70453d8887`. So the
+frame-regs patch is not a regression and not the missing piece: the reference package needed it for a
+mid-session disappearance, which is a later failure than the one we are stuck behind.
+
+Worth noting for the next run: `alloc-fail`/`STATUS_CONFLICTING_ADDRESSES` fell from 507 in
+`port0003` to 4 here, with the guest VA landing at `0x70730E099C` instead of `0x14537099C`. The fault
+moved with it, which is more evidence the address is not the variable — the dropped store is.
