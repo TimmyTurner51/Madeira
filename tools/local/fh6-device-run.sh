@@ -163,6 +163,18 @@ fetch_log() {
     cat "$dst"
 }
 
+# The rotated copy of the previous run's log. A launch renames madeira-log.txt to
+# this name before truncating the original, so a crash leaves the interesting run
+# here and an empty file at LOG_REMOTE.
+fetch_log_prev() {
+    local dst=/tmp/fh6-run-log-prev.txt
+    LOG_PREV_REMOTE="$LOG_DIR/madeira-log.prev.txt"
+    DEVICE_FILE_TIMEOUT=30 DEVICE_FILE_ROUTE=pmd3 \
+        "$DFILE" get "$LOG_PREV_REMOTE" "$dst" >/dev/null 2>&1 || return 1
+    cat "$dst"
+}
+PREV_TRIED=0
+
 seen=""
 for attempt in 1 2 3; do
     sleep 6
@@ -198,6 +210,22 @@ while [ $SECONDS -lt $end ]; do
     n=$((n + 1))
     out=$(fetch_log)
     if [ -z "$out" ]; then
+        # ROTATION, NOT SUCCESS. Every launch moves madeira-log.txt to
+        # madeira-log.prev.txt and truncates the current file, so after a crash
+        # the current file is 0 bytes and the run that just died is in .prev.
+        # This loop used to `continue` on an empty read, which lost exactly the
+        # run it was watching: on 2026-11-21 six consecutive launches archived
+        # nothing while madeira-summary.txt reported the crash each time. Read
+        # .prev once the current file goes empty -- once, so a genuinely empty
+        # session cannot loop two 4MB reads per poll.
+        if [ "$PREV_TRIED" = 0 ]; then
+            PREV_TRIED=1
+            out2=$(fetch_log_prev)
+            if [ -n "$out2" ]; then
+                printf '%s' "$out2" > "$ARCHIVE/$(printf '%03d' "$n").log"
+                echo "==> archived the rotated log (madeira-log.prev.txt)"
+            fi
+        fi
         continue                      # app gone or fetch failed; keep the last good copy
     fi
     printf '%s' "$out" > "$ARCHIVE/$(printf '%03d' "$n").log"
