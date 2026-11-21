@@ -84,6 +84,44 @@ sleep 2
 iosdev tap 755 1142 >/dev/null 2>&1   # Play
 echo "==> Play $(date +%H:%M:%S)"
 
+# The two taps above are fixed coordinates, and they were measured on one
+# layout. They have launched the wrong target before (a session that stayed on
+# explorer.exe while the run was scored as "the game did nothing"), so check that
+# the game actually started and fall back to OCR if it did not. Cost matters:
+# each attempt must stay cheap, because the JIT pool dies if nothing is pressed
+# for ~30s, so the retries are OCR-only and bounded.
+game_started() {
+    [ -n "${1:-}" ] && printf '%s' "$1" | grep -qa "forzahorizon6.exe"
+}
+
+seen=""
+for attempt in 1 2 3; do
+    sleep 6
+    seen=$(iosdev mad-log 2>/dev/null)
+    game_started "$seen" && break
+    [ "$attempt" = 3 ] && break
+    see=$(iosdev see 2>/dev/null)
+    # The tile is the grid entry whose caption mentions the game; "Play" is the
+    # launch button on its detail sheet.
+    tile=$(printf '%s\n' "$see" | grep -iE "forza|horizon" | head -1)
+    play=$(printf '%s\n' "$see" | grep -E '^ *[0-9]+, *[0-9]+ +\[[^]]*\] +Play$' | head -1)
+    if [ -z "$play" ] && [ -n "$tile" ]; then
+        tw=$(printf '%s' "$tile" | awk '{print $1}' | tr -d ',')
+        th=$(printf '%s' "$tile" | awk '{print $2}' | tr -d ',')
+        iosdev tap "$tw" "$th" >/dev/null 2>&1
+        sleep 2
+        see=$(iosdev see 2>/dev/null)
+        play=$(printf '%s\n' "$see" | grep -E '^ *[0-9]+, *[0-9]+ +\[[^]]*\] +Play$' | head -1)
+    fi
+    if [ -n "$play" ]; then
+        pw=$(printf '%s' "$play" | awk '{print $1}' | tr -d ',')
+        ph=$(printf '%s' "$play" | awk '{print $2}' | tr -d ',')
+        echo "==> OCR retry: Play at $pw,$ph"
+        iosdev tap "$pw" "$ph" >/dev/null 2>&1
+    fi
+done
+game_started "$seen" && echo "==> game process seen" || echo "==> WARNING: forzahorizon6.exe never appeared"
+
 n=0
 end=$((SECONDS + TIMEOUT))
 while [ $SECONDS -lt $end ]; do

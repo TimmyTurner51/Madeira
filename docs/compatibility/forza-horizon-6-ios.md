@@ -7687,6 +7687,61 @@ Two candidates remain and they need opposite work: the 11 MiB never reached the 
 (a file-mapping/read defect in our layer), or it arrived and the decoder's own verifier
 (`0x14596fea0`) rejected it. `KEY == 0` cannot separate them because both end in the same NULL.
 
+### The decoder's actual argument mapping, and why its key cell matters
+
+Reading `0x1455103ac`'s call site (the parse that runs on the container) gives the decoder's
+signature precisely, and corrects the earlier note that it "keys its state from `obj[+0x5d0]`":
+
+```
+0x5510456  rdi = rsi                       ; rsi = the marker struct
+0x5510459  rdi -= [rsi + 0x10]             ; payload start  (m[+0x10] is a length-ish field)
+0x5510469  r8  = [rsi + 0x10]              ; length
+0x551046d  rcx = rbx + 0x20                ; arg1 = obj + 0x20
+0x5510471  r9  = rbx + 0x18                ; arg4 = obj + 0x18   (out: directory table)
+0x5510478  call 0x1454fb85c
+0x551047d  mov [rbx + 0x10], rax           ; obj[+0x10] = the table, or NULL
+```
+
+and inside `0x1454fb85c(rbx = arg1)`:
+
+```
+0x54fb8b0  mov rdx, [rcx + 0x5b0]          ; rcx = obj + 0x20, so this is obj[+0x5d0]
+0x54fb8be  call 0x1454f8630                ; state = keyed init( &state, obj[+0x5d0], 1, 0 )
+```
+
+`0x1454f8630` then does what makes this a lead rather than a footnote:
+
+```
+0x54f8657  test rdi, rdi
+0x54f865a  je  0x1454f8739                 ; NULL -> keep 0x1454f8748's default state
+0x54f8669  lea rcx, [rdi + 0x10]
+0x54f866d  lea r8d, [rdx + 0x7b]           ; 0x80
+```
+
+i.e. `obj[+0x5d0]` is a **pointer to a struct whose `+0x10` holds a 0x80-byte key blob**, and a
+NULL there silently selects a different cipher key rather than failing. Everything downstream —
+the two keyed inits over the file's own 0x40 header halves (`0x1454fb640`, `0x1454fb708`) and the
+0x20-byte-block transform (`0x1454f9ca4`) — is keyed from that choice, and the transform's
+verifier (`0x14596fea0`) aborts on a mismatch, which `0x551047d` publishes as `obj[+0x10] = NULL`.
+
+That is a single, quiet, machine-visible branch that produces *exactly* the measured state
+(`KEY == 0` from `lookup(obj,2)`, `obj[+0x10]` NULL, all five reads false, handler with nothing
+to find), so `obj[+0x5d0]` being NULL or wrong at decode time is now the leading candidate for
+the phone-specific failure. Two facts bound it:
+
+* `f1` zeroes the object it later passes here — `mov r8d, 0x610; lea rcx, [rbp+0x360]` covers
+  `rbp+0x360 .. rbp+0x970`, and `obj + 0x5d0` is `rbp+0x930`, inside that range. So the cell
+  starts NULL by construction, and something must fill it through a pointer.
+* **No instruction in `f1`'s own body touches `+0x910` or `+0x930`** (2,059 instructions
+  disassembled from `0x53cadac`, zero hits), so it is filled by a helper, not inline.
+
+What is *not* established: which helper, and whether it is the one that differs on iOS. A scan
+of `.text` for the displacement `0x5b0`/`0x5d0` finds 56 + 44 stores, almost all on unrelated
+structs, so displacement-scanning cannot answer it — the writer has to be found from a call
+graph or caught live. The cheap live catch, since the object lives on `f1`'s stack and is gone
+by the `#UD`, is a probe at the *decode call*: `0x5510478`'s arguments are all in registers
+already, so logging `[rcx+0x5b0]` there is one store, not a tree walk.
+
 ### Ordering, with nothing omitted
 
 ```
