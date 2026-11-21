@@ -25,7 +25,18 @@ VERSION="${2:-}"
 ENVJSON="${3:-}"
 [ -f "$DLL" ] || { echo "missing $DLL" >&2; exit 1; }
 command -v iosdev >/dev/null || PATH="$HOME/bin:$PATH"
-command -v iosdev >/dev/null || { echo "iosdev is required (put it on PATH or in ~/bin)" >&2; exit 1; }
+# Every transfer goes through device-file.sh, not iosdev app-get/app-put directly:
+# those are devicectl's appDataContainer only, and that domain wedges without
+# erroring (2026-11-21: the FEX push below sat for seven minutes with no output
+# and exit 0, having deployed nothing, while the screen channel kept answering).
+# The helper bounds each route, falls back to pymobiledevice3's app-container
+# service, and verifies every put by read-back -- which is the rule this script
+# wanted and did not have.
+DFILE="$(cd "$(dirname "$0")/../local" && pwd)/device-file.sh"
+transport() {   # transport get|put SRC DST
+    DEVICE_FILE_ROUTE="${DEVICE_FILE_ROUTE:-pmd3}" DEVICE_FILE_TIMEOUT="${DEVICE_FILE_TIMEOUT:-120}" \
+        "$DFILE" "$1" "$2" "$3"
+}
 
 # LiveContainer's appDataContainer; the guest app's Documents is MAD/Documents.
 MAD="Documents/Data/Application/EDAFB512-48D7-4839-98DA-E66816D6174E/Documents"
@@ -33,7 +44,7 @@ STATE="$MAD/Components/state.json"
 TMP="$(mktemp -d)"
 trap 'rm -rf "$TMP"' EXIT
 
-iosdev app-get "$STATE" "$TMP/state.json" >/dev/null 2>&1 || true
+transport get "$STATE" "$TMP/state.json" >/dev/null 2>&1 || true
 [ -s "$TMP/state.json" ] || { echo "could not read $STATE; is the phone connected and Madeira installed?" >&2; exit 1; }
 
 ID="$(python3 - "$TMP/state.json" <<'PY'
@@ -47,7 +58,30 @@ PY
 )"
 
 REMOTE="$MAD/Components/$ID/files/lib/wine/aarch64-windows/libarm64ecfex.dll"
-iosdev app-put "$DLL" "$REMOTE" >/dev/null
+WANT_SHA_COMPONENT="$(shasum -a 256 "$DLL" | cut -d' ' -f1)"
+# Verify the component copy by read-back, exactly as the bundle loop below does.
+#
+# This was the one unverified write in the script, and it is the one that
+# matters most. On 2026-11-21 a push printed exit 0 with no output, the
+# component still held the previous binary (sha256 2edb3d79 vs local ef4bb3c5)
+# and state.json still named the old version, so a whole device run tested code
+# that had never been deployed. `app-put` accepted the write without it reaching
+# the file -- the same failure mode the bundle-path comment describes for
+# 2026-11-15. A push that cannot be proven is a wasted run, so this now fails
+# loudly instead of reporting success.
+transport put "$DLL" "$REMOTE" >/dev/null || {
+    echo "component put FAILED: $REMOTE" >&2; exit 1; }
+transport get "$REMOTE" "$TMP/component-readback.dll" >/dev/null 2>&1 || {
+    echo "component put could not be read back, so it cannot be trusted: $REMOTE" >&2; exit 1; }
+GOT_SHA_COMPONENT="$(shasum -a 256 "$TMP/component-readback.dll" | cut -d' ' -f1)"
+if [ "$GOT_SHA_COMPONENT" != "$WANT_SHA_COMPONENT" ]; then
+    echo "component put MISMATCH -- the device still holds a different binary:" >&2
+    echo "  want $WANT_SHA_COMPONENT" >&2
+    echo "  got  $GOT_SHA_COMPONENT" >&2
+    echo "  $REMOTE" >&2
+    exit 1
+fi
+echo "component $ID  (verified by read-back)"
 
 # The component's environment lives in state.json (that is the list WineProcessBridge.m
 # reads), so it is deployed there by the merge below rather than from a side file.
@@ -91,12 +125,12 @@ for BUNDLE in \
     "$MAD/Applications/com.willfaust.madeora.app/arm64ec-windows/xtajit64.dll" \
     "Documents/Data/Application/BD038598-DE0F-4AA5-B8F3-6AC778939190/Documents/Applications/com.willfaust.madeora.app/Frameworks/arm64ec-windows/xtajit64.dll"
 do
-    if iosdev app-put "$DLL" "$BUNDLE" >/dev/null 2>&1; then
+    if transport put "$DLL" "$BUNDLE" >/dev/null 2>&1; then
         # A successful app-put only means the write was accepted. Read the file
         # back and compare hashes: on 2026-11-15 nine FEX revisions were built,
         # "pushed", and never loaded, and nothing in the output said so.
         BACK="$TMP/readback.dll"
-        if iosdev app-get "$BUNDLE" "$BACK" >/dev/null 2>&1 &&
+        if transport get "$BUNDLE" "$BACK" >/dev/null 2>&1 &&
            [ "$(shasum -a 256 "$BACK" | cut -d' ' -f1)" = "$WANT_SHA" ]; then
             echo "bundle $BUNDLE  (verified, this is a copy the session may load)"
             BUNDLE_WROTE=$((BUNDLE_WROTE + 1))
@@ -159,7 +193,23 @@ json.dump(state, open(path, "w"), indent=2, sort_keys=True)
 print(f"entry  {entry['id']}: {entry['name']} (versionCode {entry['versionCode']})")
 PY
 
-iosdev app-put "$TMP/state.json" "$STATE" >/dev/null
+transport put "$TMP/state.json" "$STATE" >/dev/null || {
+    echo "state.json write FAILED -- the component list was not updated: $STATE" >&2; exit 1; }
+transport get "$STATE" "$TMP/state-check.json" >/dev/null 2>&1 || true
+if [ -s "$TMP/state-check.json" ]; then
+    if ! python3 - "$TMP/state-check.json" "$VERSION" <<'PK'
+import json, sys
+path, want = sys.argv[1], sys.argv[2]
+if want:
+    fex = [c for c in json.load(open(path)).get("components", []) if c.get("kind") == "fex"]
+    if not fex or fex[0].get("name") != want:
+        sys.exit(1)
+PK
+    then
+        echo "state.json read back with the wrong FEX version -- this run would test the old build" >&2
+        exit 1
+    fi
+fi
 echo "state  $STATE"
 
 cat <<'EOF'
