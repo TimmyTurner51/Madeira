@@ -8514,3 +8514,42 @@ the app binary, so the next probe -- print the AMD64 context's `Rip` *after* the
 the input -- cannot ship as a `.wcp`. It needs an IPA. That is the gating item now, and it is
 the same "make the unix half component-loadable" work already identified as the highest-value
 structural task.
+
+### MEASURED: Wine's conversion is clean -- the guest RIP is lost inside FEX
+
+`ml1314` (`[ec-hop]`) prints both sides of the last conversion Wine performs before handing
+control to FEX: the ARM `Pc` the VEH asked for, and the AMD64 `Rip` that
+`context_arm_to_x64` wrote into `CPUArea->ContextAmd64`, which is what `pBeginSimulation`
+consumes. The ecconv2 run:
+
+```
+[veh-chain] ml1312 handler 0x1453CD858 -> -1 (CONTINUE_EXECUTION) Rip=0x706F2D0020
+[ec-hop]    ml1314 #1 armPc=0x706F2D0020 -> x64Rip=0x706F2D0020 (identical=1)
+[guest-rwx] #2 0x706f2d0000+0x4000 ... applying r-- instead
+[iOS-xquery] MISS tracker=0x177aa2108 addr=0x70453d8887
+NoExec instruction in entry block: 70453D8887
+[fault_rip] cnt=153 rip=0x70453d8887
+```
+
+So the context FEX receives is **correct**, the conversion is identity, and FEX is being asked to
+execute a *different* address four log lines later. Every hop that belongs to Wine is now
+measured clean: the VEH's return context, `NtSetContextThread`, the frame, the bounce's
+`handoff` pc, and `context_arm_to_x64`. **The loss is downstream of `pBeginSimulation`, in FEX.**
+
+The earlier reading that the EC bounce corrupts the Rip is withdrawn -- it was the last
+unmeasured hop, not a measured culprit, and it passes.
+
+**And the wrong value is now explainable arithmetically.** In every run the fault is
+`0x70453D8887`, whose low dword is exactly that of the image VA the `#UD` carried
+(`0x1453D8887 & 0xFFFFFFFF = 0x453D8887`), and whose band is the guest base:
+
+```
+0x7000000000 + 0x453D8887 = 0x70453D8887
+```
+
+So the address is a guest-base add over a **32-bit-truncated RIP**, and the RIP being truncated
+is the *pre-VEH image* address, not the arena address the handler resumed at. That names two
+candidate defects inside FEX, and one probe separates them: either the ARM64EC entry publishes
+the stale pre-VEH RIP into the guest frame instead of the context it was handed, or the
+`GetGuestBase() + RIP` site truncates to 32 bits. FEX ships as a `.wcp`, so this stays in the
+fast loop.
