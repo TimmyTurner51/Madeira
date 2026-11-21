@@ -2391,6 +2391,14 @@ Wine-identifying exports were still visible to the guest. If the gate is export-
 hashing, then a faithful Windows ABI surface — hiding names Windows does not have —
 is what lets the protection take its normal path, and it needs no app rebuild: those
 are PE exports in the pushed DLLs.
+
+> **CORRECTED 2026-11-21 00:30 — the opposite was measured.** Hiding
+> `wine_get_unix_file_name` is what *kept* the decrypt VEH from being installed at
+> all: with the name hidden `[veh-add]` printed zero lines and the chain was empty,
+> and with the name present the protector registered `0x1453CD858` on the first
+> launch. Both working references are Wine and both export it. The rename is now
+> opt-in (`MADEIRA_HIDE_WINE_EXPORTS=1`), and "hide more Wine names" is not a
+> direction to pursue. See the 2026-11-21 00:30 section at the end of this file.
 ## The export-name check, recovered exactly (and closed)
 
 `tools/wcp/hide-wine-exports.py` described the check as "FNV-1a's every loaded
@@ -7459,3 +7467,347 @@ descriptor whose DLL name is empty and whose thunk RVA is unmapped -- the import
 encrypted and rebuilt at runtime, so the registration API cannot be named from the file. It has
 to be caught live (a watchpoint on `LdrpVectorHandlerList` in the working CrossOver process, or
 a device-side probe), which is the open item.
+
+## 2026-11-21 00:45 — the working reference's decryptor is a VEH; the guest installs nothing
+
+Three measurements, one conclusion. The conclusion is narrower than "the protector judges us":
+on this stack its *initialiser* stops before it installs anything, and the fatal `#UD` is the
+first thing that would have needed what it never installed.
+
+### 1. On the working x86-64 Wine, the #UD decryption is a vectored handler that resumes
+
+`WINEDEBUG=+seh` on the CrossOver run (`/tmp/fh6_ref.log`, game live at 168% CPU) prints the
+registration's *use* on every protection event:
+
+```
+trace:seh:call_vectored_handlers calling handler at 00000001453E3708 code=c000001d flags=0
+trace:seh:call_vectored_handlers handler at 00000001453E3708 returned ffffffff   (= CONTINUE_EXECUTION)
+```
+
+Repeated for `addr=000000014540CAC4`, `00000001444D85AD`, `000000014540D822`, …
+with `handler returned ffffffff` on every one: the handler decrypts and the guest resumes. So the mechanism is exactly the one Madeira's empty chain cannot serve, and the
+reference has it registered and working while it runs the same binary.
+
+### 2. The binary contains no vectored-handler API *name* at all
+
+Searched both builds (reference and the local Steam copy) for the ASCII and UTF-16 forms of
+`RtlAddVectoredExceptionHandler`, `AddVectoredExceptionHandler`,
+`AddVectoredContinueHandler`, `LdrpVectorHandlerList`. **Zero hits** for all of them. The only
+exception-related names in the whole file are:
+
+```
+SetUnhandledExceptionFilter, RtlLookupFunctionEntry, RtlVirtualUnwind,
+OutputDebugStringA/W, DebugBreak, IsDebuggerPresent
+```
+
+So the protector cannot be calling `GetProcAddress(h, "RtlAddVectoredExceptionHandler")` with a
+plaintext name. Registration is resolved by hash/ordinal, built from an RVA table, or spliced
+into the list directly. That also retires the earlier wording "it splices the list by hand":
+plausible, but *not* proven — hash-resolved `GetProcAddress` would produce the identical
+silence, and this measurement cannot tell the two apart.
+
+The handler address is not stored as a literal either: neither `0x1453E3708` (8 bytes) nor its
+RVA `0x53E3708` (4 bytes) appears anywhere except in `.pdata` entries, where it is a
+`RUNTIME_FUNCTION` begin address. It is computed at runtime, which is consistent with both
+remaining explanations.
+
+### 3. On the device the guest installs neither a vectored handler nor its own filter
+
+From the build-48 session (`/tmp/run48.log`, 1.7 MB, full launch):
+
+```
+[veh-add]                       0 lines (the probes now exist in BOTH ntdll copies, with via=EC/A64)
+[veh-chain] #1 code=c000001d addr=000000014537099C tid=00e8 via=EC
+[veh-chain] EMPTY -- nothing can decrypt a function here (0 handler(s))
+[uef] set #1: filter=0000000145A669D0 (forzahorizon6.exe) replaces 0000000000000000
+[uef] verdict: code=c000001d addr=000000014537099C BeingDebugged=0 top_filter=0000000145A669D0 nested=0
+[uef] top_filter=0000000145A669D0 returned 0 for code=c000001d
+```
+
+`0x145A669D0` is **not** the protector. RVA `0x5A669D0` in the reference build is the MSVC
+runtime's C++ unhandled filter, and it reads exactly as such:
+
+```
+cmp dword ptr [rbx], 0xe06d7363      ; MSVC C++ exception?
+jne  .return_zero                    ; anything else -> EXCEPTION_CONTINUE_SEARCH
+cmp dword ptr [rbx + 0x18], 4
+...
+.return_zero: xor eax, eax ; ret
+```
+
+So the top-level filter at the fatal `#UD` is the CRT's, installed during process init. The
+protection's own filter never replaced it, and no vectored handler was added either.
+
+### 4. And it never unprotected a page of its own image
+
+The same session logs **44** `[prot-img]` lines (`NtProtectVirtualMemory`, with the section
+name resolved). Every one targets another module — `0x10c3d0000…`, `0x10c930000…`,
+`0x10f700000…` — and **none** is inside `0x140000000+`. A protector that decrypts any region of
+its own image must call `VirtualProtect` on it, whether it does so eagerly at init or lazily
+from a handler. Zero such calls means the fatal `#UD` at `0x537099C` was executed *before* the
+first decryption attempt of any kind.
+
+### What this changes, and what it does not
+
+- It is **not** "the handler ran and declined". There is no handler; nothing was ever installed.
+- It is **not** a `[wine-export]`-style lookup failure either, at least not visibly: if a
+  hash-resolved `GetProcAddress` had failed we would expect a fault on the resulting null
+  pointer, and there is none — the thread goes straight from the arena allocation to
+  `image+0x537099C`.
+- What it *is*: the protection's initialiser gets as far as sizing and placing its arena
+  (`[exec-alloc] #5 req_addr=0x14c3c3000 … granted first try`), then control reaches
+  `image+0x537099C` with no handler, no filter, and no page-permission work behind it. The step
+  between "arena placed" and "handler + decryptor live" did not happen, and it is silent: no
+  exception, no error status, no failed lookup we can see.
+
+That silence is the thing to instrument next, and it is inside the guest's own init order, not
+in the emulator. The cheapest probe that can see it is a name census of dynamic import
+activity (`LdrGetProcedureAddress`/`LdrLoadDll`) tagged with caller RVA, which is a PE-side
+`ntdll` probe and therefore pushable over WCP with no IPA rebuild (see the loop section below).
+
+### Method note: lldb cannot watch this, and the reason is not a permission
+
+Attaching `lldb` to the CrossOver process steals the Mach exception ports Wine itself needs.
+The target stops in `objc_lookUpImpOrForward` on `EXC_BAD_ACCESS (code=2, address=0x2000000020)`
+and the run dies; two attempts reproduced it. So the "hardware watchpoint on
+`LdrpVectorHandlerList` in the working process" item is closed as **not viable**, not as
+"deferred".
+
+The addresses it needed are recorded here so a future attempt does not re-derive them: the PE
+`ntdll` in that process is at base `0x6ffffff40000` (stable across two runs; `.text` at
+`0x6ffffff41000`, `.edata` at `0x6ffffffe0000`), so `RtlAddVectoredExceptionHandler`'s stub is
+`0x6ffffff5a6c0` and its export-name string is at `0x6ffffffe591c`. A *non-debugger* instrument
+(for example a Wine-side `+seh` trace, which is what produced the reference evidence above)
+is the correct tool here.
+
+## 2026-11-21 00:30 — THE HANDLER REGISTRATION WAS BEING SUPPRESSED BY US
+
+One variable, two runs, opposite results. `[veh-add]` has printed zero lines in every
+build since the export rename shipped; it prints on the first launch after a `kernel32`
+that keeps its real export names.
+
+```
+before (build 48, /tmp/run48.log):
+  [veh-add]                        0 lines, whole session
+  [veh-chain] #1 code=c000001d addr=000000014537099C tid=00e8 via=EC
+  [veh-chain] EMPTY -- nothing can decrypt a function here (0 handler(s))
+  [uef] top_filter=0000000145A669D0 returned 0        <- the MSVC CRT's C++ filter
+
+after (pushed component, real names visible, 00:30:19):
+  [veh-add] enter #1 first=1 func=00000001453CD858
+  [veh-add] ml1254 #1 func=00000001453CD858 module=0000000140000000 L"forzahorizon6.exe" order=first via=EC
+  [veh-chain] #1 handler=00000001453CD858
+  [veh-chain] handler 00000001453CD858 -> 0 (CONTINUE_SEARCH: declined)
+  [ud-decrypt] EC handler declined at 000000014537099C: BYTES UNCHANGED (eae96be61448897c)
+```
+
+`0x1453CD858` is the protector's decryptor, not an unrelated harness: the bytes at
+RVA `0x53CD858` are `e9 13 ba 00 00`, a `jmp` to `0x53D9270`, and `0x53D9270` is the
+function whose body the 2026-11-15 analysis decoded (exception-code xor for
+STATUS_SINGLE_STEP / STATUS_BREAKPOINT / STATUS_PRIVILEGED_INSTRUCTION / `#UD`, then the
+decrypt-map lookup). So the object that "should decrypt and does not" was in the chain
+for this run and was absent for the last several days of runs.
+
+### The variable was `wine_get_unix_file_name`
+
+`tools/wcp/hide-wine-exports.py` renamed it to `xine_get_unix_file_name` in every packaged
+and pushed DLL, so no shipped `kernel32` exported the real name. The rename's own rationale
+was that finding this name "skips decrypt-map setup". The measured effect is stronger and
+the opposite: **not finding it stops the protector installing anything at all.**
+
+That also resolves the contradiction the doc recorded earlier — "the working reference is
+Wine too, so it takes the same branch". It is Wine, and it exports the name, so it takes the
+*found* branch; this port was the only stack that did not, because we removed the export.
+
+## 2026-11-21 00:45 — the decrypt map's *input* is empty: the container yields nothing
+
+With the handler finally in the chain, the obvious next question was "what does it see when
+it declines?" The old `[dec-map]` dump could not answer it, and the reason is worth recording:
+it hangs off `pWow64PrepareForException`, and this path never reaches it —
+
+```
+[ki-path] code=c000001d ... -> direct dispatch (patched=0 wow64=0000000000000000)
+```
+
+so `[dec-map]` had printed *nothing* since the rename was reverted. ml1308 adds
+`arm64ec_probe_denuvo_at_veh()` (in `signal_arm64ec.c`, declared in `exception.c`) and calls it
+from `call_vectored_handlers`, before and after the handler. Same read-only, bounded,
+fault-guarded dump, now on the path that actually runs.
+
+### Measured, twice per fault
+
+```
+[dec-map] pre  wine-flag ptr=0000007070BA0B40 value=01
+[dec-map] obj:  obj=...0C30 cont=...0C60 head=...0C60 isnil=01   RIP not registered
+[dec-map] root: obj=...0D10 cont=...0D40 head=...0D40 isnil=01   RIP not registered
+[veh-chain] handler 00000001453CD858 -> 0 (CONTINUE_SEARCH: declined)
+[dec-map] post wine-flag ptr=0000007070BA0B40 value=01
+[dec-map] obj:  ... isnil=01   RIP not registered
+[dec-map] root: ... isnil=01   RIP not registered
+```
+
+Three things this settles:
+
+1. **`wine-flag` is now `01`, and it used to be `00`.** That is the same byte `f1` tests at
+   `0x53cb4a4` to decide whether to call `0x1454f4dd4(0x53cd858)`, i.e. whether to install this
+   very handler. So the flag is "this is Wine", it gates handler installation, and the export
+   fix moved it. The two observations are one mechanism, not two.
+2. **The handler declines and inserts nothing.** The decoded model of `0x53D9270` says the `EA`
+   arm *falls through to `0x1453DA482`, inserts the RIP with value `-1`* on a miss. The map is
+   still `isnil=01` after the call, so that insert did not happen. Either that arm was not the
+   one taken, or the insert is conditional on state that is also empty. This is a measured
+   contradiction with the earlier static reading and is the open question on this path — do not
+   assume the `EA` arm ran.
+3. **The maps are empty before the call as well**, so the fault is not "the handler refused a
+   registered RIP". There is nothing to find.
+
+### The reason the maps are empty: `f1` published nothing
+
+The same probe reads the cells `f1` writes, which is the split the doc asked for two revisions
+ago ("is the decrypted header empty, or does the header decode at all?"):
+
+```
+[dec-map] container KEY=0000000000000000 dir4+0=0000000000000000 +8=0000000000000000
+          nonzero=0/64 init-exit=1 arena=00000070722E0000 refs=1
+```
+
+`KEY` is `lookup(obj, 2)`'s out-value stored at `+0xab88550`; `dir4` is the 0x200-byte
+`lookup(obj, 4)` copy at `+0xab88150`. **Both are zero, and all 64 words of the dir-4 copy are
+zero.** Meanwhile `init-exit=1`, a non-zero arena base and `refs=1` show `f1` *did* run and did
+publish — so this is not "the initialiser never started". It is the state the causal chain
+predicted in step 7: the decode at `0x1454f9ca4` returned false, `obj[+0x10]` is NULL, and all
+five directory reads fail at `lookup`'s first test.
+
+So the gate is now **inside the container read**, not in the exception machinery at all:
+
+* the handler is registered (export fix), and
+* the container produced no directories, so the handler has nothing to redirect to.
+
+Two candidates remain and they need opposite work: the 11 MiB never reached the guest intact
+(a file-mapping/read defect in our layer), or it arrived and the decoder's own verifier
+(`0x14596fea0`) rejected it. `KEY == 0` cannot separate them because both end in the same NULL.
+
+### Ordering, with nothing omitted
+
+```
+[guest-rwx] #1 0x70722e0000+0x1004000 prot=rwx — ... applying rw- instead   <- arena
+[valloc]    base=0x70722e0000 ... req_hint=0x70722e2000
+D E4 Add SMC interval: 70702E0000 - 70712E1000                              (no store)
+00e4 [veh-add] enter #1 func=00000001453CD858                               <- handler
+E E4 Invalid instruction in entry block: 14537099C                          <- fault
+```
+
+Arena, SMC interval with no write, registration, then the fault — the thread that allocated
+the arena calls the protected island with nothing written into it in between.
+
+### One message that reads backwards, recorded so it is not chased again
+
+```
+[guest-rwx] ml1283 0x140000000+0x639c000 DECLINED plain RW: view ... (size test: large)
+```
+
+"DECLINED plain RW" means the *downgrade to plain RW was declined* — `ios_guest_anon_rwx_is_host_data`
+returned 0 because the view is a `SEC_IMAGE` view, so the request keeps `PROT_EXEC` and the
+whole `.text` genuinely gets RWX. It is the protector arming its own image for decryption, at
+load time (`0x140000000+0x639c000`, before the entry point), and it is **granted**. Reading that
+line as "we refused the image write" is the exact mistake the wording invites.
+
+## 2026-11-21 01:00 — platform defect: `MADEIRA_DEBUG_VERBOSE` in a game profile can never work
+
+Found while trying to enable `trace+file` with no app rebuild. The two calls are in the wrong
+order in one function:
+
+```
+WineProcessBridge.m:1694   verbose = getenv("MADEIRA_DEBUG_VERBOSE");   <- decision made here
+WineProcessBridge.m:1715   setenv("WINEDEBUG", "err+all,err-virtual,...", 1);
+WineProcessBridge.m:2156   setenv(k, v, 1);                             <- game config env: later
+```
+
+The game profile's `env.*` lines are applied *after* the WINEDEBUG decision, so
+`env.MADEIRA_DEBUG_VERBOSE = 1` is in the environment by the time the session starts (the log
+prints `[madeira-env] game MADEIRA_DEBUG_VERBOSE=1`) and has no effect. Verified: that run
+produced zero `:trace:` lines.
+
+`env.WINEDEBUG = err+all,trace+file` **does** work — it is applied late and nothing writes
+`WINEDEBUG` afterwards (`madeira_env_is_locked` is opt-in and empty by default). Confirmed in
+the log: `[madeira-env] game WINEDEBUG=err+all,trace+file`.
+
+So the usable recipe today is `env.WINEDEBUG`, and the ordering should be fixed so the documented
+knob is not a trap. Either move the WINEDEBUG block after the config-env block, or have it
+respect an already-set WINEDEBUG.
+
+### Negative result: the file-trace run did not reach the game
+
+The launch stalled at explorer bootstrap (`[WineProc] Target exe: explorer.exe`) and never
+started FH6, so the container-read question above is **unresolved, not answered**. The same
+session then lost its log channel (`afc`/`mad-log` returned "socket closed unexpectedly") and the
+device stopped answering file operations for several minutes. Not a result; recorded so it is
+not mistaken for one.
+
+### Tooling added, because a run's evidence kept being lost
+
+`tools/local/fh6-device-run.sh` launches once and archives a log snapshot every 3 s into
+`.device-runs/<tag>/NNN.log` while the app is alive. This exists because `iosdev mad-log`
+cannot fetch `Documents/madeira-log.txt` once the app exits — the 2026-11-20 run that finally
+proved `[veh-add]` fires lost its full log for exactly that reason, and every run before it was
+read by grepping a live file, which cannot be revisited. The launch sequence it encodes is the
+verified one: OCR the Run row next to the bundle id (never a fixed `y`; it moved between
+2106/2114/2173 across three runs tonight), then one uninterrupted tail of sleeps so the
+approval-to-Play gap stays near 13 s.
+A/B procedure, for anyone repeating it:
+
+```
+tools/wcp/push-wine-to-device.sh \
+    wine/build-arm64ec/dlls/kernel32/arm64ec-windows/kernel32.dll --name <ver>
+```
+
+with the export table left as built. At the time of the experiment that meant a temporary
+`MADEIRA_KEEP_WINE_EXPORTS=1`; that switch has since been **inverted**, because it turned out
+to be the correct steady state: names are kept by default and
+`MADEIRA_HIDE_WINE_EXPORTS=1` reproduces the old rename. The pushed bytes were read back off
+the device and verified by sha256 and by counting the needles: `wine_get_unix_file_name` 3,
+`xine_get_unix_file_name` 0.
+
+### What is still wrong is unchanged, and is now a narrower question
+
+The decryptor is reached and declines. Everything the earlier sessions established about
+*why* it declines still stands and is untouched by this finding:
+
+```
+[x64-dr] ml1256 EXC #UD rip=000000014537099C dr0=0 dr7=0 valid=0
+```
+
+`dr7` is 0 because nothing ever arms `Dr0`-`Dr3` in this process (no `NtSetContextThread` in
+the log), and the 2026-11-15 measurement already showed `dr7` is not the reason for the
+decline: the body treats `#UD` by first looking for `UD2` at RIP (our bytes are `ea e9 …`, not
+`0F 0B`), then consulting the decrypt map, and `[dec-map]` is what reports no entry. So the
+next question is exactly the one the previous section left open — what builds the decrypt
+map, and why is it empty here — with the difference that the handler is now present to ask.
+
+Two details worth keeping for the next run:
+
+- CrossOver's chains report a handler at `0x1453E3708`, which is **not** an instruction
+  boundary on disk (it lands inside the 7-byte `lea r9,[rip+…]` at `0x53E3702`), so that
+  address only exists in the decrypted/rebuilt image. Do not read it from the file and
+  conclude the two platforms register different handlers; read it live.
+- This run also reproduced the arena hunt (`[alloc-fail] #28416` at `0x70512c1000`) because
+  the executable window was held at 128 MB. That is the known geometry lottery, not a
+  regression, and it did not change the outcome: same fault address, same ciphertext.
+
+### The rename is now opt-in, and the bundle farms were refreshed
+
+- `hide-wine-exports.py` keeps names by default and prints one line saying so;
+  `MADEIRA_HIDE_WINE_EXPORTS=1` restores the old rename for reproducing it.
+- The three `app/Madeira/*-windows/kernel32.dll` farms were copied back from the build trees
+  (they had been renamed in place by earlier packaging, and the rename is not reversible), and
+  the `windows` runtime snapshot was retaken so `runtime-components.py verify all` passes.
+- `tools/build/package-ipa.sh`'s comment claimed "leaving the Wine name makes the game skip
+  decrypt VEH setup". It now states the measured result instead.
+- Pinned by `tests/host/check-export-hider-optout.py`, which runs the tool in both modes
+  (default keeps the names, the switch renames, unset/0/false/no/off all keep) and fails on
+  the old source in 5 places.
+
+The device also needs the approval-to-Play gap kept short for the pool: this run measured
+`BRK suspension lasted 4.22s` and placed an 824 MB pair, while the previous attempt with the
+same build took 40.40s between approving the JIT prompt and pressing Play and died with
+`BAD POOL`. Nothing to do with the guest.

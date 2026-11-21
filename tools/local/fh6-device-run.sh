@@ -1,0 +1,109 @@
+#!/bin/bash
+# One FH6 device run, with the log captured continuously so it survives the exit.
+#
+# WHY THIS EXISTS. `Documents/madeira-log.txt` is rewritten by log rotation and is
+# gone once the app exits, and `iosdev mad-log` cannot fetch it after that. On
+# 2026-11-21 a run finally produced the answer to a multi-day question
+# ([veh-add] firing) and the full log was lost because it was only grepped live.
+# Every run from here archives snapshots while the app is alive; the last good
+# snapshot is the whole run.
+#
+# The launch sequence is the verified one, and its timings are load-bearing:
+#
+#   * The JIT pool request must happen soon after the debugger is enabled. A
+#     launch that took 40s between approving StikDebug and pressing Play died with
+#     "Debugger failed to allocate RX memory" (BRK suspension 40.40s); the same
+#     build with a ~13s gap won it in 4.22s. So the tail of this script is one
+#     uninterrupted run of sleeps, not a sequence of OCR round trips.
+#   * The Run button is located by OCR next to the bundle id, never by a fixed y.
+#     Tapping a blind y has launched the wrong app before.
+#
+# Usage:
+#   tools/local/fh6-device-run.sh [--timeout SECONDS] [--tag NAME]
+# Output:
+#   .device-runs/<tag>/NNN.log   snapshots, newest last (the full run)
+#   prints the key markers when it stops
+set -u
+export PATH="$HOME/bin:$PATH"
+
+TIMEOUT=300
+TAG="$(date +%H%M%S)"
+while [ $# -gt 0 ]; do
+    case "$1" in
+        --timeout) TIMEOUT="${2:?}"; shift 2 ;;
+        --tag) TAG="${2:?}"; shift 2 ;;
+        -h|--help) sed -n '2,28p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+        *) echo "unknown argument: $1" >&2; exit 1 ;;
+    esac
+done
+
+ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
+ARCHIVE="$ROOT/.device-runs/$TAG"
+mkdir -p "$ARCHIVE"
+
+command -v iosdev >/dev/null || { echo "iosdev not on PATH" >&2; exit 1; }
+
+launch_error() {
+    printf '%s\n' "$1" | grep -oiE 'missing code signature[^)]*|code signature invalid[^)]*|Library not loaded: [^ ]*' | head -1
+}
+
+echo "==> LiveContainer"
+iosdev launch com.kdt.livecontainer.4CDWTGR84Z >/dev/null 2>&1
+sleep 7
+
+err=$(launch_error "$(iosdev see 2>/dev/null)")
+[ -n "$err" ] && { echo "ABORT: LiveContainer shows a launch error: $err" >&2; exit 2; }
+
+run_y=""
+for attempt in 1 2 3 4 5 6; do
+    see=$(iosdev see 2>/dev/null)
+    sub=$(printf '%s\n' "$see" | grep -F "com.willfaust.madeora" | head -1)
+    if [ -n "$sub" ]; then
+        sub_y=$(printf '%s\n' "$sub" | awk '{print $2}' | tr -d ',')
+        run=$(printf '%s\n' "$see" | grep -E '  Run$' | awk -v ty="$sub_y" '{y=$2+0} y>ty-120 && y<ty+120 {print; exit}')
+        if [ -n "$run" ]; then
+            run_y=$(printf '%s\n' "$run" | awk '{print $2}' | tr -d ',')
+            break
+        fi
+    fi
+    iosdev swipe 600 2100 600 1100 >/dev/null 2>&1
+    sleep 1
+done
+[ -z "$run_y" ] && { echo "ABORT: no verified Madeira Run row" >&2; exit 1; }
+
+echo "==> Run at 1006,$run_y"
+iosdev tap 1006 "$run_y" >/dev/null 2>&1
+sleep 9
+iosdev tap 605 2401 >/dev/null 2>&1   # StikDebug "Enable and Run Script"
+echo "==> JIT approved $(date +%H:%M:%S)"
+
+# Uninterrupted tail. Keep it short: see the header.
+sleep 12
+iosdev tap 304 1295 >/dev/null 2>&1   # FH6 tile in the library grid
+sleep 2
+iosdev tap 755 1142 >/dev/null 2>&1   # Play
+echo "==> Play $(date +%H:%M:%S)"
+
+n=0
+end=$((SECONDS + TIMEOUT))
+while [ $SECONDS -lt $end ]; do
+    sleep 3
+    n=$((n + 1))
+    out=$(iosdev mad-log 2>/dev/null)
+    if [ -z "$out" ]; then
+        continue                      # app gone or fetch failed; keep the last good copy
+    fi
+    printf '%s' "$out" > "$ARCHIVE/$(printf '%03d' "$n").log"
+    if printf '%s' "$out" | grep -qaE "Invalid instruction in entry block|BAD POOL|Handshake failed"; then
+        sleep 3
+        out2=$(iosdev mad-log 2>/dev/null) && [ -n "$out2" ] && printf '%s' "$out2" > "$ARCHIVE/$(printf '%03d' $((n+1))).log"
+        break
+    fi
+done
+
+last=$(ls -1 "$ARCHIVE"/*.log 2>/dev/null | tail -1)
+echo "==> log: ${last:-none} ($( [ -n "$last" ] && wc -l < "$last" || echo 0) lines)"
+[ -z "$last" ] && exit 1
+
+echo "=== markers ==="
+grep -aE "BRK suspension|\[veh-add\]|\[veh-chain\]|\[dec-map\]|\[ki-path\]|\[ud-decrypt\]|\[uef\] verdict|Invalid instruction in entry block|\[pool-split\] ml1036 pair placed" "$last" | tail -40

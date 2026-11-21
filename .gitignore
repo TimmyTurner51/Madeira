@@ -235,3 +235,6 @@ Reference/
 
 # tools/deploy-app-dylib.sh backups of the installed on-device payload
 .device-backup/
+
+# Device run captures (tools/local/fh6-device-run.sh). Large, machine-local.
+.device-runs/
