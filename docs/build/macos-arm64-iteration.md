@@ -1231,3 +1231,12 @@ macOS launcher, since the device never takes the in-place path.)
 undefined from `libwineserver-renamed.a(fd_ios.o)`. That symbol is launcher-owned
 (`macos-launcher.c:43`, and `make-macos-stubs.py` deliberately excludes it), so the link-only
 reporter cannot link. Use `--run`.
+
+**Host-suite baseline (measured, so this is not re-litigated):** 302 pass, 26 fail. All 26 are
+the same environmental cause — the `clang` first on `PATH` is the **llvm-mingw** toolchain
+(`toolchains/llvm-mingw-20260421-ucrt-macos-universal/bin/clang`), which has no macOS SDK, so
+any test that compiles a throwaway C/C++ file dies with `fatal error: 'stdio.h' file not found`
+(or `mach_port_t` typedef clashes against the real SDK once `SDKROOT` is set). They are not
+code failures: `SDKROOT=$(xcrun --show-sdk-path) clang ...` links fine. Fix the PATH or export
+SDKROOT before reading a failing host test as a regression.
+
