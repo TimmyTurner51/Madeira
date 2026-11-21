@@ -8931,3 +8931,68 @@ computes the raw `.text` target. Either answer is one device cycle, and it repla
 has been running for days. This probe is in the native half (`signal_arm64_ios.c`), so it needs the
 IPA route — which is exactly why objective item 3 (component-overridable ntdll) is on the critical
 path rather than a side quest.
+
+## 2026-11-21 — the two fault sites are declared function starts, and nothing calls them directly
+
+Three static results from the local reference image (`Reference/forzahorizon6.exe`, the
+2026-10-23 build the device runs), all read out of `.pdata` and a full `.text` disassembly.
+They constrain (A) and (B) above without needing a device cycle.
+
+**Both sites are real functions with unwind info.** Parsed all 414,805 `RUNTIME_FUNCTION`
+entries:
+
+| site | in `.pdata` | function span | `size_of_prolog` |
+|---|---|---|---|
+| `0x537099C` | yes, exact function start | `0x537099C..0x5370B0D` (369 B) | 32 |
+| `0x53D8884` | yes, exact function start | `0x53D8884..0x53D91A0` (2332 B) | 55 |
+
+A compiler emitted both with prologue metadata, so at build time both had code. The
+`0x537099C` entry is especially clear: after the 5 bytes that are wrong, bytes 5.. are a
+textbook x64 prologue (`48 89 7c 24 10` / `55` / `48 8b ec` / `48 83 ec 60` / `48 8b 05 …`),
+which is the shape of a 5-byte hotpatch slot followed by the real body. At `0x53D8884`
+the whole 55-byte prologue is ciphertext, so the two sites are not the same kind of damage.
+
+**Nothing in the image calls either site.** Scanning every `call`/`jmp rel32` in `.text`
+gives **0** direct branches to either `0x14537099C` or `0x1453D8884`, and **0** instructions
+anywhere embed either address as an 8-byte immediate. So the arrival is a computed or
+indirect target. Consequence: there is no call site to read, and a "wrong target" (B)
+cannot be found by looking for a bad literal — it has to be caught at runtime.
+
+**No code in the image writes the VEH's `0x0B0F` marker.** The `0xC000001D` handler requires
+`cmp word ptr [Rip], 0xB0F` to match. Searching all of `.text` for `0F 0B` yields **934**
+genuine `ud2` instructions but **0** instructions that embed `0F 0B` as an immediate or
+operand — i.e. no `mov word ptr [x], 0xB0F` anywhere. Nothing in this binary installs the
+marker the handler demands, so the marker can only come from a later rewrite (the decrypt
+pass itself) or from content that already contains `ud2` at rest. Neither is true at these
+two sites: they hold ciphertext, whose first byte at `0x537099C` is `EA`, not `0F`.
+
+**Runtime: `[rip-path]` (ml1323).** Added a 32-entry ring of decoded guest RIPs, dumped on the
+fatal decode, because decode order is execution order on the boot path and there is no
+static caller to read. First run:
+
+```
+[entry-invalid] op=14537099C entry=14537099C decoded=1 bytes=ea e9 6b e6 14 48 89 7c 24 10 55 48 8b ec 48 83
+[rip-path] total=5425 first=71E9736F10 last=14537099C
+[rip-path]   #28 1454FEAE8   #29 14550FFFB   #30 1454FEA3C   #31 14537099C
+```
+
+`total=5425` settles a question the docs had left open: the protector's initialisation **does
+run** — more than five thousand blocks execute before the fault, beginning at a band address
+(`0x71E9736F10`), not at the image entry. This is not "the game dies before it starts"; it is
+a 5,425-block run that ends at one specific function.
+
+Caveat, so the ring is not over-read: it records *decodes*, not every dispatch, so two adjacent
+entries are not necessarily adjacent in execution — a cached block between them leaves no
+trace. The `#30 → #31` step was checked directly against that: the block at `0x1454FEA3C`
+contains only direct `call`/`jmp` (`call 0x1454feae8`, `call 0x1454feb64`, `jmp 0x14042ea40`),
+no indirect branch that could reach `0x537099C`, so that pair is a decode-order coincidence
+and not the caller. Finding the real edge needs the native store-trap probe (A/B above) or a
+dispatch-level trace; the ring narrows it to "the protector's own init, after 5.4k blocks",
+which is the first time that has been bounded.
+
+**Housekeeping.** `build/fex-patches/0012-hypervisor-leaves-honour-hidehypervisorbits.patch`
+is **not applied** — `Function_4000_0000h` still returns `eax=0x40000001` and the signature
+`FEXIFEXIEMU` unconditionally, while leaf 1 honours `HideHypervisorBit`. And
+`tools/wcp/fh6-fex-env.json`'s description still asserts the 11:04 conclusion that this same
+document retracts at "⛔ RETRACTED (2026-11-15 11:53)"; the description was corrected to point
+at the retraction so no future session treats a process that never ran as a fix.

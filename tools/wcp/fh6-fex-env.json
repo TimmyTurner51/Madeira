@@ -1,5 +1,5 @@
 {
-  "description": "Madeira's iOS FEX with Forza Horizon 6's environment. Deliberately contains NO FEX_* lines: see docs/compatibility/forza-horizon-6-ios.md and commit aa06cce. The controlled 11:04/11:37 comparison showed the 11:04 session -- same launch, no env.FEX_* lines -- produced zero c0000 faults, stayed up 99 s and decrypted its prologues, while the same launch plus a FEX_* preset brought the permanent #UD at forzahorizon6.exe+0x537099C back with BYTES UNCHANGED. FEX runs on its defaults here, and that is a measurement, not an oversight.",
+  "description": "Madeira's iOS FEX with Forza Horizon 6's environment. Deliberately contains NO FEX_* lines. NOTE: the sentence formerly here claimed the 11:04 session decrypted its prologues because it had no FEX_* preset; that conclusion was RETRACTED on 2026-11-15 11:53 and is wrong -- the 11:04 process died with STATUS_DLL_NOT_FOUND (libxess.dll) and never executed the game. See docs/compatibility/forza-horizon-6-ios.md, 'RETRACTED (2026-11-15 11:53)' and '2026-11-21'. The #UD at RVA 0x537099C has been present in every run that reached the game's code, with or without a preset. FEX runs on its defaults here -- that is still the right baseline, but it is not a fix and must not be quoted as one.",
   "environment": {
     "PROTON_NO_NTSYNC": "1",
     "PROTON_NO_ESYNC": "1",
