@@ -7105,3 +7105,71 @@ through the flow that answered in 3.68 s. Until then no build can allocate a JIT
 no FH6 experiment — arena, VEH, or decryption — can be run on the phone at all.
 
 The shipped profile was restored afterwards; `Documents/madeira.cfg` is empty.
+
+## 2026-11-20 23:24 — THE ARENA HUNT IS ELIMINATED, AND IT WAS NOT THE GATE
+
+Two separate things were wrong tonight and only one of them was ours.
+
+### 1. The "no JIT pool" failures were a timing race in the launch, not the build
+
+Every pool request from 22:44 to 23:18 died after a 30-35s `BRK` suspension with
+`Debugger failed to allocate RX memory (attempt 0)`. The shipped profile failed the same
+way, with a healthy census and a placeholder obtained, which excluded the guard, the
+window size, the pool size and the malloc intruder.
+
+The cause is how long the launch took between enabling JIT and asking for the pool: the
+externally attached debugger is suspended by iOS and stops answering. Pressing Play
+promptly after "Enable and Run Script", with no intermediate navigation delays:
+
+```
+[INFO] BRK suspension lasted 4.35s          <- build 46's working session: 3.68s
+[OK] [pool-split] ml1036 pair placed: region A 0x14c000000+538MB, B 0x16e260000+285MB
+```
+
+**4.35s.** Identical build, identical profile, identical device. Every experiment that
+"failed to place a pool" tonight was really measuring that delay, so
+`exe-window-mb = 224` and `pool = 448` were never actually tested until now. This is a
+real iteration-loop defect: the pool should be requested when JIT comes on, not when Play
+is pressed, so a slow/ suspended debugger cannot lose the race.
+
+### 2. With the pool off the arena's address, the hunt disappears — and nothing else changes
+
+`exe-window-mb = 224` releases a 224MB window for a 188.2MB image, so the protector's own
+hint falls in the free run above the image and the pool starts at `0x14e000000` instead of
+`0x14c000000`:
+
+```
+[OK] [pool-split] JIT pool = RX [0x14e000000,0x15fd00000) 285MB + [0x165dac000,...) 122MB + [0x16e258000,0x180000000) 285MB
+[INFO] BRK suspension lasted 4.59s
+```
+
+Then the arena request, in full, with nothing omitted:
+
+```
+[exec-alloc] NtAllocateVirtualMemory #5 req_addr=0x14c3c3000 size=0x1001000 type=0x3000 protect=0x40
+[guest-rwx] #1 0x14c3c0000+0x1004000 prot=rwx — anonymous guest memory, EXEC is FEX bookkeeping; applying rw- instead
+[valloc] base=0x14c3c0000 size=0x1004000 type=0x3000 prot=0x40 | req_hint=0x14c3c3000
+D E4 Add SMC interval: 14C3C0000 - 14D3C4000
+E E4 Invalid instruction in entry block: 14537099C
+E E4 [entry-invalid] op=14537099C entry=14537099C decoded=1 bytes=ea e9 6b e6 14 48 89 7c 24 10 55 48 8b ec 48 83
+```
+
+**`alloc-fail` count for the whole session: 1** (it was 28,416). The arena was granted at
+the protector's own requested address on the **first** attempt, exactly as stock Wine does,
+and the game went on to call `image+0x537099c` and take the same `#UD` on the same
+ciphertext bytes, one instruction later.
+
+So the arena hunt is now **fully explained and eliminated**: it was our JIT pool squatting
+on `0x14c3c3000`, and moving the pool removes it. And the hypothesis that the hunt is what
+prevents decryption is **FALSIFIED** — with the single most Windows-unlike input gone, the
+behaviour is byte-for-byte identical. Do not re-open "the arena hunt gates decryption".
+
+The remaining difference at that site is `prot=rwx` downgraded to `rw-` by the ml1283
+"large anonymous RWX is data" heuristic. That heuristic was already listed as falsified for
+FH6, but it was falsified while the arena was in the wrong place; at the correct address it
+is a live difference again and is the next cheap test (`MADEIRA_GUEST_RWX_DATA`).
+
+The reference that matters now is the 2026-11-15 11:04 session recorded in the FH6 profile's
+own comments: no `FEX_*` preset, **the protection decrypted its prologues**, 99s, 24 threads.
+That proves decryption is reachable on this port, so something introduced since then is the
+gate — a regression-sweep question, not a protector question.
