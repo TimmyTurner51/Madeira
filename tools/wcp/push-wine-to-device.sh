@@ -77,7 +77,14 @@ STATE="$MAD/Components/state.json"
 TMP="$(mktemp -d)"
 trap 'rm -rf "$TMP"' EXIT
 
-iosdev app-get "$STATE" "$TMP/state.json" >/dev/null 2>&1 || true
+# Every transfer goes through device-file.sh, not iosdev app-get/app-put directly:
+# those are devicectl's appDataContainer only, and that domain wedges without
+# erroring (2026-11-21: seven minutes per call, no message, while the screen
+# channel kept answering). The helper bounds each route and falls back to
+# pymobiledevice3's app-container service, which kept working. A push is also
+# verified by read-back there, which is the rule this script already wanted.
+DFILE="$(cd "$(dirname "$0")/../local" && pwd)/device-file.sh"
+"$DFILE" get "$STATE" "$TMP/state.json" >/dev/null 2>&1 || true
 [ -s "$TMP/state.json" ] || { echo "could not read $STATE; is the phone connected and Madeira installed?" >&2; exit 1; }
 
 ID="$(python3 - "$TMP/state.json" <<'PY'
@@ -130,13 +137,13 @@ for src in "${DLLS[@]}"; do
     python3 "$HIDE" "$dll" >/dev/null
     # (ntdll no longer takes the empty-token path: see the note above.)
     if [ -z "$token" ]; then
-        if iosdev app-put "$dll" "Documents/Applications/com.willfaust.madeora.app/arm64ec-windows/$base" >/dev/null 2>&1; then
+        if "$DFILE" put "$dll" "Documents/Applications/com.willfaust.madeora.app/arm64ec-windows/$base" >/dev/null 2>&1; then
             printf '%-34s %s  -> app bundle arm64ec-windows/%s (no prefix link)\n' \
                 "$base" "$(shasum -a 256 "$dll" | cut -c1-16)" "$base"
         fi
         continue
     fi
-    iosdev app-put "$dll" "$DEST/$base" >/dev/null
+    "$DFILE" put "$dll" "$DEST/$base" >/dev/null
     REMOTE_DLLS+=("$base|$token")
     printf '%-34s %s  -> %s/%s\n' "$base" "$(shasum -a 256 "$dll" | cut -c1-16)" "$token" "$base"
 
@@ -145,7 +152,7 @@ for src in "${DLLS[@]}"; do
     # a component written only into the prefix changes nothing at runtime. Write
     # the bundle copy too. Best effort -- a normal install has no writable
     # bundle, and then the component link is all there is.
-    if iosdev app-put "$dll" "Documents/Applications/com.willfaust.madeora.app/arm64ec-windows/$base" >/dev/null 2>&1; then
+    if "$DFILE" put "$dll" "Documents/Applications/com.willfaust.madeora.app/arm64ec-windows/$base" >/dev/null 2>&1; then
         printf '%-34s %s  -> app bundle arm64ec-windows/%s (the copy that loads)\n' '' 'bundle' "$base"
     fi
 done
@@ -212,7 +219,7 @@ json.dump(state, open(path, "w"), indent=2, sort_keys=True)
 print(f"entry  {entry['id']}: {entry['name']} ({len(pairs)} dll(s), versionCode {entry['versionCode']})")
 PY
 
-iosdev app-put "$TMP/state.json" "$STATE" >/dev/null
+"$DFILE" put "$TMP/state.json" "$STATE" >/dev/null
 echo "state  $STATE"
 
 cat <<'EOF'

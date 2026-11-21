@@ -110,7 +110,7 @@ put)
         [ "$ROUTE" != auto ] && [ "$ROUTE" != "$route" ] && continue
         if [ "$route" = devicectl ]; then devicectl_put "$local_" "$remote"; else pmd3_put "$local_" "$remote"; fi
         [ $? -eq 0 ] || continue
-        local verify="/tmp/.device-file-verify.$$"
+        verify="/tmp/.device-file-verify.$$"
         if [ "$route" = devicectl ]; then devicectl_get "$remote" "$verify"; else pmd3_get "$remote" "$verify"; fi
         if [ -f "$verify" ] && cmp -s "$local_" "$verify"; then
             rm -f "$verify"
@@ -132,6 +132,44 @@ ls)
         --domain-identifier "$LC_BUNDLE" \
         --subdirectory "$remote" --no-recurse
     exit $?
+    ;;
+logs)
+    # Fetch the live session log. This needs one repair first.
+    #
+    # startSessionLog() hardlinks Documents/madeira-log.txt to
+    # Documents/logs/<program>-<stamp>.txt so a finished run keeps a name. AFC
+    # refuses to open any file with st_nlink > 1 (house_arrest sandbox rule), so
+    # for as long as that link exists the session log -- the current one and the
+    # rotated previous one -- reads as FILE_OPEN failed. Measured 2026-11-21:
+    # logs/..._23-24-19.txt had nlink 1 and read fine, logs/..._01-33-25.txt had
+    # nlink 2 and failed with the same bytes on disk.
+    #
+    # So: unlink the newest archive name (the twin of the current log, whose
+    # stamp is the latest session start), which drops nlink to 1 and makes the
+    # log readable. The log's contents are untouched; only the second name goes.
+    remote_dir="${2:-Documents/Data/Application/EDAFB512-48D7-4839-98DA-E66816D6174E/Documents}"
+    out="${3:-/tmp/madeira-log.txt}"
+    listing=$(printf 'cd %s\nstat madeira-log.txt\nls logs\n' "$remote_dir" |
+        bounded "$LIMIT" "$PMD3" apps afc --udid "$DEVID" "$LC_BUNDLE" 2>/dev/null)
+    live_size=$(printf '%s\n' "$listing" | sed -n 's/^st_size: *//p' | head -1)
+    names=$(printf '%s\n' "$listing" |
+        grep -oE '[A-Za-z0-9._-]+-[0-9]{4}-[0-9]{2}-[0-9]{2}_[0-9]{2}-[0-9]{2}-[0-9]{2}\.txt')
+    if [ -n "$names" ] && [ -n "$live_size" ]; then
+        # Stamps sort chronologically, so the greatest name is the session in
+        # progress -- and its twin must be the same size as madeira-log.txt.
+        # Check before deleting: an older archive name is the only copy of that
+        # run's log, so removing one that is not the live twin destroys it.
+        twin=$(printf '%s\n' "$names" | sort | tail -1)
+        twin_stat=$(printf 'cd %s\nstat logs/%s\n' "$remote_dir" "$twin" |
+            bounded "$LIMIT" "$PMD3" apps afc --udid "$DEVID" "$LC_BUNDLE" 2>/dev/null |
+            sed -n 's/^st_size: *//p' | head -1)
+        if [ "$twin_stat" = "$live_size" ]; then
+            printf 'cd %s\nrm logs/%s\n' "$remote_dir" "$twin" |
+                bounded "$LIMIT" "$PMD3" apps afc --udid "$DEVID" "$LC_BUNDLE" >/dev/null 2>&1
+            echo "logs: dropped hardlink twin logs/$twin (AFC will not read nlink 2)" >&2
+        fi
+    fi
+    exec "$(dirname "$0")/device-file.sh" get "$remote_dir/madeira-log.txt" "$out"
     ;;
 *)
     sed -n '2,10p' "$0"
