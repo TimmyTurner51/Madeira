@@ -1,0 +1,11 @@
+{
+  "description": "EXPERIMENT 2026-11-21 11:0x: the FH6 exe never loads at all now. [pool-capacity] failed_want=0xb3c0000 (=SizeOfImage, 179.8MB) with only 173MB of bump space left, so NtCreateUserProcess fails c0000017 (STATUS_NO_MEMORY) before a single game instruction runs and the app is left showing an empty Wine desktop (the owner's 'blue screen'). The whole image is copied into the JIT pool even though the exe is pure x64 and FEX decodes it at its PE VA, so the copy buys nothing. This is the catalogued escape hatch: MADEIRA_X64_IMAGE_NOCOPY=1 gives a pure-x64, non-hybrid, non-builtin image no pool copy and applies its protections without EXEC. Nothing else changed; VKD3D/Proton variables are inherited from fh6-fex-env.json so this is a single-variable test.",
+  "environment": {
+    "PROTON_NO_NTSYNC": "1",
+    "PROTON_NO_ESYNC": "1",
+    "WINE_FAST_YIELD": "1",
+    "VKD3D_FEATURE_LEVEL": "12_2",
+    "VKD3D_SHADER_MODEL": "6_9",
+    "MADEIRA_X64_IMAGE_NOCOPY": "1"
+  }
+}

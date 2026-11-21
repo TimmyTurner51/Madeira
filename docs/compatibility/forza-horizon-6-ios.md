@@ -9045,3 +9045,58 @@ Also from this run: `[veh-add] enter #1 first=1` means the handler we intercept 
 nothing between it and the fatal call. That ordering is what makes the "protection never
 installed anything" reading impossible and the "decrypt-map global is null when the #UD
 arrives" reading (`0x1453D9DF3` → `.data 0xAB885B8`) the live one.
+
+## 2026-11-21 10:22 — a launch that never loads: the exe misses the pool by 7 MB
+
+The owner reported "blue screen" after a launch. It was not the game crashing. The game
+never executed one instruction:
+
+```
+[pool-split] ml1036 pair placed: region A 0x15d9ac000+219MB, region B 0x16bc50000+323MB, 542MB in all
+             (the single-region pool would have been 323MB)
+[pool-split] page-fit A=224336KB B=331456KB usable=555792KB budget=917504KB; native mappings retained
+[pool-capacity] failed_want=0xb3c0000 entries=0 free_bytes=0x0 largest=0x0 aged_bytes=0x0 ... main_virgin=0xace0000
+[jit-pool] EXHAUSTED (image 0x140000000+0xb3c0000): want=0xb3c0000 bump=0x17974000/0x22654000 tail_resv=0x0
+           freelist=0 — FAILING the load (was: silent BUS loop)
+[guest-rwx] ml1283 0x140000000+0x639c000 DECLINED plain RW
+wine: failed to start ...forzahorizon6.exe: c0000017
+```
+
+Arithmetic, all from that one log:
+
+- `want = 0xb3c0000` is **exactly `forzahorizon6.exe`'s `SizeOfImage`** (179.8 MB), i.e. the request
+  is the whole image, not a section.
+- `bump = 0x17974000 / 0x22654000` leaves **173.0 MB** free of a 551 MB pool.
+- 179.8 − 173.0 = **6.8 MB short**. That is the entire failure.
+- The pool itself only got **542 MB** while `budget=917504KB` (**896 MB**), because the two placed
+  regions were the largest available and the rest of the budget sat against existing native
+  mappings (`native mappings retained`).
+
+`c0000017` is `STATUS_NO_MEMORY`, and Wine reports it the honest way, so the shell survives and
+shows an empty desktop. That is the "blue screen": a dead session with no game window, and on iOS
+no back button to leave it (see the ml1327 edge swipe).
+
+**This is the more fundamental blocker of the two.** Several earlier runs today reached the
+protector's `#UD` at `0x537099C`, so the exe *can* load — the pool size varies per launch and this
+one landed 6.8 MB short. No amount of decrypt-path work matters on a launch that never starts.
+
+**The fix is a designed option, not a patch.** The image is copied into the JIT pool purely for
+W^X, but the exe is pure x64 (`Machine=0x8664`, `PE32+`, not hybrid — checked, not assumed) and
+FEX decodes it at its PE VA, so the copy buys nothing for code that never runs natively.
+`MADEIRA_X64_IMAGE_NOCOPY=1` is catalogued for exactly this ("an x64-only image ... is not copied
+into the JIT pool ... Frees the pool for hybrid DLL copies and code buffers"), so it removes a
+179.8 MB claim from a pool that is 6.8 MB short and should make the load independent of where the
+pool lands. Note it also changes `.text` to be applied without EXEC, which is the same state a
+32-bit program already runs in.
+
+Deployed as `tools/wcp/fh6-fex-env-nocopy.json` (single variable on top of `fh6-fex-env.json`) with
+FEX ml1326, environment verified in the device's `state.json`:
+
+```
+{'MADEIRA_X64_IMAGE_NOCOPY': '1', 'PROTON_NO_ESYNC': '1', 'PROTON_NO_NTSYNC': '1',
+ 'VKD3D_FEATURE_LEVEL': '12_2', 'VKD3D_SHADER_MODEL': '6_9', 'WINE_FAST_YIELD': '1'}
+```
+
+Test pending: needs one launch. Read it by looking for `virtual_map_module`'s status — a load is
+the whole point, so the pass condition is `[x64-image] ... mapped without a pool copy` followed by
+no `EXHAUSTED`, not the absence of the `#UD`.
