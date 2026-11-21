@@ -8586,3 +8586,35 @@ Probe-iteration note: the first two versions capped on occurrences and then on d
 and both burned their budget on `0x71e..` JIT-pool images before the fault. The band that
 matters is `0x7040000000..0x7080000000` (arena resume and banded fault); filtering to it is what
 makes the probe reach the event.
+
+### A measurement trap, and two new leads from the summaries
+
+Six consecutive launches between 06:40 and 07:11 archived **no** log while the app's own
+`madeira-summary.txt` reported the crash in every one of them. The cause was not the probe and
+not the build: each launch renames `madeira-log.txt` to `madeira-log.prev.txt` and truncates the
+original, so after a crash the run lives in `.prev` and the polled path is 0 bytes. The loop
+treated that as "app gone" and kept waiting. `tools/local/fh6-device-run.sh` now reads `.prev`
+once when the current file goes empty (`e2ce8bd`).
+
+Consequences for the record: the "the dock exited / no game window" screen and the empty archive
+were **retrieval blindness, not a regression from the FEX probe**. An A/B with `ml1316` fully
+removed reproduced it identically, which exonerates the probe. `allow-jit: false` is also a red
+herring -- it prints identically in runs that reach the game (StikDebug supplies JIT at runtime).
+
+`madeira-summary.txt` is readable even when the full log is not, and it reports two things worth
+following:
+
+- `forzahorizon6.exe crashed: page fault on execute access to 00000070453d8887` -- the same fault,
+  so every run in that window did reproduce the target event.
+- `JIT pool: 832 MB, peak use 789 MB of 832 MB` -- 95% of the pool, and
+  `Unhandled non-JIT atomic` from `Arm64.cpp:HandleUnalignedAccess`.
+
+The pool-pressure figure is the most promising new lead, because it connects two facts that were
+being tracked separately: `0x70453D8887` sits in the band `virtual_ios.c` calls the guest/RW-alias
+band, and the address is plausible-but-wrong rather than random. A JIT pool at 95% can make a
+host-PC -> guest-RIP lookup resolve to a stale or neighbouring block, which is exactly the shape
+of "correct context in, plausible wrong RIP out". `[iOS-xquery] MISS tracker=0x... addr=0x70453d8887`
+is the same subsystem refusing to translate it.
+
+Next probe should print the pool's free/committed state at the moment of the `#UD` and at the
+fault, rather than guessing at the band arithmetic.
