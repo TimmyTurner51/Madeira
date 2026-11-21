@@ -43,6 +43,12 @@ mkdir -p "$ARCHIVE"
 
 command -v iosdev >/dev/null || { echo "iosdev not on PATH" >&2; exit 1; }
 
+# The log's path inside LiveContainer's container, and the transfer helper that can
+# still reach it when devicectl's appDataContainer domain is wedged.
+DFILE="$ROOT/tools/local/device-file.sh"
+LOG_REMOTE="Documents/Data/Application/EDAFB512-48D7-4839-98DA-E66816D6174E/Documents/madeira-log.txt"
+[ -x "$DFILE" ] || { echo "missing $DFILE" >&2; exit 1; }
+
 launch_error() {
     printf '%s\n' "$1" | grep -oiE 'missing code signature[^)]*|code signature invalid[^)]*|Library not loaded: [^ ]*' | head -1
 }
@@ -94,10 +100,32 @@ game_started() {
     [ -n "${1:-}" ] && printf '%s' "$1" | grep -qa "forzahorizon6.exe"
 }
 
+# Log fetch with a route memory. `iosdev mad-log` is devicectl-only and devicectl
+# wedges without erroring -- a poll loop that calls it stalls instead of skipping,
+# which is how a run once produced zero log snapshots in seven minutes. So: try
+# devicectl once, and after a single miss stop paying its timeout and go straight
+# to the app-container service for the rest of the run.
+LOG_VIA="${LOG_VIA:-auto}"
+fetch_log() {
+    local dst=/tmp/fh6-run-log.txt
+    if [ "$LOG_VIA" != pmd3 ]; then
+        if DEVICE_FILE_TIMEOUT=10 DEVICE_FILE_ROUTE=devicectl \
+           "$DFILE" get "$LOG_REMOTE" "$dst" >/dev/null 2>&1; then
+            LOG_VIA=devicectl
+            cat "$dst"
+            return 0
+        fi
+        LOG_VIA=pmd3
+    fi
+    DEVICE_FILE_TIMEOUT=25 DEVICE_FILE_ROUTE=pmd3 \
+        "$DFILE" get "$LOG_REMOTE" "$dst" >/dev/null 2>&1 || return 1
+    cat "$dst"
+}
+
 seen=""
 for attempt in 1 2 3; do
     sleep 6
-    seen=$(iosdev mad-log 2>/dev/null)
+    seen=$(fetch_log)
     game_started "$seen" && break
     [ "$attempt" = 3 ] && break
     see=$(iosdev see 2>/dev/null)
@@ -127,14 +155,14 @@ end=$((SECONDS + TIMEOUT))
 while [ $SECONDS -lt $end ]; do
     sleep 3
     n=$((n + 1))
-    out=$(iosdev mad-log 2>/dev/null)
+    out=$(fetch_log)
     if [ -z "$out" ]; then
         continue                      # app gone or fetch failed; keep the last good copy
     fi
     printf '%s' "$out" > "$ARCHIVE/$(printf '%03d' "$n").log"
     if printf '%s' "$out" | grep -qaE "Invalid instruction in entry block|BAD POOL|Handshake failed"; then
         sleep 3
-        out2=$(iosdev mad-log 2>/dev/null) && [ -n "$out2" ] && printf '%s' "$out2" > "$ARCHIVE/$(printf '%03d' $((n+1))).log"
+        out2=$(fetch_log) && [ -n "$out2" ] && printf '%s' "$out2" > "$ARCHIVE/$(printf '%03d' $((n+1))).log"
         break
     fi
 done
