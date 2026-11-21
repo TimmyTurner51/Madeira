@@ -197,6 +197,12 @@ fi
 
 echo ""
 echo "=== Building libwin32u_unix.a ==="
+# Start from an EMPTY archive. `ar r` appends, so re-running it over last build's
+# archive kept every stale object, and the freetype merge below then re-added the
+# freetype members it had already merged -- 1014 members and ~3 MB of duplicates
+# after three rebuilds. Object files removed from the build stayed in the archive
+# forever, which is a silent source of "the fix did not take".
+rm -f "$OBJ_DIR/libwin32u_unix.a"
 ar rcs "$OBJ_DIR/libwin32u_unix.a" "$OBJ_DIR"/*.o
 
 # Merge the static freetype so the app link needs no project changes.

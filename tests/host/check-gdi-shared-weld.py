@@ -94,6 +94,21 @@ check("ios_weld_gdi_shared( child_peb, 0 )" in loader,
 check("ios_weld_gdi_shared( (PEB *)(uintptr_t)w_peb_addr, 1 )" in sig,
       "the fault handler welds with ensure=1 (the alternative there is dying)")
 
+# --- the SAFE hook: publish per process when user32 initialises -------------
+# The handler path can force gdi_init(), but that calls NtCreateSection and takes
+# the GDI lock from inside a SEGV handler. Every process that loads user32 passes
+# through NtUserInitializeClientPfnArrays on a normal thread, so publishing there
+# keeps the forcing path as a genuine last resort rather than the normal one.
+cls = (ROOT / "wine/dlls/win32u/class.c").read_text()
+check("win32u_gdi_check_publish();" in cls,
+      "NtUserInitializeClientPfnArrays publishes the table per process")
+once_at = cls.find("pthread_once( &init_once, init_user );")
+pub_at = cls.find("win32u_gdi_check_publish();")
+check(once_at != -1 and pub_at != -1 and pub_at > once_at,
+      "the publish comes AFTER pthread_once(init_user), so gdi_init has run")
+check(pub_at != -1 and cls[pub_at:pub_at + 200].find("#endif") != -1,
+      "it sits inside the WINE_IOS block (the shared macOS/Linux path is untouched)")
+
 # --- ORDERING: gdi-weld must be tried before x18-offset-repair --------------
 i_gdi = sig.find('[gdi-weld]')
 i_x18 = sig.find('[x18-offset-repair] The last-resort case')
