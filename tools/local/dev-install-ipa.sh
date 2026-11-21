@@ -39,6 +39,42 @@
 set -u
 export PATH="$HOME/bin:$PATH"
 REPO_ROOT=$(cd "$(dirname "$0")/../.." && pwd)
+DFILE="$REPO_ROOT/tools/local/device-file.sh"
+
+# A preflight that costs seconds and prevents a silent half-hour stall. On
+# 2026-11-21 this script ran 23 minutes and exited 0 having uploaded the IPA and
+# installed nothing: the USB link had dropped, `iosdev app-put` wedged with no
+# timeout, and `installed_version` (delegating to devicectl's app container) hung
+# too, so the failure looked like a slow install. `usbmux list` answers in about a
+# second and is empty exactly when no run is possible, so gate on it.
+preflight() {
+    local pmd3="${IOSDEV_PMD3:-$HOME/.local/bin/pymobiledevice3}"
+    local json
+    json="$("$pmd3" usbmux list 2>/dev/null)"
+    # Parse rather than pattern-match: an unset path or a transient error makes
+    # `usbmux list` print [] or nothing, and a grep for a key would then be false
+    # both ways (an unbound variable with `set -u` aborted even when a phone WAS
+    # connected). Only a parsed, non-empty device entry means a run is possible.
+    if ! printf '%s' "$json" | python3 -c '
+import json, sys
+d = json.load(sys.stdin)
+sys.exit(0 if isinstance(d, list) and len(d) > 0 else 1)
+' 2>/dev/null; then
+        echo "ABORT: the device is not on the bus (pymobiledevice3 usbmux list is empty)." >&2
+        echo "       Nothing can be uploaded or installed, so this run would only burn time." >&2
+        echo "       Reconnect the phone (and unlock it), then re-run." >&2
+        exit 2
+    fi
+}
+
+# Upload through device-file.sh, which bounds every route and falls back to the
+# pmd3 app-container service when devicectl wedges. `iosdev app-put` is unbounded
+# and was the actual cause of the 23-minute no-op above; a transfer that cannot be
+# proven should fail here rather than 20 minutes later.
+upload() {   # upload <local> <container-relative-remote>
+    DEVICE_FILE_ROUTE="${DEVICE_FILE_ROUTE:-auto}" DEVICE_FILE_TIMEOUT="${DEVICE_FILE_TIMEOUT:-300}" \
+        "$DFILE" put "$1" "$2"
+}
 
 LC_BUNDLE="com.kdt.livecontainer.4CDWTGR84Z"
 APP_ID="com.willfaust.madeora"
@@ -56,10 +92,12 @@ if [ "${1:-}" = "--push" ]; then
     IPA_NAME=$(basename "$2")
     INTENDED_IPA="$2"
     INSTALLING_INTENDED=1
+    preflight
     echo "==> uploading $2 ($(stat -f %z "$2") bytes)"
-    # AFC (app-put) is used rather than iosdev push: push goes over usbmux, which
-    # disappears whenever the USB link drops, while the RSD tunnel stays up.
-    iosdev app-put "$2" "$REMOTE_DIR/$IPA_NAME" >/dev/null || exit 1
+    # AFC (device-file.sh's pmd3 route) is used rather than iosdev push: push goes
+    # over usbmux, which disappears whenever the USB link drops, while the RSD
+    # tunnel stays up. Bounded, so a wedge is an error instead of a silent stall.
+    upload "$2" "$REMOTE_DIR/$IPA_NAME" >/dev/null || exit 1
 elif [ "${1:-}" = "--from-app" ]; then
     # Fast loop for app-side (Swift/ObjC/unix) changes: zip the already-built
     # product instead of re-running xcodebuild + the runtime component verify.
@@ -67,6 +105,7 @@ elif [ "${1:-}" = "--from-app" ]; then
     # change still needs tools/build/package-ipa.sh.
     APP="app/DerivedData/Build/Products/Debug-iphoneos/Madeira.app"
     [ -d "$APP" ] || { echo "ABORT: $APP not built" >&2; exit 1; }
+    preflight
     ver=$(plutil -extract CFBundleVersion raw "$APP/Info.plist" 2>/dev/null)
     echo "==> packaging $APP (build $ver) without the component verify"
     rm -rf /tmp/devipa && mkdir -p /tmp/devipa/Payload
@@ -78,7 +117,7 @@ elif [ "${1:-}" = "--from-app" ]; then
     # here instead, read from the app being packaged.
     IPA_NAME="dev.ipa"
     echo "==> uploading /tmp/devipa/Madeira.ipa -> $REMOTE_DIR/$IPA_NAME (build $ver)"
-    iosdev app-put /tmp/devipa/Madeira.ipa "$REMOTE_DIR/$IPA_NAME" >/dev/null || exit 1
+    upload /tmp/devipa/Madeira.ipa "$REMOTE_DIR/$IPA_NAME" >/dev/null || exit 1
 elif [ -n "${1:-}" ]; then
     IPA_NAME="$1"
 fi
