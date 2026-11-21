@@ -149,9 +149,46 @@ check(pub.index("win32u_ios_gdi_ensure_table();")
 check("win32u_gdi_check_publish();" in gdiobj[gdiobj.index("HGDIOBJ alloc_gdi_handle"):][:400],
       "alloc_gdi_handle still calls check_publish() before touching gdi_shared/next_unused")
 
+# --- the store can never target a NULL entry -------------------------------
+# Build 43 still died in alloc_gdi_handle+0x104 (`str x19,[x8]`, x8 = 0) even
+# with the lazy init above, because the lazy init is allowed to fail: gdi_init
+# prefers a NAMED SECTION, which needs the wineserver, and the launch host
+# creates its first GDI object before that is up. The device log proves it: the
+# '[gdi-shared] session table' line appears only AFTER the two faults.
+alloc = gdiobj[gdiobj.index("HGDIOBJ alloc_gdi_handle"):]
+alloc = alloc[:alloc.index("\n}\n") + 3]
+check("if (gdi_shared && !next_unused) next_unused = gdi_shared->Handles + FIRST_GDI_HANDLE;" in alloc,
+      "alloc_gdi_handle recovers the cursor when the table exists but gdi_init never ran")
+check("if (!gdi_shared)" in alloc,
+      "alloc_gdi_handle refuses to allocate without a table")
+check("else if (next_unused && next_unused < gdi_shared->Handles + GDI_MAX_HANDLE_COUNT)" in alloc,
+      "the capacity test requires next_unused, so NULL can never compare as 'room left'")
+# The guard must run before the store. A future edit that moves the store up
+# would re-open the wild write, so pin the ORDER, not just the presence.
+i_guard = alloc.find("if (!gdi_shared)")
+i_store = alloc.find("entry->Object  = (UINT_PTR)obj;")
+check(i_guard != -1 and i_store != -1 and i_guard < i_store,
+      "the no-table guard is placed BEFORE entry->Object is written")
+check(alloc.count("entry->Object  = (UINT_PTR)obj;") == 1,
+      "there is exactly one entry->Object store (no second, unguarded path)")
+
+# --- and the lazy init can always produce a table --------------------------
+ens = gdiobj[gdiobj.index("void *win32u_ios_gdi_ensure_table(void)"):]
+ens = ens[:ens.index("\n}\n") + 3]
+check("gdi_init();" in ens, "ensure_table still prefers gdi_init()")
+check("NtAllocateVirtualMemory( GetCurrentProcess(), (void **)&gdi_shared, 0, &size," in ens,
+      "it falls back to a private table when the section route is unavailable")
+check("next_unused = gdi_shared->Handles + FIRST_GDI_HANDLE;" in ens,
+      "the fallback sets the allocation cursor (otherwise the first object faults)")
+check(ens.index("gdi_init();") < ens.index("NtAllocateVirtualMemory("),
+      "the fallback only runs after gdi_init() has had its chance")
+check("static int busy;" in ens and "if (busy) return NULL;" in ens,
+      "the fallback stays re-entrancy guarded")
+
 print()
 if FAILS:
     print("%d failure(s)" % len(FAILS))
     sys.exit(1)
 print("PASS: every PEB can be welded to the session GDI handle table, from the")
-print("      loader when it already exists and from the fault handler when it does not.")
+print("      loader when it already exists and from the fault handler when it does not,")
+print("      and no allocation can ever write through a NULL handle entry.")
