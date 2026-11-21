@@ -1,0 +1,4 @@
+/Users/timmycraft/Projects/Madeira/build/wineserver/mapping_ios.c:383:36: warning: '/*' within block comment [-Wcomment]
+  383 |  * file opens (e.g. Thumper's cache/*.pc). Exec-dir probing is gone with it:
+      |                                    ^
+1 warning generated.

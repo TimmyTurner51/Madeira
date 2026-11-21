@@ -1,0 +1,4 @@
+/Users/timmycraft/Projects/Madeira/build/ntdll-unix/../madsync/madsync.c:167:9: warning: assigning to 'struct ms_obj **' from 'struct ms_obj *volatile *volatile' discards qualifiers [-Wincompatible-pointer-types-discards-qualifiers]
+  167 |     tab = *(struct ms_obj *volatile *volatile *)&g_tab;
+      |         ^ ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+1 warning generated.

@@ -1,0 +1,13 @@
+/Users/timmycraft/Projects/Madeira/wine/dlls/ntdll/unix/socket.c:1317:51: warning: address of array 'async->iov' will always evaluate to 'true' [-Wpointer-bool-conversion]
+ 1317 |     ios_sock_wire( fd, 0, (async->count && async->iov) ? async->iov[0].iov_base : NULL, ret, 0 );
+      |                                         ~~ ~~~~~~~^~~
+/Users/timmycraft/Projects/Madeira/wine/dlls/ntdll/unix/socket.c:1318:49: warning: address of array 'async->iov' will always evaluate to 'true' [-Wpointer-bool-conversion]
+ 1318 |     ios_sock_tl( fd, 0, (async->count && async->iov) ? async->iov[0].iov_base : NULL, ret, 0 );
+      |                                       ~~ ~~~~~~~^~~
+/Users/timmycraft/Projects/Madeira/wine/dlls/ntdll/unix/socket.c:1623:51: warning: address of array 'async->iov' will always evaluate to 'true' [-Wpointer-bool-conversion]
+ 1623 |     ios_sock_wire( fd, 1, (async->count && async->iov) ? async->iov[0].iov_base : NULL, ret, 0 );
+      |                                         ~~ ~~~~~~~^~~
+/Users/timmycraft/Projects/Madeira/wine/dlls/ntdll/unix/socket.c:1624:49: warning: address of array 'async->iov' will always evaluate to 'true' [-Wpointer-bool-conversion]
+ 1624 |     ios_sock_tl( fd, 1, (async->count && async->iov) ? async->iov[0].iov_base : NULL, ret, 0 );
+      |                                       ~~ ~~~~~~~^~~
+4 warnings generated.

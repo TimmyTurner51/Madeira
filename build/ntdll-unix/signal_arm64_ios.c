@@ -12488,6 +12488,75 @@ static void ios_dump_pp_fields( uintptr_t fault_addr )
     }
 }
 
+/* [nullfp-repair] A system-call stub whose module-local dispatcher variable is
+ * still zero branches to address 0: `ldr x16,1f ; ldr x16,[x16] ; blr x16`
+ * with the `.quad` target holding 0. That is not a guest bug -- the variable
+ * is the module's own `__wine_syscall_dispatcher`, which the PE-side DllMain
+ * fills through the PE-image address of .data while these stubs read the POOL
+ * copy (measured on device, build 39: win32u!NtGdiCreateBitmap, syscall
+ * 0x10a7, lr=win32u+0x25a44, slot at pool+0x60040 = 0).
+ *
+ * ios_seed_syscall_stub_slots seeds the slot when the image is mapped; this is
+ * the runtime backstop for a copy that was made before that (or by a module
+ * shape the sweep did not recognise). The shape is verified completely before
+ * anything is written: the fault must be a call to 0, the return site must be
+ * that exact three-instruction stub, the literal must resolve to a zero slot
+ * inside a module copy, and after seeding the `blr` is re-executed. The
+ * dispatcher is the only value such a slot may hold, so the write cannot
+ * invent a pointer. Returns 1 when the instruction was re-armed. */
+static int ios_null_dispatcher_repair( ucontext_t *context, void *fault_addr )
+{
+    extern void __wine_syscall_dispatcher(void);
+    extern uint64_t ios_jit_reverse_translate( uint64_t addr, uint64_t *module_base );
+    uintptr_t pc = (uintptr_t)PC_sig( context );
+    uintptr_t lr = (uintptr_t)LR_sig( context );
+    const uint32_t *insn = (const uint32_t *)lr;
+    uint64_t seed = (uint64_t)(uintptr_t)__wine_syscall_dispatcher;
+    uintptr_t lit, slot;
+    uint64_t mod = 0;
+    long long imm;
+
+    if (pc != 0 || (uintptr_t)fault_addr != 0) return 0;   /* only a call to 0 */
+    if (!seed || lr < 0x10000) return 0;
+    /* the return site must be inside a live module copy */
+    if (!ios_jit_reverse_translate( lr, &mod )) return 0;
+    if (insn[-1] != 0xd63f0200u || insn[-2] != 0xf9400210u) return 0;  /* blr x16; ldr x16,[x16] */
+    if ((insn[-3] & 0xff00001fu) == 0x58000010u)                       /* ldr x16, lit */
+    {
+        imm = (long long)((insn[-3] >> 5) & 0x7ffffu);
+        if (imm & 0x40000) imm -= 0x80000;
+        lit = (uintptr_t)&insn[-3] + (uintptr_t)(imm * 4);
+        if (!ios_jit_reverse_translate( (uint64_t)lit, &mod )) return 0;   /* literal in a copy */
+        slot = *(uintptr_t *)lit;
+    }
+    else if ((insn[-3] & 0x9f00001fu) == 0x90000010u &&                /* adrp x16, page */
+             (insn[-2] & 0xffc003ffu) == 0xf9400210u)                  /* ldr x16,[x16,#imm*8] */
+    {
+        /* ARM64EC stubs load the slot through adrp instead of a literal. The imm12 of a
+         * 64-bit ldr is scaled by the element size (8); reading it raw lands 3 bits
+         * short and yields a bogus, unaligned address. */
+        long long page_off = (long long)(((insn[-3] >> 5) & 0x7ffffu) << 2
+                                         | ((insn[-3] >> 29) & 3u));
+        if (page_off & 0x100000) page_off -= 0x200000;
+        slot = ((uintptr_t)&insn[-3] & ~(uintptr_t)0xfff)
+               + (uintptr_t)(page_off << 12)
+               + (((insn[-2] >> 10) & 0xfffu) * 8);
+    }
+    else return 0;
+    if (!slot || !ios_jit_reverse_translate( (uint64_t)slot, &mod )) return 0;
+    if (*(uint64_t *)slot) return 0;                                   /* already seeded */
+
+    *(uint64_t *)slot = seed;
+    __atomic_thread_fence( __ATOMIC_SEQ_CST );
+    REGn_sig( 16, context ) = (ULONG_PTR)seed;
+    PC_sig( context ) = lr - 4;                    /* re-run the blr x16 */
+    dprintf( 2, "[nullfp-repair] syscall=%#llx slot=%p (zero) <- dispatcher %p, "
+                "re-arming blr at %p [%s]\n",
+             (unsigned long long)REGn_sig( 8, context ), (void *)slot, (void *)seed,
+             (void *)(lr - 4), ios_pe_module_name( mod ) );
+    return 1;
+}
+
 static void segv_handler( int signal, siginfo_t *siginfo, void *sigcontext )
 {
     EXCEPTION_RECORD rec = { 0 };
@@ -12702,6 +12771,67 @@ static void segv_handler( int signal, siginfo_t *siginfo, void *sigcontext )
                     }
                     REGn_sig(28, context) = frame;
                     return;
+                }
+            }
+        }
+
+        /* [gdi-weld] gdi32's CLIENT-side handle validation read a NULL
+         * PEB->GdiSharedHandleTable.
+         *
+         * One win32u.so serves every pseudo-process on iOS, so gdi_init() runs once
+         * per session, and gdi32's handle_entry() dereferences the table before any
+         * NtGdi call could republish it. Measured on device (build 41), killing the
+         * launch host with 0xC0000005 four seconds in:
+         *
+         *   gdi32.dll+0x335ac  ldrb w10,[x9,#0xe]
+         *   x9 = handle_index(0x1c) * 0x18 + gdi_shared(0) = 0x2a0, addr = 0x2ae
+         *
+         * The base register holds a bare table offset, so welding the session table
+         * into the PEB and adding it to that register recomputes exactly the address
+         * gdi32 wanted. This MUST run before [x18-offset-repair] below: that one
+         * matches the same shape and would land the read in the TEB instead, which
+         * is what build 41 did ("-> teb+0x2a0 ... retrying", then a second fault).
+         *
+         * Gated to a fault that can only be a table lookup: small address, small base
+         * value, base register not x18, and a PEB whose field is still NULL. */
+        if (ios_teb_for_signals && (uintptr_t)pc >= 0x100000000ULL)
+        {
+            uintptr_t w_addr = (uintptr_t)siginfo->si_addr;
+            uint32_t w_insn = *(uint32_t *)pc;
+            int w_rn = (w_insn >> 5) & 31;
+            uint64_t w_xrn = REGn_sig(w_rn, context);
+
+            if (w_addr < 0x10000 && w_rn != 18 && w_xrn < 0x10000)
+            {
+                uint64_t w_peb_addr = 0;
+                PEB *w_peb;
+                mach_vm_size_t w_got = 0;
+
+                if (mach_vm_read_overwrite( mach_task_self(),
+                        (mach_vm_address_t)((uint64_t)ios_teb_for_signals + 0x60), 8,
+                        (mach_vm_address_t)&w_peb_addr, &w_got ) == KERN_SUCCESS
+                    && w_got == 8 && w_peb_addr)
+                {
+                    extern void *ios_weld_gdi_shared( PEB *peb, int ensure );
+                    void *w_table = ios_weld_gdi_shared( (PEB *)(uintptr_t)w_peb_addr, 1 );
+
+                    if (w_table)
+                    {
+                        static int ios_gdi_weld_reports;
+                        if (ios_gdi_weld_reports < 12)
+                        {
+                            ios_gdi_weld_reports++;
+                            ERR( "[gdi-weld] #%d pc=%p insn=%08x x%d=0x%llx -> table %p + "
+                                 "0x%llx = %p (fault was 0x%lx) retrying\n",
+                                 ios_gdi_weld_reports, pc, w_insn, w_rn,
+                                 (unsigned long long)w_xrn, w_table,
+                                 (unsigned long long)w_xrn,
+                                 (void *)(uintptr_t)((uint64_t)(uintptr_t)w_table + w_xrn),
+                                 (unsigned long)w_addr );
+                        }
+                        REGn_sig( w_rn, context ) = (uint64_t)(uintptr_t)w_table + w_xrn;
+                        return;
+                    }
                 }
             }
         }
@@ -13961,6 +14091,14 @@ static void segv_handler( int signal, siginfo_t *siginfo, void *sigcontext )
         return;
     }
 #ifdef WINE_IOS
+    /* [nullfp-repair]: a syscall stub's module-local dispatcher still zero.
+     * Verify the stub shape, seed the slot and re-run the blr -- see
+     * ios_null_dispatcher_repair. */
+    if (ios_null_dispatcher_repair( context, siginfo->si_addr ))
+    {
+        ios_fixup_x18_for_return( context );
+        return;
+    }
     ERR("setup_exception for SEGV at pc=%p addr=%p (virtual_handle_fault failed)\n",
         (void*)PC_sig(context), siginfo->si_addr);
     /* Steam S3 (task #29): name the native faulting code + the target

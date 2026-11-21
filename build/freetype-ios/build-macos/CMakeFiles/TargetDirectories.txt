@@ -1,0 +1,9 @@
+/Users/timmycraft/Projects/Madeira/build/freetype-ios/build-macos/CMakeFiles/freetype.dir
+/Users/timmycraft/Projects/Madeira/build/freetype-ios/build-macos/CMakeFiles/package.dir
+/Users/timmycraft/Projects/Madeira/build/freetype-ios/build-macos/CMakeFiles/package_source.dir
+/Users/timmycraft/Projects/Madeira/build/freetype-ios/build-macos/CMakeFiles/edit_cache.dir
+/Users/timmycraft/Projects/Madeira/build/freetype-ios/build-macos/CMakeFiles/rebuild_cache.dir
+/Users/timmycraft/Projects/Madeira/build/freetype-ios/build-macos/CMakeFiles/list_install_components.dir
+/Users/timmycraft/Projects/Madeira/build/freetype-ios/build-macos/CMakeFiles/install.dir
+/Users/timmycraft/Projects/Madeira/build/freetype-ios/build-macos/CMakeFiles/install/local.dir
+/Users/timmycraft/Projects/Madeira/build/freetype-ios/build-macos/CMakeFiles/install/strip.dir

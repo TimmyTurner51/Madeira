@@ -1,0 +1,38 @@
+/Users/timmycraft/Projects/Madeira/wine/dlls/ntdll/unix/file.c:7249:92: warning: length modifier 'I64' results in undefined behavior or no effect with 'x' conversion specifier [-Wformat]
+ 7249 |             ERR( "ml955 [read-src] #%d handle=%p type=%s(%d) options=%08x len=%u offset=%s%I64x async=%d\n",
+      |                                                                                           ~^~~~
+/Users/timmycraft/Projects/Madeira/wine/include/wine/debug.h:547:36: note: expanded from macro 'ERR'
+  547 | #define ERR                        WINE_ERR
+      |                                    ^
+/Users/timmycraft/Projects/Madeira/wine/include/wine/debug.h:501:36: note: expanded from macro 'WINE_ERR'
+  501 | #define WINE_ERR                   __WINE_DPRINTF(_ERR,__wine_dbch___default)
+      |                                    ^
+/Users/timmycraft/Projects/Madeira/wine/include/wine/debug.h:88:8: note: expanded from macro '__WINE_DPRINTF'
+   88 |        __WINE_DBG_LOG
+      |        ^
+/Users/timmycraft/Projects/Madeira/wine/include/wine/debug.h:91:44: note: expanded from macro '__WINE_DBG_LOG'
+   91 |    wine_dbg_log( __dbcl, __dbch, __func__, __VA_ARGS__); } } while(0)
+      |                                            ^~~~~~~~~~~
+/Users/timmycraft/Projects/Madeira/wine/dlls/ntdll/unix/file.c:7254:43: warning: format specifies type 'unsigned __int64' (aka 'unsigned long long') but the argument has type 'LONGLONG' (aka 'long') [-Wformat]
+ 7249 |             ERR( "ml955 [read-src] #%d handle=%p type=%s(%d) options=%08x len=%u offset=%s%I64x async=%d\n",
+      |                                                                                           ~~~~~
+      |                                                                                           %lx
+ 7250 |                  ml955_n, handle,
+ 7251 |                  ((int)type >= 0 && (int)type < FD_TYPE_NB_TYPES && ml955_types[(int)type])
+ 7252 |                      ? ml955_types[(int)type] : "?",
+ 7253 |                  (int)type, options, length,
+ 7254 |                  offset ? "" : "(none) ", offset ? offset->QuadPart : 0,
+      |                                           ^~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+/Users/timmycraft/Projects/Madeira/wine/include/wine/debug.h:547:36: note: expanded from macro 'ERR'
+  547 | #define ERR                        WINE_ERR
+      |                                    ^
+/Users/timmycraft/Projects/Madeira/wine/include/wine/debug.h:501:36: note: expanded from macro 'WINE_ERR'
+  501 | #define WINE_ERR                   __WINE_DPRINTF(_ERR,__wine_dbch___default)
+      |                                    ^
+/Users/timmycraft/Projects/Madeira/wine/include/wine/debug.h:88:8: note: expanded from macro '__WINE_DPRINTF'
+   88 |        __WINE_DBG_LOG
+      |        ^
+/Users/timmycraft/Projects/Madeira/wine/include/wine/debug.h:91:44: note: expanded from macro '__WINE_DBG_LOG'
+   91 |    wine_dbg_log( __dbcl, __dbch, __func__, __VA_ARGS__); } } while(0)
+      |                                            ^~~~~~~~~~~
+2 warnings generated.

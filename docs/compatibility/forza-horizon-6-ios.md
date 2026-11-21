@@ -6530,3 +6530,121 @@ backend has actually been tested yet.
    names the exact divergence to check in the iOS ntdll. This is the item that
    matters for the phone.
 3. Only then re-open the local spin; it is a distraction compared with (2).
+
+## 2026-11-20 (device, builds 41→42): the 25M-call spin was a syscall dispatcher slot
+
+The lookahead needed to launch the game is the dock, and the dock's launch host was
+hanging with two threads pinned at ~100% CPU in `ios_jit_reverse_translate_addr`.
+That spin is gone. Build 41, iPhone 17 Pro:
+
+```
+[syscall-slot] ntdll.dll: seeded 1 dispatcher slot(s) in the pool copy (was 0; first at rva 0xc0bd8)
+[syscall-slot] win32u.dll: seeded 1 dispatcher slot(s) in the pool copy (was 0; first at rva 0x60040)
+revxlate: 0
+```
+
+### Root cause
+
+Wine's ARM64/ARM64EC syscall stubs are `mov x8,#id; <load slot>; blr x16`, where the
+slot is a plain pointer in the module's own writable `.data`. Nothing in the image ever
+writes it; on Windows the DLL's `DllMain` resolves it with
+`RtlFindExportedRoutineByName(ntdll, "__wine_syscall_dispatcher")`. Under the iOS JIT
+pool the PE image is copied into a second (RX) mapping, so a copy taken before
+`DllMain` runs keeps `0x0` and the first `NtGdi*` call does `blr 0` — `pc=0 addr=0`,
+`lr` inside `win32u!NtGdiCreateBitmap`. That was the spin: an unhandled `c0000005`
+re-entering `virtual_unwind`.
+
+Only two modules declare a dispatcher, and each has exactly one slot. Measured from the
+shipped bytes across both 64-bit farms (~600 DLLs) and pinned by
+`tests/host/check-syscall-dispatcher-slots.py`, which also asserts the slot is
+pointer-aligned and in writable non-exec `.data`, and that no other shipped DLL has one:
+
+| module | aarch64 | arm64ec | stubs sharing the slot |
+|---|---|---|---|
+| `ntdll.dll`   | 0xc0bd8 | 0xd0be8 | 258 |
+| `win32u.dll`  | 0x60040 | 0x60028 | 1540 |
+
+Two fixes, in `virtual_ios.c` and `signal_arm64_ios.c`: seed the slot at map time, and
+repair an already-taken branch from the SEGV handler.
+
+### Negative result worth keeping: the `adrp` stub form
+
+The two farms encode the load differently — `aarch64` uses `ldr x16, <literal>`, while
+`arm64ec` uses `adrp x16, page; ldr x16, [x16, #imm12]`. The device crash was the
+**adrp** form (`win32u+0x25a44`), so a repair that only decoded the literal form would
+have declined exactly the fault that mattered. The `imm12` of a 64-bit `ldr` is scaled
+by the element size (8); reading the field raw lands 3 bits short and yields an
+unaligned slot (`.data+0x60005` instead of `.data+0x60028`). Both the seeder and the
+backstop now handle both forms with the scaling applied.
+
+## The next wall (build 41, same run): `PEB->GdiSharedHandleTable` is NULL
+
+With the dispatcher working, the launch host got 4 seconds in and died with
+`0xC0000005` inside **gdi32's own client-side handle validation**:
+
+```
+0024:err:seh:segv_handler SEGV #1: pc=0x14cb0b5ac addr=0x2ae uctx_x18=0x0
+[mach_exc] pc PE: gdi32.dll+0x335ac (va=0x71ff3435ac)
+[mach_exc] insn_stream PC-12..PC+8: 5280030a f9407d29 9baa2509 [3940392a] ...
+[ec-fault-regs] x8=0x1c x9=0x2a0 x10=0x18 ... teb=0x71fffe0000 peb=0x71ffff0000
+[WineProc] Wine exited with code -1073741819 (caught by longjmp)
+```
+
+Decoded from `app/Madeira/aarch64-windows/gdi32.dll` (bytes match the log exactly):
+
+```
+f9403249  ldr  x9, [x18, #0x60]    ; TEB->Peb
+92403e88  and  x8, x20, #0xffff    ; handle index
+5280030a  mov  w10, #0x18          ; sizeof(GDI_HANDLE_ENTRY)
+f9407d29  ldr  x9, [x9, #0xf8]     ; Peb->GdiSharedHandleTable   <-- 0
+9baa2509  umaddl x9, w8, w10, x9   ; index*0x18 + table
+3940392a  ldrb w10, [x9, #0xe]     ; entry->Type   <-- fault at 0x2ae
+```
+
+`0x1c * 0x18 = 0x2a0` and the fault address is `0x2ae`, so the table pointer is exactly
+zero. This is **newly reachable, not a regression**: build 40 never got here, it spun in
+`NtGdiCreateBitmap` before any client-side lookup.
+
+### Why it is NULL, and why it is iOS-specific
+
+1. `init_user()` — and with it `gdi_init()` — is reached only through
+   `NtUserInitializeClientPfnArrays`, under a `pthread_once` (`win32u/class.c`). One
+   `win32u.so` serves every pseudo-process on iOS, so this runs **once per session**,
+   not once per process as on a normal Wine host. Only the PEB of the pseudo-process
+   that happened to initialise user32 first ever gets `GdiSharedHandleTable`.
+2. `win32u_gdi_check_publish()` compensates, but only from inside an `NtGdi` entry
+   point, and gdi32 validates handles **client-side first**.
+
+Decisive evidence that it had not merely gone unpublished but never been created: the
+build-41 session log contains **no `[gdi-shared]` line at all**, while all four of those
+`dprintf`/`ERR` strings are present in the shipped `Madeira.debug.dylib`.
+
+### Negative result: `[x18-offset-repair]` mis-welds this fault
+
+The existing x18 repair matched the same shape (small address, small base register, x18
+zero) and pointed the read at the TEB:
+
+```
+[x18-offset-repair] #1 pc=0x14cb0b5ac insn=3940392a x9=0x2a0 -> teb+0x2a0=0x71fffe02a0 retrying
+```
+
+then the thread faulted again at `0xe` with `lr` moved from `gdi32+0x33598` to
+`(exe)+0x11824`. Welding to the TEB is actively wrong here — the base register holds a
+*table* offset, not a TEB offset. Any future repair that matches "small address + small
+base" has to pick the session table for gdi32 and the TEB for everything else, and the
+gdi32 case has to be tried **first**.
+
+### Fix (build 42)
+
+`win32u` exposes the session table (`win32u_ios_gdi_shared_table`, plus an
+`_ensure_` variant that can force `gdi_init()`), ntdll holds both **weakly** so binaries
+without win32u still link, and welds the field into:
+
+- every child PEB at creation (opportunistic, `ensure=0`), and
+- a PEB that faults on the NULL, from a `[gdi-weld]` backstop placed **before**
+  `[x18-offset-repair]`, repairing by adding the table to the bare offset and
+  re-executing the same instruction (`ensure=1`, because the alternative is dying).
+
+Pinned by `tests/host/check-gdi-shared-weld.py`, including the ordering constraint.
+Expected on the next device run: either `[child-gdi]` or `[gdi-weld]`, then no
+`gdi32+0x335ac` fault and a launch that gets past 4 seconds.

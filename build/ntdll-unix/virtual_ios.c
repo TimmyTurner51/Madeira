@@ -9214,6 +9214,48 @@ void *ios_arm64ec_bitmap_base(void)
     return arm64ec_view ? arm64ec_view->base : NULL;
 }
 
+/* The session's GDI shared handle table, published by win32u. Weak: binaries
+ * that link libntdll_unix without libwin32u_unix (wineserver, the probes) must
+ * still link, and there the answer is simply "no table here". */
+extern void *win32u_ios_gdi_shared_table(void) __attribute__((weak));
+extern void *win32u_ios_gdi_ensure_table(void) __attribute__((weak));
+
+/* Weld GdiSharedHandleTable into a PEB.
+ *
+ * One win32u.so serves every pseudo-process on iOS, so init_user() -> gdi_init()
+ * runs once per SESSION (pthread_once in class.c), not once per process. Only the
+ * PEB of the process that happened to load user32 first gets the field; every
+ * later pseudo-process keeps the NULL a fresh PEB has, because nothing republishes
+ * when the table is created later in a different process.
+ *
+ * win32u_gdi_check_publish() fixes this from inside NtGdi entry points, but gdi32
+ * validates handles on the CLIENT side first: handle_entry() dereferences
+ * PEB->GdiSharedHandleTable before any NtGdi call. Measured on device (build 41):
+ *
+ *   gdi32.dll+0x335ac  ldrb w10,[x9,#0xe]   x9 = 0x1c*0x18 + 0 = 0x2a0, addr 0x2ae
+ *   [ec-fault-regs] ... teb=0x71fffe0000 peb=0x71ffff0000
+ *   and no [gdi-shared] line anywhere, so gdi_init had not even run yet
+ *
+ * which killed the launch host with 0xC0000005 four seconds in.
+ *
+ * Returns the table address when it WROTE the field, NULL when the PEB already
+ * had one (a genuine bad handle) or when win32u has no table. `ensure` lets the
+ * fault handler force gdi_init(); the loader passes 0 because running the whole
+ * GDI init speculatively at process creation touches the wineserver too early. */
+void *ios_weld_gdi_shared( PEB *peb, int ensure )
+{
+    void *table = NULL;
+
+    if (!peb || peb->GdiSharedHandleTable) return NULL;
+    if (!win32u_ios_gdi_shared_table) return NULL;   /* win32u not linked here */
+    table = win32u_ios_gdi_shared_table();
+    if (!table && ensure && win32u_ios_gdi_ensure_table)
+        table = win32u_ios_gdi_ensure_table();
+    if (!table) return NULL;
+    peb->GdiSharedHandleTable = table;
+    return table;
+}
+
 ULONG_PTR user_space_wow_limit = 0;
 struct _KUSER_SHARED_DATA *user_shared_data = (void *)0x7ffe0000;
 
@@ -19078,6 +19120,9 @@ static int ios_guest_section_is_host_data( const void *base, size_t size )
 #endif
 }
 
+static int ios_seed_syscall_stub_slots( char *rw_image, uintptr_t rx_image, uintptr_t pe_image,
+                                        SIZE_T image_size, const char *name );
+
 static inline int mprotect_exec( void *base, size_t size, int unix_prot )
 {
 #ifdef WINE_IOS
@@ -20838,6 +20883,15 @@ static inline int mprotect_exec( void *base, size_t size, int unix_prot )
                             (unsigned long long)rw_val);
                     }
                 }
+
+                /* [syscall-slot] A module's private `__wine_syscall_dispatcher`
+                 * must be seeded in the pool copy before its stubs run; see
+                 * ios_seed_syscall_stub_slots. Runs after the DIR64 fixups so
+                 * the stub literals already hold pool addresses. */
+                ios_seed_syscall_stub_slots( (char *)jit_rw_base + offset,
+                                             (uintptr_t)jit_rx_base + offset,
+                                             (uintptr_t)image_base, image_size,
+                                             ios_pe_module_name( image_base, image_size ) );
 
                 /* Patch x18 references in .text → TPIDR_EL0 trampolines.
                  * Allocate trampoline space right after the PE image in the JIT pool.
@@ -26868,6 +26922,147 @@ static void ios_ignore_volatile_metadata( char *base, SIZE_T total_size, IMAGE_N
                  debugstr_us(nt_name), base, accesses, ranges );
 }
 
+/* [syscall-slot] Seed a module's private syscall-dispatcher variable in the
+ * pool copy that is about to execute.
+ *
+ * A Windows ARM64 module's system-call stubs do not import the dispatcher
+ * through the IAT. Each module that declares `__wine_syscall_dispatcher`
+ * keeps its OWN `void *` in .data, and the stub reaches it with a literal:
+ *
+ *     mov  x8, #id          ; syscall number
+ *     mov  x9, x30          ; return address for the dispatcher
+ *     ldr  x16, 1f          ; x16 = &module.__wine_syscall_dispatcher (pool)
+ *     ldr  x16, [x16]       ; x16 = the dispatcher function
+ *     blr  x16
+ *   1: .quad __wine_syscall_dispatcher
+ *
+ * The PE-side DllMain fills that variable (`win32u/main.c`: DllMain reads
+ * ntdll's export and stores it), but the value it stores is the variable's
+ * PE-image address, while the literal in the pool copy of .text points at the
+ * POOL copy of .data. A copy created for a child process, or one mapped
+ * before/without that DllMain, therefore keeps 0 and the first syscall in the
+ * module branches to address 0.
+ *
+ * Measured on device (build 39, dock start): `[revxlate]` reported one pc
+ * reverse-translated 25,197,312 times -- virtual_unwind stuck on one frame --
+ * and the raise was `c0000005 pc=0 addr=0` with lr = win32u+0x25a44, i.e.
+ * NtGdiCreateBitmap (syscall 0x10a7), whose slot at pool+0x60040 was 0.
+ * A scan of the shipped farms finds exactly two modules with this shape:
+ * ntdll (.data+0xc0bd8, 258 stubs, already seeded by load_ntdll_functions)
+ * and win32u (.data+0x60040, 1540 stubs, never seeded).
+ *
+ * Only a zero slot inside a writable, non-executable section of this image is
+ * written (an import-bound slot holds a nonzero address and is left alone), so
+ * the sweep cannot overwrite a live value. Returns the number of slots seeded. */
+static int ios_seed_syscall_stub_slots( char *rw_image, uintptr_t rx_image, uintptr_t pe_image,
+                                        SIZE_T image_size, const char *name )
+{
+    extern void __wine_syscall_dispatcher(void);
+    const IMAGE_DOS_HEADER *dos = (const IMAGE_DOS_HEADER *)rw_image;
+    const IMAGE_NT_HEADERS64 *nt;
+    const IMAGE_SECTION_HEADER *sec;
+    const unsigned int *w;
+    SIZE_T e_lfanew, text_sz, k, nw;
+    unsigned int nsec, si;
+    uint64_t seed = (uint64_t)(uintptr_t)__wine_syscall_dispatcher;
+    int seeded = 0;
+    SIZE_T first_rva = 0;
+
+    if (!seed) return 0;
+    if (image_size < sizeof(*dos) + sizeof(*nt) + sizeof(*sec)) return 0;
+    if (dos->e_magic != IMAGE_DOS_SIGNATURE) return 0;
+    e_lfanew = dos->e_lfanew;
+    if (e_lfanew > image_size - sizeof(*nt)) return 0;
+    nt = (const IMAGE_NT_HEADERS64 *)(rw_image + e_lfanew);
+    if (nt->Signature != IMAGE_NT_SIGNATURE) return 0;
+    /* ARM64 stubs reach the variable through a .text literal (the .quad
+     * above); ARM64EC stubs use `adrp x16, __wine_syscall_dispatcher` +
+     * `ldr x16,[x16,#:lo12:]`. Both keep it in the module's own .data, and
+     * both are unseeded in the pool copy unless something filled them. */
+    if (nt->FileHeader.Machine != IMAGE_FILE_MACHINE_ARM64 &&
+        nt->FileHeader.Machine != IMAGE_FILE_MACHINE_AMD64) return 0;
+    nsec = nt->FileHeader.NumberOfSections;
+    sec = (const IMAGE_SECTION_HEADER *)((const char *)&nt->OptionalHeader + nt->FileHeader.SizeOfOptionalHeader);
+    if ((const char *)(sec + nsec) > rw_image + image_size) return 0;
+
+    for (si = 0; si < nsec; si++)
+    {
+        if (memcmp( sec[si].Name, ".text", 6 )) continue;
+        w = (const unsigned int *)(rw_image + sec[si].VirtualAddress);
+        text_sz = sec[si].Misc.VirtualSize;
+        if (text_sz > image_size - sec[si].VirtualAddress) text_sz = image_size - sec[si].VirtualAddress;
+        nw = text_sz / 4;
+        for (k = 2; k + 2 < nw; k++)
+        {
+            long long imm;
+            uintptr_t lit, slot = 0, rva;
+            unsigned int s;
+
+            if (w[k - 1] != 0xaa1e03e9u) continue;                      /* mov x9, x30 */
+            if ((w[k - 2] & 0xffe0001fu) != 0xd2800008u) continue;      /* mov x8, #id */
+            if (w[k + 2] != 0xd63f0200u) continue;                      /* blr x16 */
+
+            if ((w[k] & 0xff00001fu) == 0x58000010u &&                   /* ldr x16, lit */
+                w[k + 1] == 0xf9400210u)                                /* ldr x16, [x16] */
+            {
+                imm = (long long)((w[k] >> 5) & 0x7ffffu);
+                if (imm & 0x40000) imm -= 0x80000;
+                lit = (uintptr_t)&w[k] + (uintptr_t)(imm * 4);
+                if (lit < (uintptr_t)rw_image || lit + 8 > (uintptr_t)rw_image + image_size) continue;
+                slot = *(uintptr_t *)lit;
+            }
+            else if ((w[k] & 0x9f00001fu) == 0x90000010u &&              /* adrp x16, page */
+                     (w[k + 1] & 0xffc003ffu) == 0xf9400210u)            /* ldr x16,[x16,#imm12] */
+            {
+                /* adrp is PC-relative, so the runtime slot is relative to the
+                 * page of the instruction as it will execute: the pool RX
+                 * copy. RVA relationships are unchanged by rebasing, so this
+                 * is correct whether or not the page-base relocation was
+                 * applied to this copy. */
+                long long page_off = (long long)(((w[k] >> 5) & 0x7ffffu) << 2 | ((w[k] >> 29) & 3));
+                uintptr_t insn_rx;
+                if (page_off & 0x100000) page_off -= 0x200000;
+                insn_rx = rx_image + sec[si].VirtualAddress + 4 * k;
+                /* the imm12 of a 64-bit ldr is scaled by the element size (8) */
+                slot = (insn_rx & ~(uintptr_t)0xfff) + (uintptr_t)(page_off << 12)
+                       + (((w[k + 1] >> 10) & 0xfffu) * 8);
+            }
+            else continue;
+
+            if (!slot) continue;
+            if (slot >= rx_image && slot - rx_image < image_size) rva = slot - rx_image;
+            else if (slot >= (uintptr_t)rw_image && slot - (uintptr_t)rw_image < image_size)
+                rva = slot - (uintptr_t)rw_image;
+            else if (slot >= pe_image && slot - pe_image < image_size) rva = slot - pe_image;
+            else continue;
+
+            for (s = 0; s < nsec; s++)
+            {
+                const IMAGE_SECTION_HEADER *ss = sec + s;
+                SIZE_T span = ss->Misc.VirtualSize > ss->SizeOfRawData
+                              ? ss->Misc.VirtualSize : ss->SizeOfRawData;
+                if (rva < ss->VirtualAddress || rva + 8 > ss->VirtualAddress + span) continue;
+                /* writable data only: an IAT/import slot is never in a writable
+                 * section here, and its bound value is nonzero anyway. */
+                if (!(ss->Characteristics & IMAGE_SCN_MEM_WRITE)) break;
+                if (ss->Characteristics & IMAGE_SCN_MEM_EXECUTE) break;
+                if (*(uint64_t *)(rw_image + rva)) break;
+                *(uint64_t *)(rw_image + rva) = seed;
+                if (!seeded) first_rva = rva;
+                seeded++;
+                break;
+            }
+        }
+        break;
+    }
+
+    if (seeded)
+        dprintf( 2, "[syscall-slot] %s: seeded %d dispatcher slot(s) in the pool copy "
+                    "(was 0; first at rva 0x%lx) -- syscalls in this module would have "
+                    "branched to 0\n",
+                 name ? name : "?", seeded, (unsigned long)first_rva );
+    return seeded;
+}
 
 /***********************************************************************
  *           map_image_into_view

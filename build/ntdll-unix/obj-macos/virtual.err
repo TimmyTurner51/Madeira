@@ -1,0 +1,13 @@
+/Users/timmycraft/Projects/Madeira/build/ntdll-unix/virtual_ios.c:97:9: warning: 'host_page_size' macro redefined [-Wmacro-redefined]
+   97 | #define host_page_size mac_host_page_size
+      |         ^
+<command line>:1:9: note: previous definition is here
+    1 | #define host_page_size madeira_host_page_size
+      |         ^
+/Users/timmycraft/Projects/Madeira/build/ntdll-unix/virtual_ios.c:38335:14: warning: case value not in enumerated type 'MEMORY_INFORMATION_CLASS' (aka 'enum _MEMORY_INFORMATION_CLASS') [-Wswitch]
+ 38335 |         case MemoryWineIosJitPoolAddress:
+       |              ^
+/Users/timmycraft/Projects/Madeira/build/ntdll-unix/virtual_ios.c:38074:37: note: expanded from macro 'MemoryWineIosJitPoolAddress'
+ 38074 | #define MemoryWineIosJitPoolAddress ((MEMORY_INFORMATION_CLASS)1005)
+       |                                     ^
+2 warnings generated.

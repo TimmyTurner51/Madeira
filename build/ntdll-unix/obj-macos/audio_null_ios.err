@@ -1,0 +1,7 @@
+/Users/timmycraft/Projects/Madeira/build/ntdll-unix/audio_null_ios.c:72:9: warning: 'AUDCLNT_E_NOT_INITIALIZED' macro redefined [-Wmacro-redefined]
+   72 | #define AUDCLNT_E_NOT_INITIALIZED 0x88890001L
+      |         ^
+/Users/timmycraft/Projects/Madeira/build/ntdll-unix/audio_null_ios.c:69:9: note: previous definition is here
+   69 | #define AUDCLNT_E_NOT_INITIALIZED ((HRESULT)0x88890001L)
+      |         ^
+1 warning generated.

@@ -1,0 +1,16 @@
+/Users/timmycraft/Projects/Madeira/build/ntdll-unix/server_ios.c:5270:21: warning: 'pipe2' is only available on macOS 27.0 or newer [-Wunguarded-availability-new]
+ 5270 |         if (!(ret = pipe2( fd, O_CLOEXEC ))) return ret;
+      |                     ^~~~~
+/Applications/Xcode-beta.app/Contents/Developer/Platforms/MacOSX.platform/Developer/SDKs/MacOSX27.0.sdk/usr/include/sys/unistd.h:219:9: note: 'pipe2' has been marked as being introduced in macOS 27.0 here, but the deployment target is macOS 14.0.0
+  219 | int     pipe2(int [2], int);
+      |         ^
+/Users/timmycraft/Projects/Madeira/build/ntdll-unix/server_ios.c:5270:21: note: enclose 'pipe2' in a __builtin_available check to silence this warning
+ 5270 |         if (!(ret = pipe2( fd, O_CLOEXEC ))) return ret;
+      |                     ^~~~~                               
+/Users/timmycraft/Projects/Madeira/build/ntdll-unix/server_ios.c:5436:67: warning: using 'public' format specifier annotation outside of os_log()/os_trace() [-Wformat]
+ 5436 |             wine_log_write("[Wine connect] socket lstat failed: %{public}s", strerror(errno));
+      |                                                                 ~~^~~~~~~~
+/Users/timmycraft/Projects/Madeira/build/ntdll-unix/server_ios.c:5477:58: warning: using 'public' format specifier annotation outside of os_log()/os_trace() [-Wformat]
+ 5477 |         wine_log_write("[Wine connect] connect failed: %{public}s", strerror(errno));
+      |                                                        ~~^~~~~~~~
+3 warnings generated.

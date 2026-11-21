@@ -4441,6 +4441,19 @@ DECLSPEC_EXPORT void wine_ios_child_main( int argc, char *argv[], int child_fd_s
             }
         }
 
+        /* Same shape of bug for GDI: gdi_init() runs once per session, not once
+         * per pseudo-process, and gdi32 validates handles client-side before any
+         * NtGdi call can republish. Weld the session table here when it already
+         * exists; when it does not yet, the [gdi-weld] backstop in the fault
+         * handler catches the first client-side lookup. */
+        {
+            extern void *ios_weld_gdi_shared( PEB *peb, int ensure );
+            void *gdi_table = ios_weld_gdi_shared( child_peb, 0 );
+            if (gdi_table)
+                dprintf( STDERR_FILENO, "[child-gdi] peb=%p GdiSharedHandleTable=%p "
+                         "(set here)\n", (void *)child_peb, gdi_table );
+        }
+
         /* Keep peb = child_peb through server_init_process_done, because:
          * 1. server_init_process_done sends PEB address to wineserver
          * 2. It calls signal_start_thread which never returns

@@ -1,0 +1,7 @@
+/Users/timmycraft/Projects/Madeira/build/ntdll-unix/signal_arm64_ios.c:9885:23: warning: use of out-of-scope declaration of 'ios_jit_anon_alias_lookup' [-Wout-of-scope-function]
+ 9885 |     rw = fault_addr ? ios_jit_anon_alias_lookup( (uintptr_t)fault_addr ) : 0;
+      |                       ^
+/Users/timmycraft/Projects/Madeira/build/ntdll-unix/signal_arm64_ios.c:2192:22: note: previous declaration is here
+ 2192 |     extern uintptr_t ios_jit_anon_alias_lookup( uintptr_t );
+      |                      ^
+1 warning generated.

@@ -1,0 +1,120 @@
+#!/usr/bin/env python3
+"""gdi32's client-side handle table must be reachable in EVERY pseudo-process.
+
+Measured failure (device, build 41, iPhone 17 Pro): the launch host died with
+0xC0000005 four seconds in, inside gdi32's own handle validation:
+
+    gdi32.dll+0x335ac   ldrb w10,[x9,#0xe]
+    x9 = handle_index(0x1c) * 0x18 + gdi_shared = 0x2a0,  fault addr 0x2ae
+    [ec-fault-regs] ... teb=0x71fffe0000 peb=0x71ffff0000
+    and no [gdi-shared] line anywhere in the session
+
+x9 is `handle_index * sizeof(GDI_HANDLE_ENTRY) + PEB->GdiSharedHandleTable`, and
+the fault address is exactly the offset, so the table pointer was 0.
+
+Two facts combine to cause it, and both are iOS-specific:
+
+  1. One win32u.so serves every pseudo-process, so init_user() -- and with it
+     gdi_init() -- runs ONCE PER SESSION (pthread_once, class.c), not once per
+     process as on a normal Wine host. Only the PEB of whichever pseudo-process
+     happened to initialise user32 first ever gets GdiSharedHandleTable.
+  2. gdi32 validates handles on the CLIENT side, before any NtGdi call can run
+     win32u_gdi_check_publish() to repair the field.
+
+So the weld has to come from ntdll, which owns PEB creation. This test pins that
+it does, and pins the two ways it can silently go wrong:
+
+  * the reference to win32u must be WEAK, or every binary that links
+    libntdll_unix without libwin32u_unix (wineserver, the link probes) stops
+    linking;
+  * the [gdi-weld] repair must be tried BEFORE [x18-offset-repair]. Both match a
+    small fault address with a small base register, but build 41 shows the x18
+    one wins and lands the read in the TEB ("-> teb+0x2a0 ... retrying"), after
+    which the thread faults again at a different offset. Ordering is the fix.
+
+Run: python3 tests/host/check-gdi-shared-weld.py
+"""
+import re
+import sys
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[2]
+FAILS = []
+
+
+def check(ok, msg):
+    print(("ok   " if ok else "FAIL ") + msg)
+    if not ok:
+        FAILS.append(msg)
+
+
+gdiobj = (ROOT / "wine/dlls/win32u/gdiobj.c").read_text()
+virt = (ROOT / "build/ntdll-unix/virtual_ios.c").read_text()
+sig = (ROOT / "build/ntdll-unix/signal_arm64_ios.c").read_text()
+loader = (ROOT / "build/ntdll-unix/loader_ios.c").read_text()
+gdi32 = (ROOT / "wine/dlls/gdi32/objects.c").read_text()
+
+# --- the mechanism that makes this necessary is still what we think ----------
+check("pthread_once( &init_once, init_user )" in (ROOT / "wine/dlls/win32u/class.c").read_text()
+      or "pthread_once( &init_once, init_user );" in (ROOT / "wine/dlls/win32u/class.c").read_text(),
+      "init_user() still runs under pthread_once (once per win32u, i.e. per session)")
+check("gdi_init();" in (ROOT / "wine/dlls/win32u/class.c").read_text(),
+      "init_user() is still what calls gdi_init()")
+check("NtCurrentTeb()->Peb->GdiSharedHandleTable" in gdi32,
+      "gdi32 objects.c still reads the PEB field directly (client-side, no NtGdi call)")
+
+# --- win32u publishes the address -------------------------------------------
+check("void *win32u_ios_gdi_shared_table(void)" in gdiobj,
+      "win32u exposes win32u_ios_gdi_shared_table()")
+check("void *win32u_ios_gdi_ensure_table(void)" in gdiobj,
+      "win32u exposes win32u_ios_gdi_ensure_table() (can force gdi_init)")
+check(re.search(r"win32u_ios_gdi_ensure_table\(void\)\s*\{\s*static int busy;", gdiobj) is not None,
+      "the forcing accessor is re-entrancy guarded")
+check("    gdi_init();\n    busy = 0;" in gdiobj,
+      "it actually calls gdi_init() (not just returns)")
+
+# --- ntdll holds them weakly ------------------------------------------------
+for sym in ("win32u_ios_gdi_shared_table", "win32u_ios_gdi_ensure_table"):
+    check(re.search(r"extern void \*%s\(void\) __attribute__\(\(weak\)\);" % sym, virt) is not None,
+          "%s is declared __attribute__((weak))" % sym)
+check("if (!win32u_ios_gdi_shared_table) return NULL;" in virt,
+      "the weld tests the weak pointer before calling it")
+
+# --- the weld is gated so it can't hijack a real bad-pointer fault ----------
+weld = virt[virt.index("void *ios_weld_gdi_shared( PEB *peb, int ensure )"):]
+weld = weld[:weld.index("\n}\n") + 3]
+check("if (!peb || peb->GdiSharedHandleTable) return NULL;" in weld,
+      "the weld declines when the PEB already has a table (a genuine bad handle)")
+check("if (!table && ensure && win32u_ios_gdi_ensure_table)" in weld,
+      "only the ensure-capable caller may force gdi_init()")
+
+# --- both call sites exist, with the right `ensure` ------------------------
+check("ios_weld_gdi_shared( child_peb, 0 )" in loader,
+      "the child loader welds opportunistically (ensure=0, normal thread context)")
+check("ios_weld_gdi_shared( (PEB *)(uintptr_t)w_peb_addr, 1 )" in sig,
+      "the fault handler welds with ensure=1 (the alternative there is dying)")
+
+# --- ORDERING: gdi-weld must be tried before x18-offset-repair --------------
+i_gdi = sig.find('[gdi-weld]')
+i_x18 = sig.find('[x18-offset-repair] The last-resort case')
+check(i_gdi != -1, "[gdi-weld] repair exists in signal_arm64_ios.c")
+check(i_x18 != -1, "[x18-offset-repair] repair still exists")
+check(i_gdi != -1 and i_x18 != -1 and i_gdi < i_x18,
+      "[gdi-weld] is placed BEFORE [x18-offset-repair] (build 41 mis-welded the TEB)")
+
+# --- and it repairs by ADDING to the base register, not replacing the pc ----
+block = sig[i_gdi:i_x18] if i_gdi != -1 and i_x18 != -1 else ""
+check("REGn_sig( w_rn, context ) = (uint64_t)(uintptr_t)w_table + w_xrn;" in block,
+      "the repair adds the table to the bare offset in the base register")
+check("PC_sig(" not in block,
+      "it re-executes the same instruction rather than skipping it")
+check("w_addr < 0x10000" in block and "w_xrn < 0x10000" in block,
+      "gated to a small fault address AND a small base value")
+check("w_rn != 18" in block, "gated off x18 (that case belongs to x18-offset-repair)")
+
+print()
+if FAILS:
+    print("%d failure(s)" % len(FAILS))
+    sys.exit(1)
+print("PASS: every PEB can be welded to the session GDI handle table, from the")
+print("      loader when it already exists and from the fault handler when it does not.")
