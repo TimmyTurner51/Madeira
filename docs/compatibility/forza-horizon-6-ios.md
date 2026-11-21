@@ -8473,3 +8473,44 @@ lost or observed out of order. The next probe is to read the bytes: dump the fir
 `0x706B2D0020` when the exec grant arrives and again at the jump. If that page does not begin
 with a well-formed branch sequence, the decryption did not land and the fix is in the
 `[guest-rwx]` downgrade / SMC write-protect interaction, not in the protector.
+
+### MEASURED: the decryption lands, the stub's branch is not the cause, and the bounce is the last producer
+
+The `vehrip2` run dumps the first 32 bytes at the resume address from inside the vectored-handler
+return (`ml1313`), and the answer retires the "partially decrypted" reading above:
+
+```
+[veh-resume] ml1313 rip=00000070732E0020 e9c48b48 d20f885f 17df7971 7aede82c ...
+```
+
+`e9` is `JMP rel32` -- valid x86, correctly formed, with a plausible instruction following it.
+The page the protector decrypted holds the code it meant to write. **Withdraw the
+partially-decrypted hypothesis**: this is not a lost-store problem and the `[guest-rwx]`
+downgrade, while still worth fixing on its own merits, is not what produces this fault.
+
+Two further measurements sharpen it, and one of them rules out the obvious suspect:
+
+- The stub's own branch cannot be the fault. Its `JMP rel32` target is position-dependent:
+  `0x70732E0020 + 5 + 0xD2488BC4 = 0x7045768BE9` in this run, and the target moves with the
+  arena base. The observed fault is `0x70453D8887` in *every* run, with arena bases
+  `0x706B2D0000` and `0x70732E0000` and different loads elsewhere. An invariant cannot be
+  produced by a position-dependent branch, and no fault was logged at the stub's actual target.
+- The invariant that does hold: `0x70453D8887 = (0x70 << 32) | low32(0x1453D8887)`. The high
+  dword `0x70` is not the image's (`0x1`) -- it is the high dword of *every* arena address in
+  both runs (`0x706B2D0020`, `0x70732E0020`, and the reservation base all start `0x70`). So a
+  32-bit store wrote the low half of the image address into a 64-bit slot whose upper half
+  still held an arena pointer. This matches the operand trace in the other run
+  (`x6=0x70453d8887 x7=0x1`): the correct high dword is a separate value, `0x1`.
+
+That leaves exactly one producer between the correct `pc` and the wrong `Rip`: the EC->x64
+bounce. `ml944` prints `requested pc` / `handoff pc` = `0x70732e0020`, but those are its
+*inputs*; the guest RIP FEX actually faults on is `0x70453d8887`, and no instruction at the
+stub executed. So the bounce is converting a correct pc into an incorrect Rip, and the printed
+handoff line does not show the context it publishes.
+
+**This is the unix half.** `[set-ctx]` and `[ec-bounce]` are both in
+`build/ntdll-unix/signal_arm64_ios.c`, which is compiled into `libntdll_unix.a` and linked into
+the app binary, so the next probe -- print the AMD64 context's `Rip` *after* the handoff, not
+the input -- cannot ship as a `.wcp`. It needs an IPA. That is the gating item now, and it is
+the same "make the unix half component-loadable" work already identified as the highest-value
+structural task.
