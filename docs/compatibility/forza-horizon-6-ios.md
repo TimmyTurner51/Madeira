@@ -7799,6 +7799,58 @@ session then lost its log channel (`afc`/`mad-log` returned "socket closed unexp
 device stopped answering file operations for several minutes. Not a result; recorded so it is
 not mistaken for one.
 
+Two follow-ups from the retry, both measured:
+
+* `env.WINEDEBUG = err+all,trace+file` did reach the environment
+  (`[madeira-env] game WINEDEBUG=err+all,trace+file`, and the launch really did slow down), but
+  neither attempt got a game process. The second left the app on its own card —
+  *"Madeira Dock exited before a game window appeared"* — with **no Play control on screen**, so
+  it could not be retried without a relaunch. `err+all` is the likeliest cost: prefer
+  `-all,trace+file` next time, which drops the err channels that dominate the volume rather
+  than adding another channel on top of them.
+* The screen channel kept working throughout while AFC did not
+  (`iosdev see` answered, `app-put`/`app-get`/`app-ls` hung for 7+ minutes). That is the same
+  split recorded on 2026-11-20, and it needs a reconnect, not another command.
+
+The device was left with the trace profile in place because AFC was down for the restore;
+the original is at `~/fh6-probe/fh6-game-profile.orig.cfg` (outside the repo, as usual for
+machine-local material) and the probe variant next to it. **Restore it before the next run** —
+`env.WINEDEBUG` on every launch makes the log enormous and, on this evidence, the session may
+not survive to the game at all.
+
+### Recorded for the next launch attempt: the detail page has no Play button
+
+`iosdev see` on the FH6 detail page after the failed run:
+
+```
+  599,  887  [ 164x  24]  FORZA
+  599,  921  [ 188x  39]  HORIZON 6
+  603, 1384  [ 482x  58]  Forza Horizon 6
+  603, 1512  [ 536x  46]  Madeira Dock stopped
+  600, 1617  [1041x  42]  Madeira Dock exited before a game window appeared. Export
+  601, 1665  [ 319x  37]  the diagnostic log.
+```
+
+So the tile tap *does* land on the detail page (the tile caption is `FORZA` / `HORIZON 6` on two
+lines, which is why an OCR match for "forza" finds it), and "Play" only exists in the healthy
+state. A retry loop that taps Play again on this card is tapping nothing — it has to relaunch.
+
+## 2026-11-21 01:20 — two bundled DLLs are shipping unstripped
+
+Found while checking the export-rename revert in the tree. `app/Madeira/arm64ec-windows/kernel32.dll`
+and `app/Madeira/aarch64-windows/kernel32.dll` carry `.debug_abbrev`/`.debug_info`/`.debug_line`
+and grew from 851,968 to 2,097,152 bytes (917,504 to 2,162,688) against their committed copies.
+Nothing in the build strips: there is no `strip` invocation anywhere under `tools/build/`, so the
+DLLs land in the IPA exactly as `make` leaves them.
+
+It is not uniform, which is why it went unnoticed: `arm64ec-windows/ntdll.dll` and
+`kernelbase.dll` have zero debug sections, `i386-windows/kernel32.dll` has six. So the bundle has
+always carried some debug sections, and only the size jump is new. Worth ~2.3 MB of IPA and ships
+build paths in `.debug_line`. Not changed tonight: stripping the two DLLs would replace the exact
+binaries that were A/B-verified for the export name, and that is a packaging change to make
+deliberately rather than as a side effect.
+
+
 ### Tooling added, because a run's evidence kept being lost
 
 `tools/local/fh6-device-run.sh` launches once and archives a log snapshot every 3 s into
