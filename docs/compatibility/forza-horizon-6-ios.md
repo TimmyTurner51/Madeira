@@ -9130,9 +9130,12 @@ mov rbp,rsp; sub rsp,...`). That is a protected function whose entry stub was ne
 i.e. the anti-tamper decided not to decrypt it. `[ud-decrypt]` agrees: `BYTES UNCHANGED
 (eae96be61448897c) -- the protection never decrypted this function`.
 
-The protector raises its own `c000001d` from a `0x4000` committed page of a private 16 MB region
-(`[exc-disp] raise ... addr=0x12d9ac4e8` in this run, `0x12fdb04e8` in the previous one — it moves
-with the region base, so it is the protector's stub, not game code), registers exactly one VEH
+The raise therefore comes from *our* side, not the protector's: `[exc-disp] raise ...
+addr=0x12d9ac4e8` is inside a `0x4000` page carved `from region C` — FEX's code buffer — and the
+address moves with the pool base between runs (`0x12fdb04e8` previously). That is FEX raising the
+undecodable-opcode exception it just generated, converted once onto the guest stack
+(`Rethrowing onto guest stack` → the second `[rtcs] pre` at `0x14537099C`). It is one logical
+exception, not a protector stub. The protector's own contribution is a single VEH
 (`0x1453CD858`), and that handler returns 0 / `CONTINUE_SEARCH`. Its own decrypt container is empty
 at that moment: `KEY=0`, `dir4` head points at itself, `nonzero=0/64`. `UnhandledExceptionFilter`
 then returns 0 and the pseudo-process terminates with `0xc000001d`.
