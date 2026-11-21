@@ -4243,6 +4243,68 @@ final class TouchControlsModel: ObservableObject {
 /// lands on the hosting root view means empty space, and empty space belongs to
 /// the game underneath — mouse-look must keep working between the buttons.
 final class ControlsWindow: UIWindow {
+    /// ml1327: the session menu, reachable by swiping in from a screen edge.
+    ///
+    /// There is no Android-style back button on iOS, so the in-game menu's little
+    /// bubble was the only way into the session menu -- and a bubble that the owner
+    /// cannot find (or that sits under a full-screen game window with a blue frame)
+    /// is not an exit. These two thin strips run the full height at each edge and
+    /// carry a screen-edge pan. They are the only part of this window that competes
+    /// with the game for touches, and only inside 22 pt of an edge, where a game
+    /// surface has nothing to offer that a swipe would not.
+    /// ml1327: the 22 pt band at either edge that the session-menu swipe starts in.
+    static func edgeBandContains(_ point: CGPoint, in bounds: CGRect) -> Bool {
+        point.x <= 22 || point.x >= bounds.width - 22
+    }
+
+    private var edgeStrips: [UIView] = []
+
+    private func installEdgeStripsIfNeeded() {
+        guard edgeStrips.isEmpty else { return }
+        for edge in [UIRectEdge.left, .right] {
+            let strip = UIView(frame: .zero)
+            strip.backgroundColor = .clear
+            strip.isMultipleTouchEnabled = false
+            let pan = UIScreenEdgePanGestureRecognizer(target: self, action: #selector(edgePan(_:)))
+            pan.edges = edge
+            pan.maximumNumberOfTouches = 1
+            strip.addGestureRecognizer(pan)
+            addSubview(strip)
+            edgeStrips.append(strip)
+        }
+    }
+
+    @objc private func edgePan(_ g: UIScreenEdgePanGestureRecognizer) {
+        guard g.state == .ended || g.state == .recognized else { return }
+        // Inward and deliberate. A short twitch along an edge must not open a menu
+        // over a game, so the translation has to clear a finger's worth of travel.
+        let inward = abs(g.translation(in: self).x)
+        guard inward > 48 else { return }
+        let library = LibraryModel.shared
+        guard library.enabled, library.current != nil else { return }
+        DispatchQueue.main.async {
+            UIImpactFeedbackGenerator(style: .light).impactOccurred()
+            if library.menu {
+                library.menu = false
+            } else {
+                library.showMenu()
+            }
+            fputs("[frontend] ml1327 edge-swipe menu -> \(library.menu)\n", stderr)
+        }
+    }
+
+    override func layoutSubviews() {
+        super.layoutSubviews()
+        installEdgeStripsIfNeeded()
+        let width: CGFloat = 22
+        let inset = safeAreaInsets
+        // Full height, inside the safe area's vertical bounds: the home indicator and
+        // the status bar own the corners and would swallow the start of the swipe.
+        let y = inset.top, height = max(0, bounds.height - inset.top - inset.bottom)
+        edgeStrips.first?.frame = CGRect(x: 0, y: y, width: width, height: height)
+        edgeStrips.last?.frame = CGRect(x: bounds.width - width, y: y, width: width, height: height)
+    }
+
     override func hitTest(_ point: CGPoint, with event: UIEvent?) -> UIView? {
         let m = TouchControlsModel.shared
         // Edit mode owns the whole screen: drags and the scale pinch must not
@@ -4266,6 +4328,12 @@ final class ControlsWindow: UIWindow {
             if library.menu || library.launching || library.menuButtonRect.contains(point) ||
                 (library.performance && library.performanceRect.contains(point)) {
                 return super.hitTest(point, with: event)
+            }
+            // ml1327: the edge strips take touches only so the session menu stays
+            // reachable without a back button. Everything inside the band is handed to
+            // the overlay; the window still passes the rest of the screen to the game.
+            if Self.edgeBandContains(point, in: bounds) {
+                return super.hitTest(point, with: event) ?? self
             }
             guard m.hitsInteractive(point, in: bounds, topBar: false) else { return nil }
             return super.hitTest(point, with: event)
