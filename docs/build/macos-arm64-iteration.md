@@ -1134,3 +1134,77 @@ transport, its prefix, and the WineProc plumbing in `WineProcessBridge.m`) and n
 a PE that can be spawned. The dock hang therefore has **no local repro**; the
 `[revxlate]` diagnostic in the shipping build is the only way to see it. Do not spend
 another local run on it.
+
+## 2026-11-20 — the device's first-GDI-object fault now has a local repro, and it found two macOS-only gaps
+
+The device (build 41) died in `alloc_gdi_handle+0x104` (`str x19,[x8]`, `x8=0`) called from
+`NtGdiCreateBitmap`, i.e. creating the **first** GDI object of the process, and separately in
+`gdi32+0x335ac` reading `PEB->GdiSharedHandleTable` client-side. Both are "GDI did not
+initialise" shapes. To stop paying a phone round trip + IPA rebuild for them, the case is now
+a host test:
+
+* `tests/gdi-first-call/gdi-first-call.c` — creates a bitmap before anything else, then
+  checks `GetObjectType`, the three stock objects, `GetDC`/`CreateCompatibleDC`,
+  `SelectObject` both ways, 200 create/delete cycles, `GetObject`, `DeleteObject`.
+  `tests/gdi-first-call/build.sh [aarch64|x86_64|arm64ec]`.
+* `tools/local/repro-gdi-first.sh` — runs it on the local macOS engine and prints the steps
+  plus counts of `alloc_gdi_handle` / `gdi32.dll+0x335ac` / `gdi-weld` / `gdi-shared`.
+
+**Control (this is what makes the test trustworthy):** the same x86_64 build in CrossOver's
+real Wine bottle prints OK on every step — `CreateBitmap 0x1090038`, `GetDC 0x8010041`,
+`CreateCompatibleDC 0x1410044`, `SelectObject 0x1890034`, `GetObject width 0x20`. So the
+program is correct and any FAIL is the engine's.
+
+### Gap 1 (blocks the local harness): win32u's syscall table slot 1 is never registered
+
+Every GDI call from guest code returns **`0xC000001C` = STATUS_INVALID_SYSTEM_SERVICE**, and
+`win32u` allocates **zero** objects for the guest's 201 `CreateBitmap` calls — only the 24
+stock objects from `gdi_init()` exist, and `handle_entry` rejects `0xC000001C` 205 times.
+Note `0xC000001C` is a *return value*, not a crash, which is exactly why this reads as "the
+GDI allocator is broken".
+
+Instrumented `bad_syscall` in `__wine_syscall_dispatcher` (signal_arm64_ios.c, `[bad-syscall]`)
+to print the id, number, table entry, `ServiceLimit` and the table pointer. It reported:
+
+```
+[bad-syscall] #1 id=0x10a7 num=0xa7 table_entry=...ae0 ServiceLimit=0x0 table=...ac0 (ServiceLimit 0)
+```
+
+`0x10a7`/`0x133d` have bit 12 set => table index 1 = win32u. `ServiceLimit=0` means
+`KeAddSystemServiceTable(..., 1)` never ran. That call is the first statement of
+`win32u_unix_lib_init()`, and adding `[gdi-syscalls]` to it confirmed it prints **nothing**:
+`load_builtin_unixlib()` (virtual_ios.c ~13480) never reaches its `win32u` branch locally.
+The `syscalls` array itself is fine — `syscall.o`'s `__data` from `_syscalls` (0x2ac20) to
+`_arguments` (0x2dc40) is 0x3020 bytes = 1540 entries, so it is not an empty-table build.
+
+The branch is gated on `getenv("MADEIRA_WIN32U")`, and **the shipping app sets it**
+(`app/Madeira/WineProcessBridge.m:1714` `setenv("MADEIRA_WIN32U","1",1)`), so the device *does*
+register the table and this is a macOS-engine gap, not a device regression. Setting
+`MADEIRA_WIN32U=1` in the local environment is not enough — the branch is not entered at all —
+so the next step is to find why `load_builtin_unixlib` is not reached for `win32u.dll` here
+(`[unixlib] UNRECOGNISED` never prints either, so the function may not be called).
+
+### Gap 2: without the pool, the DLLs are never x18-patched (this was the 20M-event spin)
+
+`mprotect_exec` tries a plain `mprotect(PROT_EXEC)` first and **returns early when the kernel
+grants EXEC** (virtual_ios.c ~19685). iOS/TXM never grants it, so every image falls through to
+the JIT-pool copy — and `ios_jit_patch_x18` only runs on pool copies. On macOS the grant
+succeeds, so exactly **1** image (the main exe) was pooled and `[x18-patch] ml1005 ... patched=1`,
+while the 35 DLLs ran in place **unpatched**. Result: 20M+ `[x18-emul3]` events — one Mach fault
+per TEB access, every time, because x18 is zeroed on every kernel round trip and nothing
+re-materialises it. The pc cycle decodes to ntdll rva `0x67ea4/.0x67eb0/0x67f88/0x680d4`, which
+is `ldr x9,[x18,#0x10]` / `ldr x9,[x18,#8]` — the `RtlRestoreContext`/unwind frame-compare
+block, i.e. the "stack walk never terminates" symptom already recorded above, now explained as
+an artefact of unpatched DLLs rather than an unwinder bug.
+
+Running the engine with **`MADEIRA_NO_PLAIN_EXEC=1`** is the fix for local iteration: 36 images
+are pooled and x18-patched, and `[x18-emul3]` drops from 20,000,000 to **1**. Any local run that
+expects to behave like the device must set it. (It should probably become the default for the
+macOS launcher, since the device never takes the in-place path.)
+
+### Also observed
+
+`tools/local/build-macos-engine.sh` (no `--run`) fails to link: `_g_wineserver_should_stop`
+undefined from `libwineserver-renamed.a(fd_ios.o)`. That symbol is launcher-owned
+(`macos-launcher.c:43`, and `make-macos-stubs.py` deliberately excludes it), so the link-only
+reporter cannot link. Use `--run`.

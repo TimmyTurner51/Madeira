@@ -4,10 +4,10 @@
 <command line>:1:9: note: previous definition is here
     1 | #define host_page_size madeira_host_page_size
       |         ^
-/Users/timmycraft/Projects/Madeira/build/ntdll-unix/virtual_ios.c:38335:14: warning: case value not in enumerated type 'MEMORY_INFORMATION_CLASS' (aka 'enum _MEMORY_INFORMATION_CLASS') [-Wswitch]
- 38335 |         case MemoryWineIosJitPoolAddress:
+/Users/timmycraft/Projects/Madeira/build/ntdll-unix/virtual_ios.c:38617:14: warning: case value not in enumerated type 'MEMORY_INFORMATION_CLASS' (aka 'enum _MEMORY_INFORMATION_CLASS') [-Wswitch]
+ 38617 |         case MemoryWineIosJitPoolAddress:
        |              ^
-/Users/timmycraft/Projects/Madeira/build/ntdll-unix/virtual_ios.c:38074:37: note: expanded from macro 'MemoryWineIosJitPoolAddress'
- 38074 | #define MemoryWineIosJitPoolAddress ((MEMORY_INFORMATION_CLASS)1005)
+/Users/timmycraft/Projects/Madeira/build/ntdll-unix/virtual_ios.c:38356:37: note: expanded from macro 'MemoryWineIosJitPoolAddress'
+ 38356 | #define MemoryWineIosJitPoolAddress ((MEMORY_INFORMATION_CLASS)1005)
        |                                     ^
 2 warnings generated.

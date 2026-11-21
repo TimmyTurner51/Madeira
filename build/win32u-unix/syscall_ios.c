@@ -127,6 +127,21 @@ NTSTATUS win32u_unix_lib_init(void)
 {
     NTSTATUS status = win32u_unix_lib_init_upstream();
 
+    /* [gdi-syscalls]: the guest reaches win32u through syscall table index 1.
+     * If KeAddSystemServiceTable above did not land in the copy ntdll's
+     * thread_data points at, every GDI call returns STATUS_INVALID_SYSTEM_SERVICE
+     * (0xc000001c) and looks like "the GDI object allocator is broken" -- which
+     * is how it first presented. Print both addresses so a mismatch is visible. */
+    {
+        extern SYSTEM_SERVICE_TABLE KeServiceDescriptorTable[4];
+        dprintf( 2, "[gdi-syscalls] win32u unix lib init: table=%p limit=%lu "
+                 "servicetable=%p argtable=%p\n",
+                 (void *)KeServiceDescriptorTable,
+                 (unsigned long)KeServiceDescriptorTable[1].ServiceLimit,
+                 (void *)KeServiceDescriptorTable[1].ServiceTable,
+                 (void *)KeServiceDescriptorTable[1].ArgumentTable );
+    }
+
     /* the task global is dead here: every consumer asks win32u_zero_bits() */
     zero_bits = 0;
     return status;

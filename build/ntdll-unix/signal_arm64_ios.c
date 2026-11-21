@@ -487,6 +487,22 @@ static int ios_mach_align_fault_enabled = 1;
 static uintptr_t ios_exc_usd = 0;
 volatile int64_t ios_exc_x18_fixes = 0;
 volatile int64_t ios_exc_usd_fixes = 0;
+
+/* [bad-syscall]: see the bad_syscall label in __wine_syscall_dispatcher.
+ * Called only from that assembly, with the frame preserved around it. */
+void ios_bad_syscall_report( uint64_t id, uint64_t num, uint64_t entry,
+                             uint64_t limit, uint64_t table )
+{
+    static volatile int n = 0;
+    int i = __sync_add_and_fetch( &n, 1 );
+    if (i <= 24 || (i % 256) == 0)
+        dprintf( 2, "[bad-syscall] #%d id=0x%llx num=0x%llx table_entry=%p "
+                 "ServiceLimit=0x%llx table=0x%llx%s\n", i,
+                 (unsigned long long)id, (unsigned long long)num, (void *)(uintptr_t)entry,
+                 (unsigned long long)limit, (unsigned long long)table,
+                 !table ? " (NULL thread_data->syscall_table)" :
+                 (limit ? "" : " (ServiceLimit 0)") );
+}
 volatile int ios_exc_thread_alive = 0;
 volatile int ios_exc_msg_count = 0;
 /* ml680: cost of a fault, measured rather than assumed. A 2026-07-03 note in
@@ -18133,6 +18149,38 @@ __ASM_GLOBAL_FUNC( __wine_syscall_dispatcher,
                    "b " __ASM_LOCAL_LABEL("__wine_syscall_dispatcher_return") "\n"
 
                    __ASM_LOCAL_LABEL("bad_syscall") ":\n\t"
+                   /* [bad-syscall]: a stub asked for a syscall number at or past
+                    * table->ServiceLimit, so the PE stub table and the unix
+                    * service table disagree. Report the id, the table index and
+                    * the limit -- the only way to tell drift from a null table,
+                    * because the caller just sees STATUS_INVALID_SYSTEM_SERVICE
+                    * (0xc000001c) as a bogus return value. */
+                   "stp x0, x1, [sp, #-0xc0]!\n\t"
+                   "stp x2, x3, [sp, #0x10]\n\t"
+                   "stp x4, x5, [sp, #0x20]\n\t"
+                   "stp x6, x7, [sp, #0x30]\n\t"
+                   "stp x8, x9, [sp, #0x40]\n\t"
+                   "stp x10, x11, [sp, #0x50]\n\t"
+                   "stp x12, x13, [sp, #0x60]\n\t"
+                   "stp x14, x15, [sp, #0x70]\n\t"
+                   "stp x16, x17, [sp, #0x80]\n\t"
+                   "stp x30, x19, [sp, #0x90]\n\t"
+                   "mov x0, x8\n\t"             /* full syscall id */
+                   "mov x1, x20\n\t"            /* number (id & 0xfff) */
+                   "mov x2, x21\n\t"            /* table entry address */
+                   "ldr x3, [x21, #16]\n\t"     /* table->ServiceLimit */
+                   "ldr x4, [x18, #0x370]\n\t"  /* thread_data->syscall_table */
+                   "bl " __ASM_NAME("ios_bad_syscall_report") "\n\t"
+                   "ldp x2, x3, [sp, #0x10]\n\t"
+                   "ldp x4, x5, [sp, #0x20]\n\t"
+                   "ldp x6, x7, [sp, #0x30]\n\t"
+                   "ldp x8, x9, [sp, #0x40]\n\t"
+                   "ldp x10, x11, [sp, #0x50]\n\t"
+                   "ldp x12, x13, [sp, #0x60]\n\t"
+                   "ldp x14, x15, [sp, #0x70]\n\t"
+                   "ldp x16, x17, [sp, #0x80]\n\t"
+                   "ldp x30, x19, [sp, #0x90]\n\t"
+                   "ldp x0, x1, [sp], #0xc0\n\t"
                    "mov x0, #0xc0000000\n\t"    /* STATUS_INVALID_SYSTEM_SERVICE */
                    "movk x0, #0x001c\n\t"
                    "b " __ASM_LOCAL_LABEL("__wine_syscall_dispatcher_return") )
