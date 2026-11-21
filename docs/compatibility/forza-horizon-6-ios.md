@@ -7259,3 +7259,35 @@ GUI. None of them need the guest to be lied to about the CPU.
 Note the pre-existing evidence that agrees with this, so it is not re-run either: the
 2026-11-19 CrossOver comparison already showed the same binary decrypting under a real
 x86-64 Wine process, which is the *absence* of an emulator verdict, not a Madeira bug.
+
+## 2026-11-20 23:50 — Platform items re-verified against the tree, not against memory
+
+Objective item 3 (every shipped library overridable) checked by reading the resolution
+sites rather than trusting an earlier summary:
+
+- `gl/libMoltenVK.dylib`, `gl/libvulkan_kosmickrisp.dylib` — `madeira_vulkan_library()`
+  accepts an absolute or bundle-relative `.dylib` path from `madeira.cfg vulkan = ...`,
+  plus the `moltenvk` / `kosmickrisp` / `off` / `static` symbolic values
+  (`app/Madeira/WineProcessBridge.m:1180-1196`).
+- the whole `gl/` directory, including `libOSMesa.dylib` — `MADEIRA_GL_DIR` overrides the
+  directory outright, and it is honoured before the bundle path is consulted
+  (`WineProcessBridge.m:1754-1762`). A `library`-kind component stays at
+  `Documents/Components/<id>/files/` and exports `${component}`, so a `.wcp` can point
+  either channel at a new payload with no app rebuild.
+- `d3d12/libmetalirconverter.dylib` — only reachable from the opt-in `d3d12 = 1` canary,
+  which is already gated behind an explicit `madeira.cfg` key
+  (`ContentView.swift:3195-3205`).
+- FEX / xtajit64 / ntdll / kernel32 / dxmt have their own component kinds; the remaining
+  literal paths are all bundle-relative and all in those categories.
+
+So item 3 needs no further code. Nothing here required changing behaviour, and nothing in
+this audit touches the protection.
+
+Objective item 4, the regression sweep, re-run on tonight's changes:
+`check-arena-guard-switch.py` PASS and `check-fex-hypervisor-leaf-gate.py` PASS. The latter
+tests the `0012` patch text, which is fine as a record of a past experiment, but see the
+boundary section above: the patch is not applied and must not be applied.
+
+Still the honest gap in item 4: no host test asserts that a stock stack boots a non-FH6
+ARM64EC program; that needs a device run, and it is the first thing worth doing if the
+sweep is picked up again.
