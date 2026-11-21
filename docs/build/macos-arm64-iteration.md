@@ -889,3 +889,85 @@ So the ordering of the problem is:
 The fix is to give non-pool images a trampoline budget and run
 `ios_x18_patch_stores()` in `map_image_into_view` too, not to weaken the repair.
 That changes shipped iOS code, so it wants a device control run before landing.
+
+## 2026-11-20 — RETRACTION, and the device's real x64 fault
+
+### Retraction: "the arm64ec ntdll is never x18-patched" is wrong
+
+The previous section concluded from macOS logs that ntdll executes unpatched and that
+this affected the device, because the patch pass lives only in the pool loader. The
+device disproves it. A real FH6 launch on iPhone 17 Pro (build 37) shows:
+
+```
+[ec-child-ntdll] loading .../arm64ec-windows/ntdll.dll for peb=0x104cfc000
+[ec-child-ntdll] mapped at 0x71fd940000 size=0x130000 Machine=0x8664
+[child-ntdll] applied 438 DIR64 fixups (delta=0xffffff8f4ef64000)
+[child-ntdll] x18-patched 658 instructions (tramps at image-relative +0x110000)
+```
+
+658 instructions, patched. The device's arm64ec ntdll is *not* unpatched.
+
+The gate is `loader_ios.c:4313`:
+
+```c
+if (ios_cur_image_info()->Machine == IMAGE_FILE_MACHINE_AMD64 && !is_arm64ec())
+    ios_load_child_ec_ntdll( child_peb );      /* maps + patches, 658 insns */
+else
+    ... per-child ntdll copy ...
+```
+
+So the patched arm64ec ntdll is loaded for an **x64 child of a non-EC (aarch64)
+session**, which is what the device does (`[main-exe] Machine=0xaa64`, then
+`[Wine child] PE loaded: Machine=0x8664`).
+
+The macOS run I had been debugging launched `fileio-x64.exe` as the *main* image, so
+the session itself was arm64ec and took the `else` branch. **I was testing a
+configuration the device never uses**, and read its missing patch pass as a shared
+defect. The x86-64 faults recorded earlier are real, but they describe the
+arm64ec-*session* path, not the device's cross-arch-child path.
+
+Consequence for the next iteration: a local macOS reproduction must be an aarch64
+session that spawns an x64 child, or it is not measuring what the device runs.
+
+Lesson, again the same one: a macOS-only observation was generalised to shipped iOS
+code without a device control. The device is the authority for what the device does.
+
+### The device's actual x64 blocker: a child PEB with no EC bitmap
+
+The same FH6 launch then faults:
+
+```
+[av-detail] #1 p0=EXECUTE p1=0x0 hostpc=0x0 hinsn=0x00000000
+[fault_rip] cnt=1 rip=0x0 pc=0x0 addr=0x0 ... UNMAPPED AT ENTRY (wild pointer)
+[tramp-dump] x16=0x0 pooloff=0xfffffffeb4000000 REGION **NONE** -- page is NOT MAPPED
+[ec-fault-regs] ... teb=0x71fff70000 peb=0x104dc8000 peb->EcCodeBitMap=0x0
+```
+
+An ARM64EC indirect dispatch read `TEB->Peb->EcCodeBitMap`, found NULL, and called
+address 0. Occurred in tid 004c right after `schannel-ios process_attach SUCCESS` and
+two delay-load misses (`Kerberos.dll`, `MSV1_0.dll`) — the shape of Steam's CEF
+webhelper.
+
+`ios_load_child_ec_ntdll` does initialise it (`loader_ios.c:2926`):
+
+```c
+/* only the creating PEB gets EcCodeBitMap set. Every EC child needs it
+ * (arm64x_check_call reads TEB->Peb->EcCodeBitMap). */
+if (!child_peb->EcCodeBitMap) child_peb->EcCodeBitMap = ios_arm64ec_bitmap_base();
+```
+
+but that ran for `peb=0x104cfc000` while the faulting thread's PEB is
+**0x104dc8000** — a different child. So: a child process reaches EC dispatch without
+ever passing through the one place that initialises its bitmap. Every child PEB that
+can host EC code needs that field, not just the one that loads the ec-child ntdll.
+
+### Also observed on device (not yet explained)
+
+- `BAD POOL` on the first launch of the session: `Debugger failed to allocate RX
+  memory (attempt 0)` after `BRK suspension lasted 31.64s`, with the pool-split pair
+  chosen at `A=0x14c000000+535MB B=0x16dd78000+290MB`. A relaunch succeeded. Intermittent
+  JIT-pool placement, unrelated to guest code.
+- Two threads pinned at ~100% CPU in `ios_jit_reverse_translate_addr` with
+  `BlockBegin=0x20676e696c6c6163`, which is ASCII `"calling "` read as a block pointer.
+  A reverse-translate lookup being handed a string is its own defect and is a
+  candidate explanation for the long-standing "splash spin".
