@@ -127,13 +127,17 @@ game_started() {
 # wedges without erroring -- a poll loop that calls it stalls instead of skipping,
 # which is how a run once produced zero log snapshots in seven minutes. So: try
 # devicectl once, and after a single miss stop paying its timeout and go straight
-# to the app-container service for the rest of the run.
+# to the app-container service.
 #
-# The pmd3 route goes through `device-file.sh logs`, not a plain get: the session
-# log is hardlinked to an archive name and AFC will not open nlink > 1, so the
-# raw path reads as FILE_OPEN failed for the whole life of a session. That repair
-# is the difference between an archived run and an empty .device-runs/<tag>/.
+# The pmd3 route does the hardlink repair through `device-file.sh logs` ONCE, not
+# on every poll: the session log is hardlinked to an archive name and AFC will not
+# open nlink > 1, so the raw path reads as FILE_OPEN failed for the whole life of a
+# session. That repair costs ~2 minutes (it stats the twin by birthtime), which is
+# longer than the poll interval -- doing it per poll meant every fetch timed out and
+# .device-runs/<tag>/ stayed empty for a run that had produced a complete log.
+# After the twin is gone the file has one link and a plain get takes seconds.
 LOG_VIA="${LOG_VIA:-auto}"
+LOG_REPAIRED=0
 fetch_log() {
     local dst=/tmp/fh6-run-log.txt
     if [ "$LOG_VIA" != pmd3 ]; then
@@ -145,8 +149,17 @@ fetch_log() {
         fi
         LOG_VIA=pmd3
     fi
-    DEVICE_FILE_TIMEOUT=25 DEVICE_FILE_ROUTE=pmd3 \
-        "$DFILE" logs "$LOG_DIR" "$dst" >/dev/null 2>&1 || return 1
+    if [ "$LOG_REPAIRED" = 0 ]; then
+        if DEVICE_FILE_TIMEOUT=90 DEVICE_FILE_ROUTE=pmd3 \
+           "$DFILE" logs "$LOG_DIR" "$dst" >/dev/null 2>&1; then
+            LOG_REPAIRED=1
+            cat "$dst"
+            return 0
+        fi
+        return 1
+    fi
+    DEVICE_FILE_TIMEOUT=20 DEVICE_FILE_ROUTE=pmd3 \
+        "$DFILE" get "$LOG_REMOTE" "$dst" >/dev/null 2>&1 || return 1
     cat "$dst"
 }
 

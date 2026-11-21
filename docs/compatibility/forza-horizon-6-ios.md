@@ -8069,10 +8069,81 @@ wine: Unhandled page fault on execute access to 00000070453D8887
 NtTerminateProcess(handle=-1, exit_code=0xc0000005)
 ```
 
-`0x70453D8887 - 0x53D8887 = 0x7040000000`, so the image is mapped into the arena at
-`0x7040000000` and RVA `0x53D8887` is the same instruction the earlier #UD was at
-(`0x1453D8884` is `RVA 0x53D8884`; the AV is 3 bytes further in). The page it lands on is not
-executable, and the handler that should have dealt with it returned 0.
+The AV is an execute fault at `0x70453D8887`. Subtracting the RVA the earlier #UD was at
+(`0x53D8884`, three bytes earlier) gives `0x7040000000`, which is tempting but **wrong**: the
+container probe reports the arena at `0x70702E0000`, so the AV is not arena+RVA and the two
+addresses are not the same byte through a simple offset. ### Answered by `VirtualQuery`, not by arithmetic
+
+`arm64ec_probe_av_region` asks the kernel what owns the AV page instead of guessing:
+
+```
+[av-region] rip=0x70453D8887 base=0x70453D8000 size=0xC680000 prot=00000001 state=00002000
+            type=00020000       -> MEM_RESERVE | MEM_PRIVATE, PAGE_NOACCESS
+[av-region] image-side 0x1453D8887 base=0x1453D8000 prot=00000020 type=01000000
+                                -> MEM_COMMIT | MEM_IMAGE, PAGE_EXECUTE_READ
+```
+
+So the guest jumped into a region that is **reserved and never committed**. The same RVA in the
+image is executable. FEX's own tracker agrees and says so without prompting:
+`[fault_rip] ... <== UNMAPPED AT ENTRY (wild pointer)`, and `[iOS-noexec] status=NOEXEC`.
+
+Two theories died here, both cheap to check and both wrong:
+
+- **Write-alias**: the JIT's RW view is `RX + 0x6ED1A58000` (`[atomic-alias] RW=0x701da58000`,
+  `[bp-lock-alias] offset=0x6ed1a58000`). `0x70453D8887 - 0x6ED1A58000 = 0x173980887`, which does
+  land inside the pool — but VirtualQuery reports the page RESERVED/NOACCESS, and an RW alias is
+  committed RW. The alias theory is falsified by the measurement, not by taste.
+- **Arena offset**: `0x70453D8887 - 0x53D8887 = 0x7040000000` is a coincidence. The arena is
+  `0x70702E0000`.
+
+What actually matches: `0x70453D8887` and `0x1453D8887` have **identical low 32 bits**
+(`0x453D8887`) and differ only in the upper half (`0x70` vs `0x01`). `0x7000000000..0x7400000000`
+is Madeira's guest VA carve band (`CARVE_HI = 0x7000000000`). So some path took the correct image
+address and replaced its high half with the guest band's. The register dump at the fault names the
+vehicle: `x6 (tmp)=00000070453d8887` while `r10=0x14551019f` points at protector syscall shellcode
+(`0f 05` in the byte dump) — a computed branch, not a corrupted return.
+
+And there is a live suspect for *why* that page was unusable, logged one line earlier:
+
+```
+[guest-rwx] #2 0x706f2d0000+0x4000 prot=r-x — anonymous guest memory, EXEC is FEX bookkeeping; applying r-- instead
+```
+
+Madeira strips `PROT_EXEC` from guest anonymous memory (`build/ntdll-unix/virtual_ios.c`,
+`ios_guest_anon_rwx_is_host_data`), on the reasoning that the emulator runs guest code from its own
+pool so the host bit is bookkeeping. That reasoning holds only while the page is reached as *data*.
+The guest here maps `r-x` and immediately hands control to `0x706f2d0020` inside it
+(`[ec-bounce] requested pc=0x706f2d0020`), so the strip is applied to exactly the page that is about
+to be executed. It is one `getenv` away from a test with no rebuild: `MADEIRA_GUEST_RWX_DATA=0`
+restores the previous behaviour.
+
+**Tested, and it does not change the fault.** With `MADEIRA_GUEST_RWX_DATA=0` pushed through the
+FEX component profile, the run still reaches the same `AV EXEC` at `0x70453D8887` on the same
+reserved page, and still logs one `applying r--`. The switch does not even reach the branch that
+matters: `ios_guest_anon_rwx_is_host_data()` returns 1 from its *plain-window* test before it ever
+consults `ios_guest_rwx_data_enabled()`, so the env can only disable the pool-backed path. Whatever
+puts the guest at `0x70453D8887`, the exec strip is not the lever. Do not re-run this A/B; the
+switch has been restored to default and the profile verified by read-back.
+
+### What the dir4 probe actually found
+
+The scan is not empty as first reported. In `image+0xab80000..0xab90000` it finds **11 non-empty
+0x200 blocks** — `ab84000` (6/64 qwords), `ab88000` (2/64), `ab88400` (15/64), `ab88600` (5/64,
+first nonzero `0x7073c40ed0` — a heap pointer), `ab88e00` (1/64), `ab8aa00` (24/64), `ab8b200`
+(24/64), `ab8ba00` (1/64), and three more — while the cell the probe reads for dir4, `ab88150`
+copied from `obj[+0x910]`, holds zero at both `+0` and `+8`. The two non-zero qwords in the
+`ab88000` block are elsewhere in that block, not at `+0x150`.
+
+So the open question narrows from "dir4 is never decrypted" to "**dir4 is not at the cell
+`obj[+0x910]` names, or the 0x200 block is not laid out at offset 0**. The next probe should print
+the non-zero qword offsets inside `ab88000` and `ab88400`, so the descriptor's real base can be
+identified by its contents instead of by a copied pointer.
+
+What is true and measured is that the
+page is not executable and the handler that should have handled it returned 0. Which mapping
+owns `0x70453D8887` is not yet known — it is not inside any `[valloc]` region the log lists,
+and it sits just below the `exe-window` range `0x7048000000..0x7400000000`. The probe in the
+next section answers it with `VirtualQuery` rather than arithmetic.
 
 Before the fix this was `STATUS_ILLEGAL_INSTRUCTION` at `0x14537099C` after ~33 s; now it is
 `AV EXEC` inside the same decryptor region. Both are the same missing decryption, reached from
