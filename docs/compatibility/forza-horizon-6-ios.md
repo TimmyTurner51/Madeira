@@ -8894,3 +8894,40 @@ consistent with `[store-noalias]` existing as a mechanism at all.
 this address. The decisive test is to log every faulting store whose destination lies in the image's
 `.text` range, and to sample `0x537099C` for `0F 0B` over the session. If no store ever targets it,
 the marker install is not happening at all and the cause is upstream of the write path.
+
+**The "phantom `0x70453d8887`" and the current blocker are the same bug.** Tabulating every
+`[entry-invalid]` in the archive gives exactly two distinct sites (46 logs):
+
+| count | site | bytes |
+|---|---|---|
+| 31 | `0x1453D8884` (RVA `0x53D8884`) | `16 20 bf 0c 9b d6 42 31 9b b6 cd 84 ce bf 9c d9` |
+| 11 | `0x14537099C` (RVA `0x537099C`) | `ea e9 6b e6 14 48 89 7c 24 10 55 48 8b ec 48 83` |
+| 2 + 2 | the same two, band-remapped (`0x707636099C`, `0x70730E099C`) | identical |
+
+`0x53D8884 + 3 = 0x53D8887`, and `0x70453D8887 == 0x7000000000 + (0x1453D8887 & 0xffffffff)`. So the
+invariant RIP that survived 75 observations and drove the pool/alias investigation was never a
+phantom at all: it was this same site, faulting three bytes in, viewed through the band remap. The
+two sites also explain why the RIP looked "session-constant" — it is a fixed RVA, not a pool address.
+
+**Both sites are byte-identical to the file on disk at fault time** (verified directly above for both,
+not just inferred from one). Nothing wrote to either page. And RVA `0x53D8884` sits inside the
+protector's own code, next to the VEH at `0x53D9270` — ciphertext where its own runtime lives.
+
+That leaves two sub-hypotheses, and they are cleanly separable:
+
+- **(A) The decrypt pass ran and its writes were dropped.** Then a store to those `.text` pages must
+  exist. `[store-noalias]` is the probe that would show it, and it has fired exactly once in the
+  whole archive — at `0xd4400000`, not at `.text`. That is currently evidence *against* (A).
+- **(B) The code is decrypted into a separate arena and something jumps to the raw `.text` address
+  instead of the arena copy.** Then no store to `.text` should exist — consistent with `[store-noalias]`
+  staying silent — and the fault is a wrong computed target, which is also what the earlier
+  "5-byte JMP slot with a per-launch-randomised target" observation looked like.
+
+**The decisive test for (A) vs (B) is one probe, and it does not need the game to boot:** log every
+faulting store in the session whose destination lies in the image's `.text` range
+(`base+0x1000 .. base+size`), with the store's source PC. If any exist, (A) holds and the fix is to
+land writes into read-only code pages. If none exist, (B) holds and the next step is to find who
+computes the raw `.text` target. Either answer is one device cycle, and it replaces the guessing that
+has been running for days. This probe is in the native half (`signal_arm64_ios.c`), so it needs the
+IPA route — which is exactly why objective item 3 (component-overridable ntdll) is on the critical
+path rather than a side quest.
