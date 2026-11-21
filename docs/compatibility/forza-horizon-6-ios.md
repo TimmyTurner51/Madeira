@@ -6710,3 +6710,76 @@ calls a GDI function is also the one that initialised user32. The 20:02 session 
 table at all; the 20:08 session had one. That is ordering, not a different bug — and it
 is exactly why the fix must live where every GDI entry point passes, not at one call
 site.
+
+## 2026-11-21 — the first-GDI-object crash, fully explained (builds 41 → 44)
+
+The launch host dies about 4 s in, immediately after
+
+```
+err:win:get_desktop_window iOS: skipping explorer.exe launch; top_window stays 0
+```
+
+inside `win32u`'s own unix code, at the store that records the object pointer:
+
+```
+alloc_gdi_handle+0x104    f9000113 = str x19,[x8]    x8 = 0    fault addr = 0x0
+                          x19 = 0x1294cdcc0 (the object),  bt[0] NtGdiCreateBitmap+0x174
+```
+
+### Why it takes the process down instead of returning NULL
+
+`alloc_gdi_handle` picks a free entry like this:
+
+```c
+entry = next_free;
+if (entry)  next_free = (GDI_HANDLE_ENTRY *)entry->Object;
+else if (next_unused < gdi_shared->Handles + GDI_MAX_HANDLE_COUNT)  entry = next_unused++;
+```
+
+When `gdi_init()` has not run in the session yet, **both** `gdi_shared` and `next_unused`
+are NULL. `NULL < anything` is true, so the capacity test says there is room and the code
+takes `entry = next_unused++` = NULL. Nothing faults on the comparison either, because
+`Handles` sits at offset 0 of the struct, so `gdi_shared->Handles` is just `+ 0` and is
+never dereferenced. The first actual touch of the NULL is the store of the object pointer —
+hence a wild write to address 0 rather than a clean NULL return.
+
+### Proof that the ordering, not the lazy-init code, was the problem in build 43
+
+Builds 42–43 added a lazy `gdi_init()` on the `gdi_shared == NULL` path. Build 43 still
+died at the same instruction, and the log says why — the GDI table is created **after**
+the fault:
+
+```
+line 2126  [mach_exc] sym pc=... alloc_gdi_handle+0x104     <- crash
+line 2189  [mach_exc] sym pc=... alloc_gdi_handle+0x104     <- crash again
+line 2398  [gdi-shared] session table 0x7021800000 (1572864 bytes, section-backed, ...)
+```
+
+So `win32u_ios_gdi_ensure_table()` -> `gdi_init()` did not produce a table in time. That is
+structural: `gdi_init()` prefers a **named section**, which needs the wineserver, and the
+launch host creates its first GDI object long before that is reliably available. The
+`[gdi-weld]` backstop could not help either — it is deliberately gated to JIT-pool pcs so it
+cannot mis-repair host unix code, and this pc is host unix (`Madeira.debug.dylib`).
+
+### Fix (build 44, commit 262b908)
+
+1. `alloc_gdi_handle` refuses to allocate when there is no table, returning 0 the way
+   Windows does for exhausted handles — a NULL return beats an unmapped write.
+2. It recovers the cursor when the table exists but this copy of win32u never ran
+   `gdi_init`'s tail (`if (gdi_shared && !next_unused) next_unused = Handles + FIRST_GDI_HANDLE`).
+3. `win32u_ios_gdi_ensure_table()` falls back to a plain private table (and sets the cursor)
+   when `gdi_init`'s section route is unavailable, so the first GDI object **succeeds**
+   rather than merely failing safely. A 32-bit pseudo-process cannot use that table, but it
+   cannot be the first GDI user either — it takes `win32u_gdi_report_private()`.
+
+The capacity test now requires `next_unused` explicitly, so a NULL cursor can never be read
+as "room left" again. Pinned by `tests/host/check-gdi-shared-weld.py`, which asserts the
+guard precedes the store (ordering, not just presence) and that there is exactly one
+`entry->Object` store in the function.
+
+### What to look for in the build-44 log
+
+* `[gdi-shared] session table ...` (or `private fallback table ...`) **before** the first
+  `NtGdiCreateBitmap`, and
+* no `alloc_gdi_handle` frame in any `[mach_exc] sym pc=`, and
+* the launch host getting past `get_desktop_window` into dock/user32 start-up.
