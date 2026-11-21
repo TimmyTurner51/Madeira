@@ -13383,6 +13383,19 @@ static NTSTATUS load_builtin_unixlib( void *module, BOOL wow, const void **funcs
 
         if ((builtin = get_builtin_module( module ))) up = builtin->unix_path;
         match = up ? up : modname;
+        {
+            /* [unixlib-name]: which name the by-module dispatch below will match
+             * on. A win32u.dll that never registers syscall table 1 shows up as
+             * every GDI call returning STATUS_INVALID_SYSTEM_SERVICE, so knowing
+             * the match string is the difference between "wrong branch" and
+             * "load_builtin_unixlib never called". */
+            static volatile int un_n = 0;
+            int u = __sync_add_and_fetch( &un_n, 1 );
+            if (u <= 64)
+                dprintf( 2, "[unixlib-name] #%d module=%p unix_path=%s modname=%s match=%s\n",
+                         u, module, up ? up : "(null)", modname ? modname : "(null)",
+                         match ? match : "(null)" );
+        }
         secname[0] = 0;
         /* a 32-bit caller only: a 64-bit module keeps the upstream matching */
         if (!match && wow && ios_module_mapped_file_name( module, secname, sizeof(secname) ))

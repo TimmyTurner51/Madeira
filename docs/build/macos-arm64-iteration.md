@@ -1155,11 +1155,11 @@ real Wine bottle prints OK on every step — `CreateBitmap 0x1090038`, `GetDC 0x
 `CreateCompatibleDC 0x1410044`, `SelectObject 0x1890034`, `GetObject width 0x20`. So the
 program is correct and any FAIL is the engine's.
 
-### Gap 1 (blocks the local harness): win32u's syscall table slot 1 is never registered
+### Gap 1 (blocks the local harness): win32u's syscall table slot 1 was never registered — FIXED
 
-Every GDI call from guest code returns **`0xC000001C` = STATUS_INVALID_SYSTEM_SERVICE**, and
-`win32u` allocates **zero** objects for the guest's 201 `CreateBitmap` calls — only the 24
-stock objects from `gdi_init()` exist, and `handle_entry` rejects `0xC000001C` 205 times.
+Every GDI call from guest code returned **`0xC000001C` = STATUS_INVALID_SYSTEM_SERVICE**, and
+`win32u` allocated **zero** objects for the guest's 201 `CreateBitmap` calls — only the 24
+stock objects from `gdi_init()` existed, and `handle_entry` rejected `0xC000001C` 205 times.
 Note `0xC000001C` is a *return value*, not a crash, which is exactly why this reads as "the
 GDI allocator is broken".
 
@@ -1170,19 +1170,42 @@ to print the id, number, table entry, `ServiceLimit` and the table pointer. It r
 [bad-syscall] #1 id=0x10a7 num=0xa7 table_entry=...ae0 ServiceLimit=0x0 table=...ac0 (ServiceLimit 0)
 ```
 
-`0x10a7`/`0x133d` have bit 12 set => table index 1 = win32u. `ServiceLimit=0` means
-`KeAddSystemServiceTable(..., 1)` never ran. That call is the first statement of
-`win32u_unix_lib_init()`, and adding `[gdi-syscalls]` to it confirmed it prints **nothing**:
-`load_builtin_unixlib()` (virtual_ios.c ~13480) never reaches its `win32u` branch locally.
-The `syscalls` array itself is fine — `syscall.o`'s `__data` from `_syscalls` (0x2ac20) to
-`_arguments` (0x2dc40) is 0x3020 bytes = 1540 entries, so it is not an empty-table build.
+`0x10a7`/`0x133d` have bit 12 set => table index 1 = win32u, so `ServiceLimit=0` meant
+`KeAddSystemServiceTable(..., 1)` never ran. A `[unixlib-name]` probe at the top of
+`load_builtin_unixlib()` showed it was only ever entered for `dnsapi.dll`, `ws2_32.dll` and
+`secur32.dll` — never `win32u.dll`. The `syscalls` array itself was fine (`syscall.o`'s
+`__data` from `_syscalls` 0x2ac20 to `_arguments` 0x2dc40 is 0x3020 bytes = 1540 entries).
 
-The branch is gated on `getenv("MADEIRA_WIN32U")`, and **the shipping app sets it**
-(`app/Madeira/WineProcessBridge.m:1714` `setenv("MADEIRA_WIN32U","1",1)`), so the device *does*
-register the table and this is a macOS-engine gap, not a device regression. Setting
-`MADEIRA_WIN32U=1` in the local environment is not enough — the branch is not entered at all —
-so the next step is to find why `load_builtin_unixlib` is not reached for `win32u.dll` here
-(`[unixlib] UNRECOGNISED` never prints either, so the function may not be called).
+**Root cause — our own seeding disables win32u's bootstrap.** `wine/dlls/win32u/main.c`:
+
+```c
+case DLL_PROCESS_ATTACH:
+    if (__wine_syscall_dispatcher) break;   // "already set through Wow64Transition"
+    ...
+    __wine_init_unix_call();
+```
+
+`__wine_init_unix_call()` is the only route to `load_builtin_unixlib()` for this module, and
+that is the only caller of `win32u_unix_lib_init()` — whose first statement is the
+`KeAddSystemServiceTable` that fills table 1. `ios_seed_syscall_stub_slots()` *must* write that
+same variable (the pool copy's `.text` literals point at the pool copy of `.data`, so the value
+DllMain would store is the wrong address — that was the build-39 revxlate spin). So the seed is
+required and simultaneously makes the guard read non-zero, skipping registration entirely.
+
+**Fix:** `ios_win32u_ensure_syscall_table()` in signal_arm64_ios.c, called from the dispatch
+failure path (`bad_syscall`) before it gives up: if the limit is 0 and `MADEIRA_WIN32U` is set,
+call `win32u_unix_lib_init()` once and, if the limit became non-zero, branch back to
+`dispatch_retry` and run the syscall normally. On-demand rather than at map time is deliberate —
+a process whose table *is* registered never reaches `bad_syscall`, so a working configuration
+(the device included) is untouched, and the one-shot `tried` guard means a genuinely bad
+syscall number still returns the error instead of looping.
+
+Measured after the fix, matching the CrossOver control value-for-value: `CreateBitmap
+0x1090038`, `GetObjectType 0x7`, `BLACK_PEN 0x1b00027`, `WHITE_BRUSH 0x1900020`,
+`DEFAULT_FONT 0x18a0031`, `GetDC 0x301003b`, `CreateCompatibleDC 0x1410043`, `SelectObject
+0x1890034`, `GetObject width 0x20`, `200x create/delete 0xc8`, zero `bad_syscall`.
+Pinned by `tests/host/check-win32u-syscall-table.py` (21 assertions).
+
 
 ### Gap 2: without the pool, the DLLs are never x18-patched (this was the 20M-event spin)
 

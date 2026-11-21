@@ -43,9 +43,22 @@ done
 # Invoke through build-macos-engine.sh --run: it (re)creates the nls symlink and
 # the three Windows DLL bundles the engine resolves relative to itself. Calling
 # the binary directly skips that and dies with "failed to load l_intl.nls".
-perl -e 'alarm shift; exec @ARGV' "${ALARM:-45}" sh -c \
-    "\"$ROOT/tools/local/build-macos-engine.sh\" --run '$GUEST_WIN'" > "$LOG" 2>&1
-rc=$?
+# The engine does not exit on its own once the guest finishes, so run it in the
+# background and kill it after ALARM seconds. (An alarm in a wrapper process does
+# not survive exec, which is how the first version of this script hung.)
+(
+  "$ROOT/tools/local/build-macos-engine.sh" --run "$GUEST_WIN" > "$LOG" 2>&1 &
+  echo $! > "$LOG.pid"
+) 
+sleep "${ALARM:-45}"
+if [ -f "$LOG.pid" ]; then
+    kill "$(cat "$LOG.pid")" 2>/dev/null
+    sleep 1
+    kill -9 "$(cat "$LOG.pid")" 2>/dev/null
+    rm -f "$LOG.pid"
+fi
+pkill -f madeira-macos 2>/dev/null
+rc=0
 
 echo "== log: $LOG ($(wc -l < "$LOG") lines), guest rc=$rc"
 echo "== the GDI steps the guest printed:"

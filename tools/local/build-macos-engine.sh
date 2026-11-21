@@ -113,8 +113,21 @@ if [ "${1:-}" = "--run" ]; then
     done
     export WINEPREFIX="${WINEPREFIX:-/tmp/madeira-mac-prefix}"
     export MADEIRA_NLS_DIR="$W/nls"
+    # Match the device, which is the whole point of a local run. Two switches,
+    # both of which the shipping iOS build effectively always has on:
+    #
+    #   MADEIRA_NO_PLAIN_EXEC=1 -- iOS/TXM never grants mprotect(PROT_EXEC), so
+    #     every image is copied into the JIT pool and therefore x18-patched. On
+    #     macOS the plain mprotect SUCCEEDS, mprotect_exec returns early, and the
+    #     DLLs run in place UNPATCHED: one Mach fault per TEB access, 20M
+    #     [x18-emul3] events instead of 1. Set to 0 to exercise the in-place path.
+    #   MADEIRA_WIN32U=1 -- the app sets it (WineProcessBridge.m:1714); without
+    #     it win32u's syscall table 1 is never registered and every GDI call
+    #     returns 0xc000001c. See docs/build/macos-arm64-iteration.md.
+    export MADEIRA_NO_PLAIN_EXEC="${MADEIRA_NO_PLAIN_EXEC:-1}"
+    export MADEIRA_WIN32U="${MADEIRA_WIN32U:-1}"
     mkdir -p "$WINEPREFIX"
-    echo "== launching (WINEPREFIX=$WINEPREFIX)"
+    echo "== launching (WINEPREFIX=$WINEPREFIX NO_PLAIN_EXEC=$MADEIRA_NO_PLAIN_EXEC WIN32U=$MADEIRA_WIN32U)"
     shift
     exec "$W/madeira-macos" "$@"
 else

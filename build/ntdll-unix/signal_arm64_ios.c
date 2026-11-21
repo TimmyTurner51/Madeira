@@ -503,6 +503,63 @@ void ios_bad_syscall_report( uint64_t id, uint64_t num, uint64_t entry,
                  !table ? " (NULL thread_data->syscall_table)" :
                  (limit ? "" : " (ServiceLimit 0)") );
 }
+
+/* [gdi-syscalls] Lazily register win32u's syscall table, and say whether the
+ * dispatch should be retried (non-zero) or the call really is invalid (zero).
+ *
+ * Why this is needed at all: win32u's PE DllMain starts with
+ *
+ *     if (__wine_syscall_dispatcher) break;   // "already set through Wow64Transition"
+ *     ...
+ *     __wine_init_unix_call();
+ *
+ * and __wine_init_unix_call() is the only route to load_builtin_unixlib() for
+ * this module -- which is the only thing that ever calls
+ * win32u_unix_lib_init(), whose first statement is
+ * KeAddSystemServiceTable(..., 1). ios_seed_syscall_stub_slots() writes that
+ * variable (needed: the pool copy's .text literals point at the pool copy of
+ * .data, so the value DllMain would store is the wrong address), which makes
+ * the guard read non-zero and skip the registration entirely. The result is
+ * that every NtGdi/NtUser call returns STATUS_INVALID_SYSTEM_SERVICE
+ * (0xc000001c), win32u allocates nothing, and the failure reads as "the GDI
+ * object allocator is broken" -- which is how it first presented.
+ *
+ * Measured locally: 201 CreateBitmap calls produced zero allocations and
+ * handle_entry rejected 0xc000001c 205 times.
+ *
+ * Doing it here, on demand, rather than at image-map time is deliberate: a
+ * process whose table IS registered never reaches bad_syscall at all, so the
+ * behaviour of a working configuration (including the device) is untouched.
+ * The `tried` guard makes this fire at most once, so a genuinely bad syscall
+ * number still returns the error instead of looping. */
+int ios_win32u_ensure_syscall_table( uint64_t table_entry, uint64_t limit )
+{
+    static volatile int tried = 0;
+
+    if (limit) return 0;                /* the table is fine: nothing to do */
+    if (!getenv( "MADEIRA_WIN32U" ))    /* dormant by default, as before */
+    {
+        static volatile int told;
+        if (!told) { told = 1; dprintf( 2, "[gdi-syscalls] syscall table 1 is empty and "
+                                       "MADEIRA_WIN32U is not set -- GDI calls will fail "
+                                       "with 0xc000001c\n" ); }
+        return 0;
+    }
+    if (__sync_lock_test_and_set( &tried, 1 )) return 0;   /* already tried once */
+
+    {
+        extern NTSTATUS win32u_unix_lib_init( void );
+        extern SYSTEM_SERVICE_TABLE KeServiceDescriptorTable[4];
+        NTSTATUS s = win32u_unix_lib_init();
+        uint64_t now = (uint64_t)KeServiceDescriptorTable[1].ServiceLimit;
+
+        dprintf( 2, "[gdi-syscalls] registered syscall table 1 on demand: status=0x%x "
+                 "limit %llu -> %llu (entry %p -> %p)\n", (unsigned)s,
+                 (unsigned long long)limit, (unsigned long long)now,
+                 (void *)(uintptr_t)table_entry, (void *)KeServiceDescriptorTable[1].ServiceTable );
+        return now != 0;
+    }
+}
 volatile int ios_exc_thread_alive = 0;
 volatile int ios_exc_msg_count = 0;
 /* ml680: cost of a fault, measured rather than assumed. A 2026-07-03 note in
@@ -18017,6 +18074,7 @@ __ASM_GLOBAL_FUNC( __wine_syscall_dispatcher,
                    __ASM_CFI(".cfi_offset 26, -0x78\n\t")
                    __ASM_CFI(".cfi_offset 27, -0x70\n\t")
                    __ASM_CFI(".cfi_offset 28, -0x68\n\t")
+                   __ASM_LOCAL_LABEL("dispatch_retry") ":\n\t"
                    "and x20, x8, #0xfff\n\t"    /* syscall number */
                    "ubfx x21, x8, #12, #2\n\t"  /* syscall table number */
                    "ldr x16, [x18, #0x370]\n\t" /* thread_data->syscall_table */
@@ -18151,10 +18209,12 @@ __ASM_GLOBAL_FUNC( __wine_syscall_dispatcher,
                    __ASM_LOCAL_LABEL("bad_syscall") ":\n\t"
                    /* [bad-syscall]: a stub asked for a syscall number at or past
                     * table->ServiceLimit, so the PE stub table and the unix
-                    * service table disagree. Report the id, the table index and
-                    * the limit -- the only way to tell drift from a null table,
-                    * because the caller just sees STATUS_INVALID_SYSTEM_SERVICE
-                    * (0xc000001c) as a bogus return value. */
+                    * service table disagree. First offer the table a chance to
+                    * register itself (win32u's is skipped when its DllMain sees
+                    * a seeded dispatcher) and retry; only report if it is still
+                    * empty, because the caller just sees
+                    * STATUS_INVALID_SYSTEM_SERVICE (0xc000001c) as a bogus
+                    * return value otherwise. */
                    "stp x0, x1, [sp, #-0xc0]!\n\t"
                    "stp x2, x3, [sp, #0x10]\n\t"
                    "stp x4, x5, [sp, #0x20]\n\t"
@@ -18165,6 +18225,10 @@ __ASM_GLOBAL_FUNC( __wine_syscall_dispatcher,
                    "stp x14, x15, [sp, #0x70]\n\t"
                    "stp x16, x17, [sp, #0x80]\n\t"
                    "stp x30, x19, [sp, #0x90]\n\t"
+                   "mov x0, x21\n\t"            /* table entry */
+                   "ldr x1, [x21, #16]\n\t"     /* table->ServiceLimit */
+                   "bl " __ASM_NAME("ios_win32u_ensure_syscall_table") "\n\t"
+                   "cbnz x0, " __ASM_LOCAL_LABEL("bad_syscall_retry") "\n\t"
                    "mov x0, x8\n\t"             /* full syscall id */
                    "mov x1, x20\n\t"            /* number (id & 0xfff) */
                    "mov x2, x21\n\t"            /* table entry address */
@@ -18183,7 +18247,19 @@ __ASM_GLOBAL_FUNC( __wine_syscall_dispatcher,
                    "ldp x0, x1, [sp], #0xc0\n\t"
                    "mov x0, #0xc0000000\n\t"    /* STATUS_INVALID_SYSTEM_SERVICE */
                    "movk x0, #0x001c\n\t"
-                   "b " __ASM_LOCAL_LABEL("__wine_syscall_dispatcher_return") )
+                   "b " __ASM_LOCAL_LABEL("__wine_syscall_dispatcher_return") "\n\t"
+                   __ASM_LOCAL_LABEL("bad_syscall_retry") ":\n\t"
+                   "ldp x2, x3, [sp, #0x10]\n\t"
+                   "ldp x4, x5, [sp, #0x20]\n\t"
+                   "ldp x6, x7, [sp, #0x30]\n\t"
+                   "ldp x8, x9, [sp, #0x40]\n\t"
+                   "ldp x10, x11, [sp, #0x50]\n\t"
+                   "ldp x12, x13, [sp, #0x60]\n\t"
+                   "ldp x14, x15, [sp, #0x70]\n\t"
+                   "ldp x16, x17, [sp, #0x80]\n\t"
+                   "ldp x30, x19, [sp, #0x90]\n\t"
+                   "ldp x0, x1, [sp], #0xc0\n\t"
+                   "b " __ASM_LOCAL_LABEL("dispatch_retry") )
 
 __ASM_GLOBAL_FUNC( __wine_syscall_dispatcher_return,
                    "ldr w11, [x18, #0x380]\n\t" /* thread_data->syscall_trace */
