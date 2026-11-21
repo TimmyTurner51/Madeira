@@ -1054,6 +1054,30 @@ Every other thread is parked in `wait_select_reply`. So the session thread spins
 code near win32u while the dock's ProcessInit never returns — the shape of a session-side
 lock or message-pump spin holding up the child's start, not of guest mis-execution.
 
+**Later, with a longer sample**: the same hang sampled again on a fresh attempt pins the
+spin in the JIT reverse-translate path, which is the long-standing 100% CPU observation
+(two threads, `BlockBegin` reading ASCII `"calling "`) now seen as a hard blocker rather
+than a curiosity:
+
+```
+cpu=99% RUN pc=Madeira.debug.dylib`ios_jit_reverse_translate_addr+0x28 lr=0x1510581a8
+cpu=98% RUN pc=Madeira.debug.dylib`ios_jit_reverse_translate_addr+0x44 lr=0x1510581a8
+```
+
+`ios_jit_reverse_translate_addr` itself cannot loop (`virtual_ios.c:6339` — one bounded
+walk over `ios_jit_mappings[]`), so the spinning is the caller re-entering it. The dock
+never gets its thread back, so `probe-start-bits` is never written and
+`DockStartScreen.swift:250` shows "Still starting Madeira Dock…" forever; the game is only
+started *by* the dock, so FH6 never launches. This is the wall, not a symptom of it.
+
+**The pool is not the cause.** Both the session that hung and a later one that came up
+cleanly ran with the same `896MB` per-game pool override and the same `[pool-low]` /
+`[no-footprint] pool applied=false` lines, so the degraded-pool state does not by itself
+predict the hang. A `kill-bundle` + relaunch bringing the dock up once (library visible,
+Steam/GOG/itch tabs) means the hang is not deterministic per launch either — which is
+consistent with a spin whose trigger depends on which `BlockBegin` the reverse-translate
+hits.
+
 ### Packaging gap found on the way: no 64-bit kerberos / msv1_0
 
 The x64 webhelper logs
