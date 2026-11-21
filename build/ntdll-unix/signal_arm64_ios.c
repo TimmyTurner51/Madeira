@@ -9186,6 +9186,72 @@ static void restore_context( const CONTEXT *context, ucontext_t *sigcontext )
 
 
 /***********************************************************************
+ *           fh6_jit_regs -- keep the registers an x64 context cannot carry
+ *
+ * PORTED from the reference implementation (fh6-wine-fex,
+ * wine/arm64ec-frame-regs.patch). Header of the original:
+ *
+ *   "Converting a CONTEXT to and from its ARM64EC form leaves x13, x14, x23, x24
+ *    and x28 zeroed, because x64 has no register in those slots. FEX's JIT keeps
+ *    live values in them. When a syscall or a suspend crosses that boundary, the
+ *    JIT returns to a context with no state pointer in x28 and RSP 0, and dies."
+ *
+ * Why it matters here and not just on Android: this is a platform-fidelity bug in
+ * OUR unix half, not a detection-evasion hack. ARM64EC's CONTEXT is an x64-shaped
+ * struct, so a save/restore through it is lossy by construction; the reference
+ * measured that FEX keeps live state in exactly the slots that get zeroed. Our own
+ * logs show x28 carrying a live pointer through these paths (for example
+ * "[guest-state] x28=0x7c30801140"), so the loss is not hypothetical.
+ *
+ * The guard is the pc check: the register file is only meaningful if the context
+ * still describes the same instruction it was saved from.
+ */
+struct fh6_jit_regs
+{
+    ULONG64 pc, x13, x14, x23, x24, x28;
+};
+
+static void fh6_save_jit_regs( struct fh6_jit_regs *r, ULONG64 pc, const ULONG64 *x )
+{
+    r->pc = pc;
+    r->x13 = x[13];
+    r->x14 = x[14];
+    r->x23 = x[23];
+    r->x24 = x[24];
+    r->x28 = x[28];
+}
+
+/* Put the five registers back when the context still describes the same
+ * instruction. Written only if the field arrived empty: a context that already
+ * carries a value is authoritative, and overwriting it would be the same class of
+ * bug in the other direction. The x28 test is the liveness check the reference
+ * uses -- x28 is FEX's state pointer and is never legitimately zero mid-JIT. */
+static void fh6_keep_jit_regs( const struct fh6_jit_regs *r, CONTEXT *ctx )
+{
+    extern int ios_is_arm64ec_cur(void);
+    if (!ios_is_arm64ec_cur() || ctx->Pc != r->pc || !r->x28 || ctx->X[28]) return;
+    ctx->X[13] = r->x13;
+    ctx->X[14] = r->x14;
+    ctx->X[23] = r->x23;
+    ctx->X[24] = r->x24;
+    ctx->X[28] = r->x28;
+}
+
+/* Same idea for the syscall frame: a JIT helper that called into ntdll returns to
+ * code that expects its caller-saved state, and the frame still has it. Only the
+ * three the JIT relies on, because x13/x14 are scratch at a syscall boundary. */
+static void fh6_keep_frame_regs( CONTEXT *ctx, const struct syscall_frame *frame )
+{
+    extern int ios_is_arm64ec_cur(void);
+    if (!ios_is_arm64ec_cur() || (ctx->ContextFlags & CONTEXT_INTEGER) != CONTEXT_INTEGER) return;
+    if (ctx->X[28] || !frame->x[28] || !is_ec_code( ctx->Pc )) return;
+    ctx->X[23] = frame->x[23];
+    ctx->X[24] = frame->x[24];
+    ctx->X[28] = frame->x[28];
+}
+
+
+/***********************************************************************
  *           signal_set_full_context
  */
 NTSTATUS signal_set_full_context( CONTEXT *context )
@@ -9194,6 +9260,11 @@ NTSTATUS signal_set_full_context( CONTEXT *context )
     struct syscall_frame *frame = get_syscall_frame();
     ULONG_PTR ml944_req_pc = context->Pc, ml944_req_sp = context->Sp;
     DWORD ml944_req_flags = context->ContextFlags;
+
+    /* fh6-ported: restore the EC-invisible registers before the context takes
+     * effect, so a JIT helper returning through here keeps its state pointer. */
+    fh6_keep_frame_regs( context, frame );
+
     NTSTATUS status = NtSetContextThread( GetCurrentThread(), context );
 
     if (!status && (context->ContextFlags & CONTEXT_INTEGER) == CONTEXT_INTEGER)
@@ -17435,16 +17506,25 @@ static void usr1_handler( int signal, siginfo_t *siginfo, void *sigcontext )
 #endif
     if (is_inside_syscall( SP_sig(ucontext) ))
     {
+        struct fh6_jit_regs jit;
         context.ContextFlags = CONTEXT_FULL | CONTEXT_EXCEPTION_REQUEST;
         NtGetContextThread( GetCurrentThread(), &context );
+        /* fh6-ported: a suspend is a round trip through an x64-shaped CONTEXT, which
+         * zeroes x13/x14/x23/x24/x28 -- and FEX keeps live JIT state there, x28 in
+         * particular. Carry them across the wait. */
+        fh6_save_jit_regs( &jit, context.Pc, context.X );
         wait_suspend( &context );
+        fh6_keep_jit_regs( &jit, &context );
         NtSetContextThread( GetCurrentThread(), &context );
     }
     else
     {
+        struct fh6_jit_regs jit;
         save_context( &context, ucontext );
         context.ContextFlags |= CONTEXT_EXCEPTION_REPORTING;
+        fh6_save_jit_regs( &jit, context.Pc, context.X );
         wait_suspend( &context );
+        fh6_keep_jit_regs( &jit, &context );
         restore_context( &context, ucontext );
 #ifdef WINE_IOS
         ios_fixup_x18_for_return( ucontext );

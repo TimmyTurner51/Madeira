@@ -8736,3 +8736,66 @@ the RX pool. Two distinct call sites are already visible in the unfiltered varia
 (`host_ret=0x12d9b8354`, not in the pool -- the PE's own EC entry code in `Module.S` -- and
 `host_ret=0x1794a9d34`, in the pool at offset `0x2d4a9d34` -- the emitted dispatcher), so the
 return address alone discriminates "EC entry path" from "normal NoBlock dispatch".
+
+### 2026-11-21 — the reference FEX series is ported, and the real blocker is a lost 5-byte code write
+
+Ported from `~/Projects/fh6-wine-fex` (FEX `72bc512fe`, marker `bdfa2d03e`), verified running on
+device by the new `[port]` line:
+
+- `0001` remainder: `L1PointerMask = CurrentL1Entries - 1` where L1 grows. `InvalidateCache` masks
+  by `L1PointerMask` while `InvalidateUntrackedRange` sweeps `[0, CurrentL1Entries)`; if growth moved
+  only one, a block could survive an invalidation or an out-of-mask slot could be swept. The rest of
+  0001 (per-block invalidation, `InvalidateUntrackedRange`, `EraseEntriesInRange`) was already
+  in-tree.
+- `0002` half: `DecodedBlockInformation::ContainsWritableCode`, set in `CheckRangeExecutable` and
+  cleared per decode, so only blocks that were writable while decoded need validation. 0002's
+  chunked-CRC half is **not** ported: it needs the `ValidateCode` IR op widened to carry a CRC
+  instead of 16 raw bytes, which lives in 0004.
+- `0004` slice: the live-VMA fallback in the arm64ec `QueryExecutableRange`. It rescues a handler
+  trampoline that missed `XIntervals`, but returns `{}` for `MEM_RESERVE`/`NOACCESS`, so it does not
+  cover the FH6 fault and is not claimed to.
+
+**`0004` was not applied wholesale, on purpose.** It is 1576 lines over 21 files that rebuild
+`CodeBuffer` as a `shared_ptr` chain with a per-chain shared `LookupCache` and a lockless
+signal-safe registry. This fork already solves the same problem differently — `Latest` is already a
+`fextl::shared_ptr`, `IosCodeBufferGeneration()` counts generations, `prev_use_count` measures
+pinning, and the pool-tail sweep defers teardown (`ml460`). Grafting the reference's chain onto that
+is a JIT rewrite against a diverged tree, not a patch application, and 30 of its ~50 hunks reject.
+Its optional flags (`FEX_FH6_FASTUD`, `SPINSAMPLE`, `POOL_CLONE`, `FH6Stats`) are explicitly
+experiments and remain unported.
+
+**Result: unchanged boot boundary, and a much better one.** The phantom `0x70453d8887` is gone from
+every recent run (0 hits in three consecutive logs). The run now stops at a real, single, repeatable
+site:
+
+```
+[entry-invalid] op=14537099C entry=14537099C decoded=1 bytes=ea e9 6b e6 14 48 89 7c 24 10 55 48 8b ec 48 83
+[ud-decrypt] EC handler declined at 000000014537099C: BYTES UNCHANGED -- the protection never decrypted this function
+[store-noalias] #1 addr=0xd4400000 insn=0xd4400000 pc=0x1345b44e8 | region 0x104698000+0xc000 prot=5 max=5
+```
+
+Read those together. Bytes 5..15 (`48 89 7c 24 10 55 48 8b ec 48 83`) are valid x64; only the first
+five are wrong. Five bytes is exactly a `JMP rel32` patch slot, and earlier runs recorded that slot
+decrypted to `e9 <rel32>` with a per-launch-randomised target. So the protection *does* patch this
+site, and the patch is being **dropped**: the store faults on a page that is `prot=5` (read+exec,
+no write) and the signal handler finds no RW alias for it (`ios_jit_anon_alias_lookup` misses,
+`ios_watch_covers` misses), so it reports `store-noalias` and declines. `ml1201` already solves this
+for the single watched page by `mprotect`ing that page writable around the store; there is no such
+path for an arbitrary guest code page.
+
+That is the next fix and it is in the **native** half (`build/ntdll-unix/signal_arm64_ios.c`), so it
+needs an IPA, not a `.wcp`.
+
+**Also fixed today, because it invalidated a run:** `tools/wcp/push-fex-to-device.sh` verified the
+component by read-back, but the session loads a *bundle* copy, so an ml1321 push ran as ml1303.
+Worse, `[build-id]` could not tell us: ninja reuses `Module.cpp`'s object, so `__DATE__` freezes at
+the last time that file changed and read `04:20:19` in an `08:42` build, while `MADEIRA_REV` is
+hand-maintained. The `[port]` line now names the ported series from the same code path, so absence
+of `[port]` means the ported build is not the one running.
+
+Separately measured: 506 `STATUS_CONFLICTING_ADDRESSES` (`0xc0000018`) before the fault, and 24
+`[fixed-map] refuse` in `0x704c2b0000..0x70632d0000` at 16MB strides. These are fixed-base map
+attempts colliding with the JIT pool band, and the allocator's 1GB-stride scan never finds a slot.
+They are not yet shown to cause the fault (a fallback mapping does succeed and the VEH registers
+immediately before it), but the band is clearly contended and is the reason the same guest VA lands
+at different host addresses between runs.
