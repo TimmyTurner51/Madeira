@@ -971,3 +971,29 @@ can host EC code needs that field, not just the one that loads the ec-child ntdl
   `BlockBegin=0x20676e696c6c6163`, which is ASCII `"calling "` read as a block pointer.
   A reverse-translate lookup being handed a string is its own defect and is a
   candidate explanation for the long-standing "splash spin".
+
+### A faithful local reproduction of the device's x64 path
+
+`tools/local/repro-x64-child.sh` (~55 s, no device, no install): an aarch64 `cmd.exe`
+spawns the x64 test as a *child*, which is the configuration the device uses.
+
+```
+== ec-child path ENGAGED (this is what the device does)
+   [ec-child-ntdll] loading .../arm64ec-windows/ntdll.dll for peb=0x101800000
+   [ec-child-ntdll] mapped at 0x71fd9b0000 size=0x130000 Machine=0x8664
+   [ec-child-ntdll] EcCodeBitMap=0x70fd9b0000 LdrInitializeThunk=...
+== peb->EcCodeBitMap seen in faults:
+      3 peb->EcCodeBitMap=0x0
+      1 peb->EcCodeBitMap=0x70fd9b0000
+== child outcome:
+   [Wine child thread] child exited with code -1073741819     (0xC0000005)
+== the guest's file was NOT created
+```
+
+Same signature as the device: some PEBs have the bitmap, some are zero, and the child
+dies with an access violation. The three zero-bitmap faults name the defect precisely
+and are now reproducible on this Mac, so the fix can be developed and checked here
+before it ever goes near the phone.
+
+Note the fault count is small (3), not a storm. It is a *pointer* defect, not the
+per-byte repair cost documented above.
