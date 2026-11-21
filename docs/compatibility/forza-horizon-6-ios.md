@@ -7063,3 +7063,45 @@ values. Reaching it with `iosdev app-put` under
 window experiment a file push, with no rebuild and no reinstall — which is exactly the
 iteration loop the objective asks for. Madeira must be quit first, and the file is restored
 to its shipped contents after each test.
+
+## 2026-11-20 23:18 — the pool failure is the debugger, not geometry (control run)
+
+Four launches in a row died with the pool never allocated. The decisive control was the
+**shipped profile, unmodified** (`exe-window-mb = 192`, `pool = 896`), on build 48:
+
+```
+[OK]  ml1040: released the early pool placeholder 0x148000000+560MB for the debugger
+[OK]  ml1135: the placeholder ended at the mapping 0x16b114000+0MB (VM tag 30)   <- normal stack
+[OK]  [exe-window] widened to [0x140000000,0x14c000000) 192MB
+[OK]  [pool-split] pair above the window: A=0x14c000000+497MB B=0x16b8a4000+327MB total=824MB
+[ERR] Debugger failed to allocate RX memory (attempt 0)
+[ERR] BAD POOL: no valid placement after retries
+[INF] BRK suspension lasted 35.52s
+```
+
+A placeholder WAS obtained, the census WAS healthy (824MB, region A exactly at the
+window's end, where build 46's pool actually lived), and it still failed. So:
+
+- not the arena guard (`exe-guard` default is 0 and was inert),
+- not `exe-window-mb` (192 here, 224 in the rejected runs — both fail),
+- not pool size (448 failed exactly like 896),
+- not the host malloc intruder (none this run: `VM tag 30` is the main thread's stack).
+
+The variable is `BRK suspension`. `jit26_prepare_region()` is a bare `brk #0xf00d` that an
+**external** debugger answers with the address in x0 (see `JITAllocator.c`). In the working
+build-46 session that round trip took **3.68 s**; tonight every attempt takes 31–35 s and
+returns x0=0, which the caller reports as "the debugger could not allocate the JIT memory".
+35 s is a timeout, not an allocator refusing.
+
+Why the debugger changed: Settings › JIT now reports `StikDebug: Not detected` and
+`Built-in helper: Unavailable`, so Madeira has no JIT method of its own and the
+externally-attached LiveContainer StikJIT handles the trap — too slowly. The 21:58 session
+that worked had StikDebug attached and answered in 3.68 s. `MADEIRA_JIT_SHORTCUT` is only
+the LocalDevVPN shortcut and does not service the trap.
+
+**This is a device-infrastructure blocker, not a Madeira or FH6 finding.** It needs the
+owner: restore StikDebug (Settings › JIT should stop saying "Not detected") and launch
+through the flow that answered in 3.68 s. Until then no build can allocate a JIT pool, so
+no FH6 experiment — arena, VEH, or decryption — can be run on the phone at all.
+
+The shipped profile was restored afterwards; `Documents/madeira.cfg` is empty.
