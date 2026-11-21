@@ -72,6 +72,15 @@ tools/local/dev-run-madeira.sh                   # launches the verified Madeira
 tools/local/dev-install-ipa.sh --from-app
 ```
 
+**Always pass `--push dist/Madeira.ipa`.** With no argument the script installs
+`Documents/Madeira.ipa` *on the phone*, which is whatever was uploaded last — not the
+build you just made. That failure is invisible from the installer's own output: it
+reports a build number, the dylib signature is valid, and the app launches. Confirm with
+the runtime `[build] v0.2.0 (N)` line, and bump `CURRENT_PROJECT_VERSION` in
+`app/Madeira.xcodeproj/project.pbxproj` before a run whose result you intend to compare
+with the previous one. The script now warns when it is about to install something other
+than `dist/Madeira.ipa`.
+
 Both installs replace the existing bundle **in place**. LiveContainer is asked to
 replace via the existing-application row on its duplicate prompt, so the container
 (prefix, `drive_c`, installed games) survives. Choosing "Install as new" instead

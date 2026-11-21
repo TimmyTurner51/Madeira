@@ -38,6 +38,7 @@
 #   tools/local/dev-install-ipa.sh --push FILE         # copy FILE in first, then install
 set -u
 export PATH="$HOME/bin:$PATH"
+REPO_ROOT=$(cd "$(dirname "$0")/../.." && pwd)
 
 LC_BUNDLE="com.kdt.livecontainer.4CDWTGR84Z"
 APP_ID="com.willfaust.madeora"
@@ -45,10 +46,16 @@ BUNDLE_REMOTE="Documents/Applications/com.willfaust.madeora.app"
 IPA_NAME="Madeira.ipa"
 REMOTE_DIR="Documents"
 ICON_OFFSET=94   # px from a file's label up to its icon
+# Set when this run installs the .ipa it was asked to install. The default form
+# installs whatever Documents/Madeira.ipa already holds on the phone, which is
+# stale often enough to be worth guarding (see the verification step).
+INSTALLING_INTENDED=0
 
 if [ "${1:-}" = "--push" ]; then
     [ -f "${2:-}" ] || { echo "--push needs a local .ipa" >&2; exit 1; }
     IPA_NAME=$(basename "$2")
+    INTENDED_IPA="$2"
+    INSTALLING_INTENDED=1
     echo "==> uploading $2 ($(stat -f %z "$2") bytes)"
     # AFC (app-put) is used rather than iosdev push: push goes over usbmux, which
     # disappears whenever the USB link drops, while the RSD tunnel stays up.
@@ -165,6 +172,27 @@ echo "==> verifying the installed bundle"
 tmp=$(mktemp -d)
 iosdev app-get "$BUNDLE_REMOTE/Madeira.debug.dylib" "$tmp/d" >/dev/null 2>&1
 after=$(installed_version)
+# Did we actually install the thing we meant to? The default form installs
+# Documents/Madeira.ipa from the phone, which is whatever was pushed last,
+# NOT the freshly packaged dist/Madeira.ipa. A run that silently installs an
+# older build looks exactly like a successful install (it reports a build
+# number, the signature is fine, the app launches), so say so loudly here.
+want=""
+if [ -n "${INTENDED_IPA:-}" ] && [ -f "$INTENDED_IPA" ]; then
+    want=$(version_of_ipa "$INTENDED_IPA")
+    why="the IPA passed to --push"
+elif [ -f "$REPO_ROOT/dist/Madeira.ipa" ]; then
+    want=$(version_of_ipa "$REPO_ROOT/dist/Madeira.ipa")
+    why="dist/Madeira.ipa on this Mac"
+fi
+if [ -z "${INTENDED_IPA:-}" ] && [ -n "$want" ] && [ "$after" != "$want" ]; then
+    echo "    WARNING: this run installed Documents/$IPA_NAME from the phone, not ${why}." >&2
+    echo "             installed build $after != $want. Use --push $REPO_ROOT/dist/Madeira.ipa" >&2
+    echo "             to install what you just built. Verify with the runtime [build] line:" >&2
+    echo "             a stale install still reports a build number and a valid signature." >&2
+elif [ -n "$want" ] && [ "$after" != "$want" ]; then
+    echo "    WARNING: installed build $after != $want (${why})." >&2
+fi
 if [ -s "$tmp/d" ]; then
     ident=$(codesign -dv "$tmp/d" 2>&1 | sed -n 's/^Identifier=//p')
     team=$(codesign -dv "$tmp/d" 2>&1 | sed -n 's/^TeamIdentifier=//p')
