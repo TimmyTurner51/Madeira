@@ -8821,3 +8821,76 @@ mid-session disappearance, which is a later failure than the one we are stuck be
 Worth noting for the next run: `alloc-fail`/`STATUS_CONFLICTING_ADDRESSES` fell from 507 in
 `port0003` to 4 here, with the guest VA landing at `0x70730E099C` instead of `0x14537099C`. The fault
 moved with it, which is more evidence the address is not the variable — the dropped store is.
+
+### 2026-11-21 — the protector's VEH DOES handle #UD; it requires a UD2 marker that was never installed
+
+Static analysis of `Reference/forzahorizon6.exe` (the Oct-23 build the phone runs — confirmed: its
+on-disk bytes at RVA `0x537099C` are byte-identical to the `[entry-invalid] bytes=` the device log
+printed). Two of the objective's "established facts" are superseded by this and should not be
+re-used:
+
+- **"The binary cannot register a VEH by any name."** False. `[veh-add] func=00000001453CD858
+  order=first` fires and `[veh-chain]` delivers to it. Whatever produced the string-based conclusion
+  was looking at imports; the registration happens through the runtime's own thunk.
+- **"The decryption step never runs / the decryptor declined the #UD is not a coherent model."**
+  False. The handler has an explicit `0xC000001D` branch. It *is* called and it *does* decline.
+
+**Handler shape.** `0x1453CD858` is a thunk (`jmp 0x1453D9270`); the body is at
+`0x1453D9270`. It obfuscates the code as `hash = (ExceptionCode ^ 0xF58AD36680AB1CF9) * 2` and
+compares against constants. Decoding every such constant in the function yields exactly four
+recognized codes:
+
+| ExceptionCode | meaning | first compare |
+|---|---|---|
+| `0x80000003` | BREAKPOINT | `0x53D9326` |
+| `0x80000004` | SINGLE_STEP | `0x53D931C` |
+| `0xC0000096` | PRIVILEGED_INSTRUCTION | `0x53D9CF9` |
+| `0xC000001D` | **ILLEGAL_INSTRUCTION** | `0x53D9DF3` |
+
+So `#UD` is a first-class case, not an accident.
+
+**The #UD branch, and why it declines.** Immediately after matching `0xC000001D`:
+
+```
+1453d9e06  mov rcx, [r14+8]        ; ExceptionInfo->ContextRecord
+1453d9e0a  mov rax, [rcx+0xf8]     ; CONTEXT.Rip
+1453d9e1a  mov edx, 0xb0f
+1453d9e1f  cmp word ptr [rax], dx  ; is the faulting instruction 0F 0B (UD2) ?
+1453d9e22  jne 0x1453d9eab         ; no -> fallback
+      ...
+1453d9e28  add rax, 2              ; yes -> Context->Rip = Rip + 2  (skip the marker)
+1453d9e2c  mov [rcx+0xf8], rax
+```
+
+The site requires the faulting word to be literally `0F 0B`. **It is not:** the device reports
+`bytes=ea e9 6b e6 14 48 89 7c 24 10 55 48 8b ec 48 83`, and **those bytes are identical to the
+file on disk** at that RVA. So the page was never touched — a UD2 marker was never written there.
+
+That "never touched" is the load-bearing measurement, and it is direct: on-disk
+`0x536ff9c..0x536ffab` == in-memory bytes at fault time, and the skip-a-marker of `Rip += 2` shows
+the protector's own design is "write a 2-byte marker, then decrypt and run what follows it".
+
+**And the code underneath the marker looks decrypted already.** Offset 5 of the fault window is
+`48 89 7c 24 10` — a textbook `mov [rsp+0x10], rdi` — followed by `55` `48 8b ec` `48 83` (push rbp;
+mov rbp,rsp; sub rsp,imm). So the real prologue lives at `Rip+5`, and the first five bytes are a
+patched 5-byte slot. That matches the earlier note that this slot holds `E9 <rel32>` in other runs
+with a per-launch-randomised target. `0xEA` is not a valid long-mode opcode, so the first byte
+ciphertext-or-not raises #UD either way — but a *deliberate* marker would be `0F 0B`.
+
+**The fallback is also gated.** For a non-UD2 first byte (`0x53D9EAB`) the handler first loads a
+registry pointer from `.data` VA `0x14AB885B8`; if it is NULL the code branches straight to
+`0x53DAD18`, which is the decline/return path. Only one instruction in all of `.text` touches that
+global — the read itself — so nothing in code initialises it; it comes from `.data` and is only
+populated once the protector's init has run.
+
+**Conclusion (the theory this now supports).** The protector installs `0F 0B` markers into read-only
+`.text` pages and decrypts behind them. On iOS those stores target a page with no writable alias.
+If such a store is dropped, the marker never appears, memory stays byte-identical to disk — exactly
+what we measure — and the later #UD from `0xEA` cannot be recognised, so the handler declines. This
+supersedes the earlier "the decryptor declined" framing with a concrete mechanical cause, and it is
+consistent with `[store-noalias]` existing as a mechanism at all.
+
+**Not yet proven, and must not be reported as proven:** that the marker store is what was dropped at
+this address. The decisive test is to log every faulting store whose destination lies in the image's
+`.text` range, and to sample `0x537099C` for `0F 0B` over the session. If no store ever targets it,
+the marker install is not happening at all and the cause is upstream of the write path.
