@@ -997,3 +997,74 @@ before it ever goes near the phone.
 
 Note the fault count is small (3), not a storm. It is a *pointer* defect, not the
 per-byte repair cost documented above.
+
+### Verified on device: the children that matter are not the ones with the bitmap
+
+Build 38 (in-app build number bumped to 38 so the log can tell it from 37) installed
+through `tools/local/dev-install-ipa.sh --push dist/Madeira.ipa` and run on the iPhone
+17 Pro. The fix fires **three times**, for three PEBs that had no bitmap at all:
+
+```
+[child-ecbm] peb=0x102c6c000 EcCodeBitMap=0x71fc940000 (set here; the ec-child branch did not)
+[child-ecbm] peb=0x1030b0000 EcCodeBitMap=0x71fc940000 (set here; the ec-child branch did not)
+[child-ecbm] peb=0x1077fc000 EcCodeBitMap=0x71fc940000 (set here; the ec-child branch did not)
+```
+
+and the fault census that used to read `3 x peb->EcCodeBitMap=0x0` now reads
+
+```
+   3 peb->EcCodeBitMap=0x71fc940000
+```
+
+with no zero entries left. The NULL-bitmap class of `pc=0x0` is gone.
+
+Do not deploy with the default installer form. `dev-install-ipa.sh` with no argument
+installs **`Documents/Madeira.ipa` on the device**, a stale file; the run then reports a
+build number that is neither the local one nor the one you just packaged (observed: local
+38, device plist 30, runtime `[build] v0.2.0 (30)`). Only `--push <ipa>` installs what
+you built. Verify with the runtime `[build]` line, not the installer's own report.
+
+### The next wall, measured: dockhost hangs in arm64ec_process_init
+
+The launch no longer dies where it did, but it does not reach FH6 either. It stops at
+"Still starting Madeira Dock... 148s" and never leaves. In the log the dock
+(`dockhost.exe`, Machine=0x8664) spawns conhost, registers its hold-release callback,
+and then the last thing it prints is
+
+```
+0038:err:seh:arm64ec_process_init_dispatchers [hold-release] ml618 self-test OK; registered cb=... peb=0x102ad0000 -> 0
+0038:err:module:load_arm64ec_module load_arm64ec_module: about to call arm64ec_process_init
+```
+
+`arm64ec_process_init returned cleanly` never appears (`wine/dlls/ntdll/loader.c:5483`).
+It is stuck inside FEX's ProcessInit, not in the loader.
+
+This is **not** a regression from the bitmap fix: build 37 shows the same two lines in
+the same order and the same silence after them. `dockhost`'s PEB (0x102ad0000) is not one
+of the three the fix had to repair — it already took the ec-child branch.
+
+Thread samples while stuck, both at 99% CPU:
+
+```
+teb=0x71fff70000 cpu=99% RUN pc=0x150f545a4 lr=0x150f54584 sp-cand=[ win32u.dll+0x25a40 ]
+teb=0x71fff70000 cpu=99% RUN pc=0x150f43ea8 lr=0x150f43e90 NATIVE (unresolved: header unreadable)
+```
+
+Every other thread is parked in `wait_select_reply`. So the session thread spins in host
+code near win32u while the dock's ProcessInit never returns — the shape of a session-side
+lock or message-pump spin holding up the child's start, not of guest mis-execution.
+
+### Packaging gap found on the way: no 64-bit kerberos / msv1_0
+
+The x64 webhelper logs
+
+```
+[dll-missing] #1 L"Kerberos.dll" status=c0000135
+[dll-missing] #2 L"MSV1_0.dll"  status=c0000135
+```
+
+`kerberos.dll` and `msv1_0.dll` are built for **i386-windows only**; neither 64-bit farm
+has them, though `wine/dlls/kerberos` and `wine/dlls/msv1_0` both exist upstream. Their
+unixlibs need krb5/gssapi, which is presumably why they were dropped. Not proven to be
+fatal (the fault that follows is a NULL indirect call from host code, lr=0x153a99a44), but
+it is a fidelity gap in the 64-bit farms that a real Windows install does not have.

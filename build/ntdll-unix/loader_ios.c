@@ -4412,6 +4412,35 @@ DECLSPEC_EXPORT void wine_ios_child_main( int argc, char *argv[], int child_fd_s
             }
         }
 
+        /* The EC code bitmap is created lazily by the first hybrid AMD64 map,
+         * so only the PEB that created it has the field set. Every PEB that can
+         * run EC code needs it, because arm64x_check_call reads
+         * TEB->Peb->EcCodeBitMap to route an x64 indirect callee into the
+         * emulator.
+         *
+         * ios_load_child_ec_ntdll() sets it, but only for the branch that loads
+         * the arm64ec ntdll; the per-child-copy branch above did not. Measured on
+         * device (FH6, iPhone 17 Pro) and reproduced locally by
+         * tools/local/repro-x64-child.sh: a child whose PEB is NOT the one that
+         * loaded the ec-child ntdll reaches an EC indirect dispatch with
+         * EcCodeBitMap == 0 and calls address 0 --
+         *   [ec-fault-regs] ... peb=0x104dc8000 peb->EcCodeBitMap=0x0
+         *   [av-detail] p0=EXECUTE p1=0x0  /  [tramp-dump] REGION NONE
+         * where the loader had initialised 0x104cfc000 instead. Steam's CEF
+         * webhelper is the process this kills.
+         *
+         * Set it unconditionally here, after both branches, so it does not
+         * depend on which ntdll path a given child took. */
+        {
+            extern void *ios_arm64ec_bitmap_base(void);
+            if (!child_peb->EcCodeBitMap)
+            {
+                child_peb->EcCodeBitMap = ios_arm64ec_bitmap_base();
+                dprintf( STDERR_FILENO, "[child-ecbm] peb=%p EcCodeBitMap=%p (set here; the "
+                         "ec-child branch did not)\n", (void *)child_peb, child_peb->EcCodeBitMap );
+            }
+        }
+
         /* Keep peb = child_peb through server_init_process_done, because:
          * 1. server_init_process_done sends PEB address to wineserver
          * 2. It calls signal_start_thread which never returns
