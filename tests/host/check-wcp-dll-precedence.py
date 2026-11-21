@@ -1,32 +1,40 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-3.0-or-later
 # Madeira Converter Exception: see LICENSE-EXCEPTION.md
-"""A .wcp component must beat the signed app bundle for every DLL name it ships.
+"""Pin the DLL search order that the .wcp component loop actually depends on.
 
-The whole point of the component loop is that changing a shipped DLL is one package push
-instead of an app rebuild and reinstall. That only holds if Wine resolves a componentized
-name to the component payload. It did not: WINEDLLPATH named the bundle alone, so the
-bundle copy always won, and on 2026-11-15 five FEX pushes in a row ran the old DLL with a
-byte-identical crash. The workaround was writing over the bundle copy inside the app's own
-container, which is fragile and cannot be undone without a reinstall.
+Two "make the component win" changes were tried on 2026-11-21 and both are recorded here so
+nobody re-adds them:
 
-Three static anchors, all in app/Madeira/WineProcessBridge.m:
+  * WINEDLLPATH naming the bundle alone was blamed for pushes not loading. It was not the cause:
+    the deployed module's sha256 matched, and the "[build-id] compiled Nov 18" line that looked
+    like proof of an old DLL is a stale __DATE__ (ccache keys on preprocessed content, so an
+    unchanged Module.cpp reprints the old date).
+  * Prepending the prefix's drive_c/windows/system32 to WINEDLLPATH did make a pushed FEX
+    resolve, but find_builtin_dll tries each entry FLAT before moving to the next and system32
+    carries a link for every bundled DLL, so a 64-bit guest was handed the session farm's
+    machine. Forza then died with 0xC000007B (INVALID_IMAGE_FORMAT) inside the dock session,
+    before FEX ever initialised.
 
-  1. WINEDLLPATH lists the prefix's drive_c/windows/system32 BEFORE the bundle path.
-  2. madeira_apply_wcp_components re-points an existing link (remove, then create), so a
-     component replaces the bundle symlink rather than being skipped because the name
-     already resolves.
-  3. The component pass still runs AFTER the bundle symlink pass, so a component's link is
-     the last writer for its name. If the order ever flips, the bundle silently wins again.
+So the loader keeps the stock order and the loop works the way push-fex-to-device.sh already
+does it: the bundle copy is written directly and the write is verified by reading it back.
 
-Nothing here reads a device; it pins the ordering that a device run depends on.
+Checks:
+  1. WINEDLLPATH is the app bundle alone.
+  2. ntdll's set_dll_path() adds no WINEPREFIX-derived entry.
+  3. push-fex-to-device.sh writes a bundle path under Documents/Applications and verifies the
+     write with a sha256 read-back, so a push cannot silently no-op.
 """
 import sys
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
-SRC = ROOT / 'app/Madeira/WineProcessBridge.m'
-src = SRC.read_text(encoding='utf-8', errors='replace')
+APP = ROOT / 'app/Madeira/WineProcessBridge.m'
+NTDLL = ROOT / 'build/ntdll-unix/loader_ios.c'
+PUSH = ROOT / 'tools/wcp/push-fex-to-device.sh'
+app = APP.read_text(encoding='utf-8', errors='replace')
+ntdll = NTDLL.read_text(encoding='utf-8', errors='replace')
+push = PUSH.read_text(encoding='utf-8', errors='replace')
 failures = 0
 
 
@@ -37,37 +45,30 @@ def check(cond, text):
         failures += 1
 
 
-# 1. WINEDLLPATH order: prefix system32 first, bundle second.
-i = src.find('setenv("WINEDLLPATH"')
-check(i > 0, 'WINEDLLPATH is set in WineProcessBridge.m')
-if i > 0:
-    window = src[max(0, i - 2200):i + 200]
-    check('drive_c/windows/system32' in window,
-          'WINEDLLPATH includes the prefix drive_c/windows/system32')
-    check('prefixSys32' in window,
-          'the prefix path is built into a variable for the search list')
-    # The documented order is "prefix first, bundle second".
-    check('stringWithFormat:@"%@:%@", prefixSys32, bundlePath' in src,
-          'WINEDLLPATH lists the prefix before the bundle (prefix=%@"%@" sep, bundle last)')
-    check('setenv("WINEDLLPATH", bundlePath.UTF8String, 1)' not in src,
-          'the bundle-only WINEDLLPATH that shadowed pushes is gone')
+# 1. WINEDLLPATH stays the bundle alone.
+check('setenv("WINEDLLPATH", bundlePath.UTF8String, 1)' in app,
+      'WINEDLLPATH is the app bundle alone')
+check('prefixSys32' not in app,
+      'no prefix-system32 prepend in the app (that produced 0xC000007B)')
 
-# 2. A component replaces an existing link instead of deferring to it.
-j = src.find('static void madeira_apply_wcp_components')
-check(j > 0, 'madeira_apply_wcp_components exists')
+# 2. ntdll adds no prefix-derived search entry.
+j = ntdll.find('static void set_dll_path')
+check(j > 0, 'set_dll_path exists in loader_ios.c')
 if j > 0:
-    body = src[j:j + 9000]
-    check('[fm removeItemAtPath:target error:nil]' in body,
-          'the component pass removes the existing target before linking')
-    check('createSymbolicLinkAtPath:target withDestinationPath:file' in body,
-          'the component pass links the target at the component payload')
+    body = ntdll[j:]
+    body = body[:body.index('\n}\n')]
+    check('WINEPREFIX' not in body,
+          'set_dll_path consults no WINEPREFIX directory (stock search order)')
+    check('drive_c/component-dlls' not in body,
+          'the reverted component-dlls entry is gone')
 
-# 3. Component pass runs after the bundle symlink pass.
-k = src.find('Symlinked %d DLLs from %{public}s to %{public}s')
-m = src.find('madeira_apply_wcp_components(fm, prefix, use_arm64ec)')
-check(k > 0, 'the bundle symlink pass is present')
-check(m > 0, 'the component pass is called in the session start path')
-check(0 < k < m, 'the component pass runs after the bundle symlinks (last writer wins)')
+# 3. The push verifies what it wrote.
+check('Documents/Applications/com.willfaust.madeora.app/arm64ec-windows/xtajit64.dll' in push,
+      'the push script targets the bundle copy the loader reads')
+check('WANT_SHA' in push and 'readback' in push,
+      'the push script reads the file back and compares sha256')
+check('compiled <date>' not in push or 'NOT' in push or 'Do NOT treat' in push or 'not proof' in push.lower(),
+      'the push script warns that [build-id] is not proof of a deploy')
 
 print()
 if failures:

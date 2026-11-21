@@ -14,6 +14,13 @@ export PATH="$R/toolchains/llvm-mingw-20260421-ucrt-macos-universal/bin:$PATH"
 B="$R/FEX/build-arm64ec"
 # Madeira's own FEX changes (build/fex-patches/README.md).
 bash "$R/build/fex-patches/apply.sh"
+# NOTE: do not trust [build-id]'s "compiled <date>" as proof of what is deployed. It prints
+# __DATE__/__TIME__ from Module.cpp, and ccache keys on preprocessed content, so a rebuild that
+# does not change that TU reprints the previous date: on 2026-11-21 a module built minutes
+# earlier still reported "compiled Nov 18 2026 20:06:22", which reads exactly like "the push
+# never loaded" and sent a detour into the DLL search order. Touching the file does not help
+# (ccache hashes content). Verify a deployed module by its sha256, as
+# tools/wcp/push-fex-to-device.sh already does with a read-back comparison.
 cmake -S "$R/FEX" -B "$B" -G Ninja -DCMAKE_BUILD_TYPE=Release \
     -DCMAKE_DISABLE_FIND_PACKAGE_fmt=ON -DCMAKE_DISABLE_FIND_PACKAGE_range-v3=ON \
     -DCMAKE_DISABLE_FIND_PACKAGE_unordered_dense=ON \

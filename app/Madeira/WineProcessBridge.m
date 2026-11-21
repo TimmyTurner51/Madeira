@@ -1662,29 +1662,22 @@ static void *wine_process_thread(void *arg) {
         // Skip check_command_line / reexec_loader
         setenv("WINELOADERNOEXEC", "1", 1);
 
-        /* DLL search path: the prefix's own system32 first, the app bundle second.
+        /* DLL search path: the app bundle (contains aarch64-windows/ with PE DLLs).
          *
-         * The bundle used to be the only entry, and that made a .wcp push a no-op for
-         * anything Wine resolves by name: madeira_apply_wcp_components links the
-         * component payload over drive_c/windows/system32/<name>, but the loader never
-         * looked there, so the signed bundle copy always won. On 2026-11-15 five FEX
-         * pushes in a row all ran the old DLL and the crash stayed byte-identical --
-         * and the only workaround was writing over the bundle copy inside the app's own
-         * container, which is fragile and needs a reinstall to undo.
-         *
-         * Putting the prefix first makes a component authoritative for every name it
-         * ships (FEX/xtajit64, ntdll, kernel32, dxmt, ...) while the bundle stays the
-         * fallback for everything else, so the iteration loop is one .wcp push with no
-         * app rebuild. The links are created by madeira_apply_wcp_components before the
-         * session starts; a name with no component still resolves to the bundle copy,
-         * because the non-componentized links in system32 point at it. */
+         * Deliberately bundle-only. Two "component should win" variants were tried here and
+         * both are wrong:
+         *   - prepending the prefix's drive_c/windows/system32 made a pushed FEX resolve, but
+         *     find_builtin_dll tries each search entry FLAT before moving to the next, and
+         *     system32 carries a link for every bundled DLL, so a 64-bit guest was handed the
+         *     session farm's machine. Forza died with 0xC000007B (INVALID_IMAGE_FORMAT).
+         *   - a components-only directory needs ntdll to prepend it, not this list.
+         * The component pass still links each payload over drive_c/windows/system32/<name>,
+         * and push-fex-to-device.sh also writes the bundle copy this list points at, so the
+         * loop works without changing the search order at all. */
         {
             NSString *bundlePath = [[NSBundle mainBundle] bundlePath];
-            NSString *prefixSys32 = [[NSString stringWithUTF8String:g_prefix_path]
-                                        stringByAppendingPathComponent:@"drive_c/windows/system32"];
-            NSString *dllPath = [NSString stringWithFormat:@"%@:%@", prefixSys32, bundlePath];
-            setenv("WINEDLLPATH", dllPath.UTF8String, 1);
-            LOG("WINEDLLPATH=%{public}s", dllPath.UTF8String);
+            setenv("WINEDLLPATH", bundlePath.UTF8String, 1);
+            LOG("WINEDLLPATH=%{public}s", bundlePath.UTF8String);
         }
 
         /* Wine trace channels.

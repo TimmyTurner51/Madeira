@@ -7413,3 +7413,49 @@ reproduced legitimately; if it does not, the discriminator is something else in 
 list and this is still not an emulator-detection verdict. The run is blocked only because
 `usbmux` dropped the phone (AFC unavailable) while the screen channel kept working, so the log
 could not be read.
+
+### 2026-11-21 00:20 — the .wcp linkage question, answered; and a fix that had to be reverted
+
+The owner asked that any IPA build be shaped so Madeira picks up FEX/Wine DLLs from `.wcp`
+pushes instead of the bundle. Result: the linkage already worked, the evidence that said
+otherwise was a lie told by a stale build stamp, and the change I made to "fix" it caused a
+real regression that had to be undone.
+
+**The loop already reaches the loader.** `wine/dlls/ntdll/loader.c:5409` loads
+`C:\windows\system32\xtajit64.dll`, and `madeira_apply_wcp_components` links that name at the
+component payload after the bundle symlink pass. `push-fex-to-device.sh` additionally writes
+the bundle copy under `Documents/Applications/com.willfaust.madeora.app/<farm>/` and verifies
+each write by reading it back and comparing sha256. Both halves were working.
+
+**Why it looked broken.** The device reported
+`[build-id] xtajit64 rev=ml1303 compiled Nov 18 2026 20:06:22` for a module built minutes
+earlier. That line comes from `FEX/Source/Windows/ARM64EC/Module.cpp` printing `__DATE__`/
+`__TIME__`, and ccache keys on preprocessed content, so a build that does not change that TU
+reprints the previous date. Touching the file does not help; only a content change does. I
+read the stale date as "the push never loaded" and went after the search order. Verify a
+deployed module by sha256, never by this line.
+
+**The regression.** Prepending `<prefix>/drive_c/windows/system32` to `WINEDLLPATH` does make a
+pushed FEX resolve, because `find_builtin_dll` tries each search entry flat, and the prefix
+comes first. It also hands a 64-bit guest whatever machine that directory holds a link for --
+every bundled DLL has one -- and Forza died inside the dock session with `0xC000007B`
+(STATUS_INVALID_IMAGE_FORMAT) before FEX initialised (`[term-stack] no FEX state`). A
+components-only directory (`drive_c/component-dlls`, prepended inside ntdll's `set_dll_path`)
+avoided that, but it was fixing a problem that did not exist. Both are reverted; the stock
+order is restored and pinned by `tests/host/check-wcp-dll-precedence.py`, which also pins the
+push script's sha256 read-back so a silent no-op cannot recur.
+
+**Also settled: SMC fidelity is not the decryption switch.** A device run with
+`FEX_SMCCHECKS=full FEX_SMC_WRITABLE_ONLY=1` (component version 55, the writable-only port
+included) reaches the same signature as the default: `[fault_rip] rip=0x14537099c`, ciphertext
+unchanged (`[guest-code] ea e9 6b e6 ...`), and
+`[veh-chain] EMPTY -- nothing can decrypt a function here (0 handler(s))`. So `0002`'s
+validation semantics -- and the emulator's SMC bookkeeping generally -- do not decide whether
+the protector decrypts. The handoff is the handler registration: the guest never calls
+`RtlAddVectoredExceptionHandler` in this build.
+
+**Why static analysis cannot finish it.** The reference `forzahorizon6.exe` has a single import
+descriptor whose DLL name is empty and whose thunk RVA is unmapped -- the import table is
+encrypted and rebuilt at runtime, so the registration API cannot be named from the file. It has
+to be caught live (a watchpoint on `LdrpVectorHandlerList` in the working CrossOver process, or
+a device-side probe), which is the open item.
