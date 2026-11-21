@@ -2701,6 +2701,47 @@ static const char *ios_prefix_ntdll( unsigned short want_machine )
     static char path[PATH_MAX];
     const char *prefix = getenv( "WINEPREFIX" );
     unsigned int machine;
+    const char *override;
+
+    /* ml1290: an explicit override, checked before the prefix.
+     *
+     * The prefix route above can only ever supply ONE ntdll -- the machine the
+     * session's system32 was provisioned for. That is the aarch64 build, so an
+     * x64 child (the game) always fell through to the bundle's
+     * arm64ec-windows/ntdll.dll, and that is the copy the exception machinery
+     * under investigation lives in ([veh-add], [veh-chain], [ud-decrypt]).
+     * Iterating those probes therefore cost an app rebuild and reinstall even
+     * though the same two-line override already existed for the session copy.
+     *
+     * MADEIRA_NTDLL_ARM64EC names that file directly, and the WCP library kind
+     * resolves ${component} for it, so a package push is the whole loop:
+     *
+     *   MADEIRA_NTDLL_ARM64EC = ${component}/files/ntdll.dll
+     *
+     * The PE-machine check is the same one the prefix route uses, and it runs
+     * here too: a wrong file must fall back rather than be mapped, because
+     * mapping the wrong machine's ntdll in a child is worse than a stale probe.
+     * Only honoured for the cross-arch child machine, so the session cannot be
+     * redirected by a variable named for the child. */
+    override = getenv( "MADEIRA_NTDLL_ARM64EC" );
+    if (override && override[0] == '/' && want_machine == IMAGE_FILE_MACHINE_AMD64)
+    {
+        if (strlen( override ) < sizeof(path))
+        {
+            strcpy( path, override );
+            if (access( path, R_OK ) != 0)
+                dprintf( 2, "[ntdll-src] MADEIRA_NTDLL_ARM64EC=%s is not readable -- bundle\n", override );
+            else if ((machine = ios_pe_machine( path )) != want_machine)
+                dprintf( 2, "[ntdll-src] MADEIRA_NTDLL_ARM64EC=%s is machine 0x%x, wanted 0x%x -- bundle\n",
+                         override, machine, want_machine );
+            else
+            {
+                dprintf( 2, "[ntdll-src] arm64ec override %s (pushed, not from the bundle)\n", path );
+                return path;
+            }
+        }
+        else dprintf( 2, "[ntdll-src] MADEIRA_NTDLL_ARM64EC is too long -- bundle\n" );
+    }
 
     if (build_dir) return NULL;
     if (!prefix || prefix[0] != '/') return NULL;

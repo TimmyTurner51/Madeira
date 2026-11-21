@@ -43,3 +43,25 @@ place, `__os_arm64x_check_call` no longer matched the bare `ff 25`, so every
 import call took the exit-thunk path and the process faulted at `pc 0` while
 still loading its first six modules. 0002 restores that classification. The two
 patches belong together.
+
+## `0015-veh-probe-both-archs.patch`
+
+`0006` and `0007` guarded their probes with `#ifdef __arm64ec__`, which was right
+while the only ntdll under study was the ARM64EC one. On device there are two:
+the session runs the **aarch64** copy (from the prefix, linked from
+`aarch64-windows/`) and an x64 child gets a private **ARM64EC** copy. Each has
+its own `vectored_exception_handlers` list in its own `.data`, so a registration
+made through one copy is invisible to a report printed by the other. With the
+probes compiled only for `__arm64ec__`, "the protector never registered" and "it
+registered into the other ntdll" printed *exactly the same thing: nothing*, and
+the build-45 log was read as the former without that distinction being available.
+
+`0015` introduces `MADEIRA_VEH_PROBE` (`defined(__arm64ec__) ||
+defined(__aarch64__)`) for the chain, registration and removal reports, and tags
+every line `via=EC` or `via=A64` so it names the copy whose list it read. The
+per-handler verdict stays `__arm64ec__`-only, because the rest of that block is
+the ml418 context-integrity repair, which reads `Rip`/`Rbp`/`R12` and does not
+build against an ARM64 context.
+
+Measured after the change: `aarch64-windows/ntdll.dll` went from **0** `veh-add`
+strings to **3**; the ARM64EC copy still has 3.

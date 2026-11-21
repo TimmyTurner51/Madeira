@@ -283,11 +283,52 @@ enum StikJITHelper {
         return (mb: mb, exe: found.exe)
     }
 
+    /// The pool this app run already holds, if any (ml1290).
+    ///
+    /// A pool is granted once per process by a BRK only a debugger can answer,
+    /// and early-detach removes that debugger when the first session ends. Rather
+    /// than demand a second grant, a relaunch reuses this one — see
+    /// allocatePool(). Cleared only if the pool were ever unmapped, which nothing
+    /// does today; the same two pointers are what WINE_IOS_JIT_RX/RW/SIZE name.
+    private static var reusedPool: (rx: UnsafeMutableRawPointer, rw: UnsafeMutableRawPointer, size: Int)?
+
     /// Allocate a JIT memory pool via BRK #0xf00d WITHOUT detaching the debugger.
     /// The debugger stays attached so Wine can use BRK to prepare PE code pages.
+    ///
+    /// A second call in the same app run does not allocate at all: it hands the
+    /// existing pool back, reset to the state a new session expects (ml1290).
+    /// That is what makes "quit the game, press Play again" work after
+    /// early-detach has removed the debugger.
     static func allocatePool(poolSize requestedPoolSize: Int = 128 * 1024 * 1024) -> (rx: UnsafeMutableRawPointer, rw: UnsafeMutableRawPointer, size: Int)? {
+        if let previous = reusedPool {
+            // The size is NOT renegotiated: the mapping is already what the engine
+            // has in WINE_IOS_JIT_RX/RW/SIZE, so a larger request is a
+            // configuration change this path cannot honour. Say so plainly and use
+            // what is mapped, rather than reporting a size that is not there.
+            if requestedPoolSize > previous.size {
+                LogStore.shared.log("[pool-reuse] this run already holds a \(previous.size >> 20)MB pool and the "
+                    + "game asked for \(requestedPoolSize >> 20)MB; reusing the existing one — restart Madeira "
+                    + "for the larger pool", level: .error)
+            }
+            if ios_jit_pool_new_session() != 0 {
+                LogStore.shared.log("[pool-reuse] reusing the \(previous.size >> 20)MB JIT pool from this run "
+                    + "(a second session needs no debugger)", level: .success)
+                return previous
+            }
+            // The engine had no pool to hand back: it never initialised, or the
+            // loaded ntdll predates this hook. Allocate as before rather than fail.
+            LogStore.shared.log("[pool-reuse] the engine has no pool to reuse; allocating a new one", level: .error)
+        }
+
+        let fresh = allocatePoolFresh(poolSize: requestedPoolSize)
+        if let fresh { reusedPool = fresh }
+        return fresh
+    }
+
+    private static func allocatePoolFresh(poolSize requestedPoolSize: Int) -> (rx: UnsafeMutableRawPointer, rw: UnsafeMutableRawPointer, size: Int)? {
         var poolSize = requestedPoolSize      // ml1036: may shrink to fit, see the hole census below
         poolFailure = nil
+
         LogStore.shared.log("Allocating \(poolSize / 1024 / 1024)MB JIT pool via debugger...")
         // madeira-bcd Social Club layout 2: take the [0x7000000000, +4 GB) hold
         // FIRST. Taken at alias time it lost the race on build 348 (GTA log
@@ -583,6 +624,59 @@ enum StikJITHelper {
             }
         } else if exeWinWantedMB > 0 {
             LogStore.shared.log("[exe-window] exe-window-mb = \(exeWinWantedMB) ignored: the executable window is not held", level: .error)
+        }
+        // ml1306: hold the protector's arena slot until the main image claims the window.
+        //
+        // forzahorizon6.exe asks VirtualAlloc for 16MB+64KB of PAGE_EXECUTE_READWRITE at a
+        // hint just past its own image end -- 0x14c3c3000 on the reference build, which is
+        // exactly where stock Wine grants it, at the FIRST hint. Madeira's JIT pool starts
+        // at the window's end, so the pool sat on that address: the call was refused and the
+        // game walked 28,416 hinted attempts (0x14d3c4000, 0x14e3c5000, ... then the high
+        // guest band) before one succeeded at 0x706c2d0000. This keeps that one slot free.
+        //
+        // It is a plain PROT_NONE reservation that the loader releases (WINE_IOS_EXE_GUARD,
+        // see virtual_ios.c) at the moment the window goes to the fixed-base image, so by
+        // the time the game asks, the address is ordinary free memory. Nothing is written
+        // to it and no API result is altered: the pool simply stops squatting on the
+        // address the program asked for. 32MB covers the 16MB+64KB request from a hint up
+        // to 16MB above the window end. MADEIRA_EXE_ARENA_GUARD_MB overrides (0 disables).
+        //
+        // DEFAULT OFF (0), measured on build 47: holding 32MB at the window's end takes
+        // exactly the address the debugger's pool allocator wants for its single
+        // contiguous run. Build 46 got RX=0x14c000000+832MB; with the guard the census
+        // saw only 508MB+285MB and every attempt failed "Debugger failed to allocate RX
+        // memory (attempt 0)" -> BAD POOL. The guard has to be paid for somewhere: the
+        // viable shape is a guard PLUS a pool budget small enough to fit the remainder
+        // (794MB was available against an 896MB request from the library profile).
+        if windowHeld {
+            let guardMB: Int = {
+                let t = (MadeiraConfig.gameValue("exe-arena-guard-mb")
+                    ?? MadeiraConfig.get("exe-arena-guard-mb")
+                    ?? ProcessInfo.processInfo.environment["MADEIRA_EXE_ARENA_GUARD_MB"] ?? "")
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+                guard let v = Int(t) else { return 0 }
+                return max(0, min(v, 256))
+            }()
+            if guardMB > 0 {
+                var g = exeWinBase + exeWinSize
+                let gsz = vm_size_t(guardMB) << 20
+                let kr = vm_allocate(mach_task_self_, &g, gsz, 0 /* VM_FLAGS_FIXED */)
+                if kr == KERN_SUCCESS && g == exeWinBase + exeWinSize {
+                    vm_protect(mach_task_self_, g, gsz, 0, VM_PROT_NONE)
+                    setenv("WINE_IOS_EXE_GUARD", String(format: "%lx:%lx", Int(g), Int(gsz)), 1)
+                    LogStore.shared.log(String(format: "[exe-guard] ml1306 holding [0x%lx,0x%lx) %dMB above the window so a "
+                        + "protector arena asked for at its own hint is granted there, not refused", Int(g),
+                        Int(g) + (guardMB << 20), guardMB), level: .success)
+                } else {
+                    if kr == KERN_SUCCESS { vm_deallocate(mach_task_self_, g, gsz) }
+                    unsetenv("WINE_IOS_EXE_GUARD")
+                    LogStore.shared.log(String(format: "[exe-guard] could not hold [0x%lx,0x%lx) %dMB (kr=%d) -- "
+                        + "the pool keeps the space above the window (MADEIRA_EXE_ARENA_GUARD_MB=0 silences this)",
+                        Int(exeWinBase + exeWinSize), Int(exeWinBase + exeWinSize) + (guardMB << 20), guardMB, kr), level: .error)
+                }
+            } else {
+                unsetenv("WINE_IOS_EXE_GUARD")
+            }
         }
         do {
             var holes: [(base: vm_address_t, size: vm_address_t)] = []

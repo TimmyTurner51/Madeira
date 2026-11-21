@@ -252,6 +252,19 @@ static size_t ios_jit_hole_off_eff, ios_jit_hole_end_eff; /* native hole plus th
 static size_t ios_pool_big_off, ios_pool_big_size;
 static int ios_pool_big_taken;
 static time_t ios_pool_big_freed_at;
+
+/* iOS-Madeira ml1290: the pristine values of the two allocator bounds, captured
+ * once when the pool is first parsed, so a SECOND session in the same app run
+ * can be given the pool back in the state the first session started from.
+ *
+ * The pool itself is process-lifetime memory and nothing unmaps it, but every
+ * cursor over it (jit_pool_offset, the mapping table, the freelist, the FEX tail
+ * reservation) only ever grows, and ios_jit_hole_*_eff is rewritten by the
+ * big-slot layout pass. One FH6 session leaves 717 of 832 MB used, so without a
+ * reset a relaunch would find "no room" immediately -- which is why
+ * ios_jit_pool_new_session() restores these rather than merely skipping the
+ * allocation. */
+static size_t ios_jit_hole_off_pristine, ios_jit_hole_end_pristine;
 #define IOS_POOL_BIG_MIN (64u * 1024 * 1024)
 static size_t ios_pool_head_reserve = 48u * 1024 * 1024;
 
@@ -10200,6 +10213,59 @@ static size_t unmap_area_above_user_limit( void *addr, size_t size )
 static uint64_t ios_exe_win_base, ios_exe_win_size;
 static int ios_exe_win_state = -1;          /* -1 unparsed, 1 held, 0 released/absent */
 
+/* ml1306: the protector's arena slot.
+ *
+ * forzahorizon6.exe asks for 16MB+64KB of PAGE_EXECUTE_READWRITE at a hint just
+ * above its own image end (0x14c3c3000 on the reference build). Stock Wine
+ * grants that at the FIRST hint. Madeira's JIT pool starts at the executable
+ * window's end, which put the pool exactly on top of that address, so the
+ * request was refused and the game walked 28,416 hinted attempts up into the
+ * high guest band (0x706c2d0000) before one succeeded.
+ *
+ * The app therefore holds a short guard directly above the window and hands its
+ * base:size here; this releases it at the same moment the window goes to the
+ * fixed-base main image, so the address is ordinary free memory by the time the
+ * game asks for it. Nothing is written there and no value is ever reported to
+ * the guest differently -- the allocator simply no longer squats on the
+ * address the program asked for.
+ *
+ * MADEIRA_EXE_ARENA_GUARD_MB tunes the app-side size; this side only consumes
+ * the env var the app exports. Absent: no guard, behaviour is unchanged. */
+static uint64_t ios_exe_guard_base, ios_exe_guard_size;
+static int ios_exe_guard_done;
+
+static void ios_exe_guard_init( void )
+{
+    const char *s = getenv( "WINE_IOS_EXE_GUARD" );
+    char *end = NULL;
+
+    if (!s || !*s) return;
+    ios_exe_guard_base = strtoull( s, &end, 16 );
+    if (!end || *end != ':') { ios_exe_guard_base = 0; return; }
+    ios_exe_guard_size = strtoull( end + 1, NULL, 16 );
+    if (!ios_exe_guard_base || !ios_exe_guard_size) { ios_exe_guard_base = 0; return; }
+    dprintf( 2, "[exe-guard] ml1306 arena slot [%#llx,%#llx) is held for the guest; it is "
+             "released when the window goes to the main image\n",
+             (unsigned long long)ios_exe_guard_base,
+             (unsigned long long)(ios_exe_guard_base + ios_exe_guard_size) );
+}
+
+/* Release the arena slot. Called from the same place that hands the window to a
+ * fixed-base main image: before that point the slot must stay held, or the pool
+ * request could land in it; afterwards it is the guest's. Idempotent. */
+static void ios_exe_guard_release( void )
+{
+    kern_return_t kr;
+
+    if (!ios_exe_guard_base || ios_exe_guard_done) return;
+    ios_exe_guard_done = 1;
+    kr = vm_deallocate( mach_task_self(), (vm_address_t)ios_exe_guard_base,
+                        (vm_size_t)ios_exe_guard_size );
+    dprintf( 2, "[exe-guard] ml1306 RELEASED [%#llx,%#llx) to the guest (kr=%d)\n",
+             (unsigned long long)ios_exe_guard_base,
+             (unsigned long long)(ios_exe_guard_base + ios_exe_guard_size), (int)kr );
+}
+
 /* ml983: the image currently holding the window, and whether its owner is gone.
  * Only one image can occupy the window at a time, so a single record is the
  * whole registry -- no per-view owner field, and nothing for the rest of the
@@ -10326,6 +10392,7 @@ static void ios_exe_win_init( void )
     char *end = NULL;
 
     ios_exe_win_state = 0;
+    ios_exe_guard_init();
     if (!s || !*s) return;
     ios_exe_win_base = strtoull( s, &end, 16 );
     if (!end || *end != ':') { ios_exe_win_base = 0; return; }
@@ -10531,6 +10598,7 @@ static int ios_exe_win_claim( const void *addr, size_t size )
     dprintf( 2, "ml977: RELEASED the executable window to %p+%#lx (fixed-base main image)\n",
              addr, (unsigned long)size );
     ios_exe_win_note_pending( addr, size );   /* ml988 */
+    ios_exe_guard_release();
     return 1;
 }
 
@@ -19629,6 +19697,12 @@ static inline int mprotect_exec( void *base, size_t size, int unix_prot )
                 ERR("iOS JIT pool: RX=%p RW=%p size=0x%lx\n",
                     jit_rx_base, jit_rw_base, (unsigned long)jit_pool_size);
             }
+            /* ml1290: remember the bounds the pool starts from, so a later
+             * session can be handed the pool back in this exact state. Captured
+             * after the big-slot pass has had its say, because that is what the
+             * first session's allocator actually began with. */
+            ios_jit_hole_off_pristine = ios_jit_hole_off_eff;
+            ios_jit_hole_end_pristine = ios_jit_hole_end_eff;
             jit_pool_init_done = 1;
         }
 
@@ -39922,13 +39996,79 @@ NTSTATUS WINAPI NtCreatePagingFile( UNICODE_STRING *name, LARGE_INTEGER *min_siz
     return STATUS_SUCCESS;
 }
 
+/***********************************************************************
+ *           ios_jit_pool_new_session
+ *
+ * Give a SECOND wine session in the same app run the JIT pool back, or say
+ * why it cannot be done.
+ *
+ * The problem this solves. The pool is granted by a BRK that only a debugger
+ * answers, and Madeira detaches the debugger once the pool is up (early-detach:
+ * an attached debugger costs ~2x, and iOS 27 does not reliably present frames
+ * until it leaves). So after the first session ends there is nobody to answer a
+ * second request, and the next launch is held at "Enable JIT" even though
+ * CS_DEBUGGED is still set. The pool memory itself is fine -- it is ordinary
+ * process memory and nothing unmaps it -- so the only thing between a player and
+ * a second launch is the state the first session left behind.
+ *
+ * What is reset, and why each one matters:
+ *   jit_pool_offset       the head bump. One FH6 session leaves 717 of 832 MB
+ *                         used; a relaunch that kept this reports EXHAUSTED at
+ *                         once.
+ *   ios_jit_mappings      the per-image ledger every pool lookup consults. A
+ *                         stale entry points at a guest image that no longer
+ *                         exists, and reverse translation would resolve pool
+ *                         addresses to it.
+ *   ios_pool_freelist     released blocks. Re-using one re-uses an address whose
+ *                         old contents the previous session's FEX caches still
+ *                         describe.
+ *   ios_jit_tail_reserved the FEX code-buffer tail carve: releasing it is what
+ *                         gives the new session its tail back.
+ *   ios_jit_hole_*_eff    the allocator hole, rewritten by the big-slot layout
+ *                         pass during the first session; restored from the
+ *                         pristine values captured when the pool was parsed.
+ *
+ * Deliberately NOT reset: jit_pool_init_done and the RX/RW/size globals. They
+ * describe the pool's identity, which must stay exactly as it is -- re-reading
+ * the environment would be a chance to disagree with the mapping that exists.
+ *
+ * Returns 1 when the pool was reset and a session may use it, 0 when there is no
+ * pool to reuse (the caller then allocates one, exactly as before).
+ */
+int ios_jit_pool_new_session( void )
+{
+    extern void *ios_jit_rx_base_global;
+    extern size_t ios_jit_pool_size_global;
+    static int sessions;
+
+    if (!ios_jit_rx_base_global || !ios_jit_pool_size_global) return 0;
+
+    sessions++;
+
+    jit_pool_offset = 0x4000;          /* the TEB trampoline keeps pool+8 */
+    ios_jit_mapping_count = 0;
+    memset( ios_jit_mappings, 0, sizeof(ios_jit_mappings) );
+    ios_pool_free_count = 0;
+    memset( ios_pool_freelist, 0, sizeof(ios_pool_freelist) );
+    ios_jit_tail_reserved = 0;
+    ios_pool_big_taken = 0;
+    ios_pool_big_freed_at = 0;
+    ios_jit_hole_off_eff = ios_jit_hole_off_pristine;
+    ios_jit_hole_end_eff = ios_jit_hole_end_pristine;
+
+    dprintf( 2, "[pool-reuse] session %d reusing the pool at %p (0x%lx bytes): bump, "
+             "mappings, freelist and the FEX tail released; hole [0x%lx,0x%lx)\n",
+             sessions, ios_jit_rx_base_global, (unsigned long)ios_jit_pool_size_global,
+             (unsigned long)ios_jit_hole_off_eff, (unsigned long)ios_jit_hole_end_eff );
+    return 1;
+}
+
 #ifndef _WIN64
 
 /***********************************************************************
  *             NtWow64AllocateVirtualMemory64   (NTDLL.@)
  *             ZwWow64AllocateVirtualMemory64   (NTDLL.@)
- */
-NTSTATUS WINAPI NtWow64AllocateVirtualMemory64( HANDLE process, ULONG64 *ret, ULONG64 zero_bits,
+ */NTSTATUS WINAPI NtWow64AllocateVirtualMemory64( HANDLE process, ULONG64 *ret, ULONG64 zero_bits,
                                                 ULONG64 *size_ptr, ULONG type, ULONG protect )
 {
     void *base;

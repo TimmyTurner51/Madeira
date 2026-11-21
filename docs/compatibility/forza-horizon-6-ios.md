@@ -6891,9 +6891,175 @@ This also confirms, from a real run rather than from the absence of import strin
 protection splices the list by hand. The remaining question is unchanged and now better
 posed: **what does the splice locate, and does it still work against an ARM64EC ntdll?**
 
+### CORRECTION (build 46): "nothing registered" was not proven — there are two ntdll copies
+
+The paragraph above reads `[veh-add]` printing zero lines as "nothing registered anywhere".
+That inference does not hold, and the log itself contains the reason:
+
+```
+383:  [ntdll-src] session: prefix override …/drive_c/windows/system32/ntdll.dll
+1203: [ntdll-src] prefix ntdll is machine 0xaa64, wanted 0x8664 -- bundle
+```
+
+There are **two** ntdll copies live in this process:
+
+| Who | Which file | Probes compiled in? |
+|---|---|---|
+| the session (Steam, aarch64) | the **prefix** copy, linked from `aarch64-windows/ntdll.dll` | **no** — `[veh-add]`/`[veh-chain]` were `#ifdef __arm64ec__` |
+| the x64 child (`forzahorizon6.exe`) | the **bundle** copy, `arm64ec-windows/ntdll.dll` | yes |
+
+Each loaded ntdll has its own `vectored_exception_handlers` list in its own `.data`, so a
+registration made through one copy is invisible to a report printed by the other. With the
+probes compiled only for `__arm64ec__`, "the protector registered into the session's list"
+and "the protector registered nowhere" printed **exactly the same thing: nothing**. The
+regression claim was therefore unsupported by that log.
+
+Build 46 removes the ambiguity rather than arguing about it:
+
+* `MADEIRA_VEH_PROBE` (`defined(__arm64ec__) || defined(__aarch64__)`) now guards the
+  registration, removal and chain probes, so **both** copies report;
+* every line carries `via=EC` or `via=A64`, naming the copy whose list it is reading;
+* verified in the shipped binaries: `aarch64-windows/ntdll.dll` went from **0** `veh-add`
+  strings to **3**, and the ARM64EC copy still has 3.
+
+The next device run therefore answers a question the previous one could not: if `[veh-add]
+… via=A64` appears with the game's module, the handler was registered into the session's
+list and the child's dispatcher reads a different one — a `[child-gdi]`-style weld problem,
+not a protector change. If both copies stay silent, the regression claim stands.
+
+### Build 46 also makes the ARM64EC ntdll pushable, so this no longer costs a rebuild
+
+`ios_prefix_ntdll()` could only ever supply **one** ntdll — the machine the session's
+`system32` was provisioned for, which is aarch64. An x64 child always fell through to the
+bundle, so every experiment in the exception path (which is where the boot stops) meant a
+full IPA rebuild and reinstall.
+
+`MADEIRA_NTDLL_ARM64EC` names that file directly and the WCP library kind resolves
+`${component}`, so the loop is one package push:
+
+```
+MADEIRA_NTDLL_ARM64EC = ${component}/files/ntdll.dll
+```
+
+The file's PE machine is verified before it is mapped, and an unreadable or wrong-machine
+file falls back to the bundle with a log line — a silent fallback would make a push look
+like it took effect when it did not. Pinned by
+`tests/host/check-wcp-ntdll-override.py`; the coverage table in
+`docs/compatibility/wcp-iteration.md` now lists it.
+
 ### Reproducibility
 
 `/tmp/fh6-b45b.log`, 22,097 lines, one launch, 21:58:36 → 22:01:09. The run needs an
 unlocked phone, a free Steam session (the Mac's CrossOver Steam holds the same account and
 makes the guest wait up to 3 minutes at "Steam says this account is still playing"), and
 build 45 installed.
+
+## 2026-11-20 23:00 — the 28,416 rejected hints have a cause, and it is our JIT pool
+
+New evidence from the build-45 log (`/tmp/fh6-b45b.log`), read this time for *where* the
+protector asked rather than only that it failed:
+
+```
+[alloc-fail] #2 status=c0000018 hint=0x14c3c3000 size=0x1001000 type=0x3000 protect=0x40 STAGE=fixed-map err=3
+[alloc-fail] #3 status=c0000018 hint=0x14d3c4000 size=0x1001000 ...
+[alloc-fail] #4 status=c0000018 hint=0x14e3c5000 ...
+[alloc-fail] #5 status=c0000018 hint=0x14f3c6000 ...
+```
+
+`0x14c3c3000` is the image end (0x140000000 + 0xb3c0000) rounded up — and it is **exactly
+where stock Wine grants the same 16MB+64KB PAGE_EXECUTE_READWRITE request at the first
+hint** (see `tools/local/fh6-control.sh`). So the hunt does not start in the high guest
+band; it starts at the canonical address and only drifts there after being refused.
+
+Why it is refused: our own pool is sitting on it.
+
+```
+ml977: RELEASED the executable window to 0x140000000+0xb3c0000 (fixed-base main image)
+ml977: RX=[0x14c000000,0x180000000)   <- build 46: the pool begins at the window's end
+```
+
+The window is 192MB (the game's stored profile sets `exe-window-mb = 192`; it overrides
+`madeira.cfg`), the image is 188.2MB, so only ~3.8MB of the window is left — far too
+little for a 16MB+64KB request — and the pool immediately above it owns everything up to
+`0x180000000`. The protector's preferred address is therefore unavailable by construction,
+and it walks 28,416 hinted attempts before one lands in the high guest band.
+
+This is an ordinary platform-fidelity bug: the guest asked for an address and the host
+refused because *our* bookkeeping was parked on it. Nothing here inspects or satisfies the
+protector.
+
+### Build 47 attempt: reserve the slot, and what it cost
+
+`[exe-guard]` (ml1306, `StikJITHelper.swift` + `ios_exe_guard_release` in
+`virtual_ios.c`) holds a PROT_NONE reservation directly above the window and releases it
+at the moment the window goes to the fixed-base main image, so the address is ordinary
+free memory by the time the game asks. It works as designed:
+
+```
+[exe-guard] ml1306 holding [0x14c000000,0x14c000020) 32MB above the window ...
+[exe-guard] ... RELEASED ... to the guest
+```
+
+but it cannot be free: **the 32MB is the exact address the debugger's pool allocator
+wants for its single contiguous run.** Build 46 got `RX=0x14c000000+832MB`; with the guard
+the census could only offer `A=508MB + B=285MB = 794MB` against the profile's 896MB
+request, and every attempt died with
+
+```
+Debugger failed to allocate RX memory (attempt 0)   (after a 30.8s BRK suspension)
+BAD POOL: no valid placement after retries
+```
+
+twice in a row, so this is not the intermittent `BAD POOL` — it is deterministic and it is
+the guard's cost. The guard is therefore **opt-in (default 0)** in build 48, and the
+remaining shape to test is guard + a pool budget that fits the remainder (≤ 794MB was
+available), where the pool starts above the guard instead of at the window's end.
+
+Not a falsification of the hypothesis — a measurement of its price.
+
+### The cost is paid against a geometry that is itself a lottery
+
+Follow-up the same night, with the guard left at its new default of 0 (off) so only the
+window size varied:
+
+| run | `exe-window-mb` | census | result |
+|---|---|---|---|
+| build 46 (22:01) | 192 | `RX=0x14c000000+832MB` contiguous | pool OK, arena refused → `#UD` |
+| build 47 (22:56) | 192 + 32MB guard | `A=508 + B=285 = 794MB` | `Debugger failed to allocate RX memory` |
+| build 48 (23:05) | **224** | `A=501 + B=291 = 792MB` | same failure |
+| build 48 control (23:07) | **192, reverted** | `A=443 + B=286 = 729MB` | same failure, plus |
+
+```
+[ERR] ml1040: no early pool placeholder was obtained — placement is left to chance
+[ERR] ml1135: the placeholder was blocked at image load by a mapping at 0x14bd00000+0MB
+      (VM tag 1, prot 3) -- this is what shrinks the JIT pool
+[ERR] [exe-window] could NOT widen the window to 192MB (kr=3): something already holds
+      [0x148000000,0x14c000000)
+```
+
+The **control fails too**, so the guard and the 224MB window are not what broke the pool.
+The variable is `VM tag 1` (VM_MEMORY_MALLOC): an ordinary malloc allocation landed at
+`0x14bd00000`, directly above the window, and that both blocks the window widening and
+denies the constructor its placeholder. Whether the pool then works is decided by whether
+one run reaches `0x180000000` — build 46's 832MB did, tonight's ~500MB runs did not, and
+`pool = 896` needs that single contiguous run.
+
+So tonight's four failures are the known geometry lottery (the per-game file's own comments
+record the same thing: "17:59: C was only 102 MB (ASLR)"), not a regression from ml1306.
+They also mean the arena hypothesis cannot be settled by one run on a bad night: the arena
+slot can only be freed *and* the pool still placed when the geometry is favorable, and
+`exe-window-mb` and the guard both spend the same scarce contiguous space that the pool
+needs. The clean experiment is `pool` sized to the run that is actually free (the census
+already prints it) rather than the profile's fixed 896.
+
+### Where the JIT knobs actually live (this is the lever, and it is config-only)
+
+`Library/Application Support/GameConfigs/f19a86ea48b779e2.cfg` inside Madeira's
+LiveContainer sandbox is the FH6 profile, and it overrides `Documents/madeira.cfg` key by
+key. It holds `exe-window-mb`, `pool`, `pool-split`, `pool-pair`, `pool-low`,
+`pool-low-margin`, `pool-mid`, `pool-page-fit`, and the two `MADEIRA_POOL_BIG_SLOT_*`
+values. Reaching it with `iosdev app-put` under
+`Documents/Data/Application/EDFA…/Library/Application Support/GameConfigs/` makes a pool or
+window experiment a file push, with no rebuild and no reinstall — which is exactly the
+iteration loop the objective asks for. Madeira must be quit first, and the file is restored
+to its shipped contents after each test.

@@ -78,6 +78,7 @@ survives.
 | Commit | What it changes | Risk |
 |---|---|---|
 | `f0e0325` | Debugger detach becomes `MADEIRA_KEEP_DEBUGGER_ATTACHED` | The detach now happens at a fixed early point; a device with a slow attach can race it. `[early-detach]` in the log. |
+| `ml1290` | A second session reuses the first session's JIT pool instead of requesting another (`ios_jit_pool_new_session`, `[pool-reuse]`) | Removes the "quit the game, press Play again, held at Enable JIT" failure that early-detach created. The pool's head bump, mapping ledger, freelist, FEX tail carve and allocator hole are reset; the pool's identity (RX/RW/size) is not. A second session that behaves oddly should be compared against a cold app launch — reuse is the difference. |
 | `051835e`* | The launch worker cannot read `@MainActor` state; snapshot it | A data race fixed; worth keeping regardless. |
 | `b393e17` | Present a coherent CPU brand; stop losing environment changes on push | Two behaviours: a fixed `FEX_CPUBRAND`, and `MADEIRA_*`/`FEX_*` keys are now *deleted* by a push that omits them. The second is correct but destructive if a push is built from the wrong env file. |
 | `eaa757d` | Do not overlay ARM64EC `kernelbase` onto `system32` | Changes which DLL wins for a name; affected the WCP order. |

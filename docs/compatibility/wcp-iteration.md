@@ -13,7 +13,9 @@ re-signing, re-installing into LiveContainer, and the data container surviving b
 |---|---|---|
 | ARM64EC FEX (`libarm64ecfex.dll` → `system32/xtajit64.dll`) | `Kind.fex`, layout items | `WCPComponents.swift` |
 | WOW64 FEX (`libwow64fex.dll` → `system32/xtajit.dll`) | `Kind.fex` | same |
-| Wine PE DLLs (`ntdll`, `kernel32`, `kernelbase`, `win32u`, …) | `Kind.wine`, `${system32}` / `${sysaa64}` / `${syswow64}` by architecture | same |
+| Wine PE DLLs (`kernel32`, `kernelbase`, `win32u`, …) | `Kind.wine`, `${system32}` / `${sysaa64}` / `${syswow64}` by architecture | same |
+| The session's `ntdll` | `Kind.wine` into `system32`: WineProcessBridge links `<prefix>/drive_c/windows/system32/ntdll.dll` to the bundle at every session start, and `ios_prefix_ntdll()` prefers the prefix file when its PE machine matches the caller's | `loader_ios.c`, `WineProcessBridge.m` |
+| The ARM64EC `ntdll` used by an **x64 child** | `Kind.library` + `environment = { MADEIRA_NTDLL_ARM64EC = "${component}/files/ntdll.dll" }` (ml1290) | `loader_ios.c` (`ios_prefix_ntdll`), `tools/wcp/make-library-wcp.sh` |
 | DXIL→Metal converter (`libmetalirconverter.dylib`) | `Kind.library` + `environment = { MADEIRA_D3D12_CONVERTER = "${component}/files/lib/libmetalirconverter.dylib" }` | `madeira_ir_unix.mm`, `tools/wcp/make-library-wcp.sh` |
 | Mesa / MoltenVK / KosmicKrisp (`gl/` folder) | `Kind.library` + `environment = { MADEIRA_GL_DIR = "${component}/files/lib" }` | `WineProcessBridge.m` (ml1219) |
 | Vulkan driver choice | `madeira.cfg` (`vulkan = …`) | `madeira.cfg` |
@@ -34,6 +36,8 @@ OpenGL backend: zink (zink bundled: 1, dir from environment)
 
 | Part | Why not |
 |---|---|
+| `ntdll`'s **unix side** (`libntdll_unix.a`: the loader, `virtual_ios.c`, the signal handlers) | Linked into the app binary as a static archive, like the rows below. A package cannot replace code that is already inside the executable. The PE half (the `ntdll.dll` mapped into a guest) is covered above; this row is about the host-side half, which is where the JIT pool, the x18 repair and the Mach exception bridge live. Making it pushable means building it as a dylib the app `dlopen`s — a real change, not an override site. |
+| `libwin32u_unix.a`, `libwineserver.a` | Same reason, same fix if it is ever wanted. |
 | `dxmt` (d3d11/d3d10core/dxgi on Metal) | Linked into the app as a static archive (`dxmt_combined.a`), not loaded by name. Replacing it is a rebuild. If this ever becomes a dylib, add a `MADEIRA_DXMT_DIR`-style override and delete this row. |
 | The Swift app itself (`Madeira.debug.dylib`) | It is the code doing the loading. `tools/deploy-app-dylib.sh` is the fast path for that, and it leaves the prefix alone. |
 | Anything in the code signature | Unchanged by design; a package never touches the signature. |

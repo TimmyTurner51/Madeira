@@ -120,6 +120,18 @@ extern unsigned long madeira_early_intruder_base, madeira_early_intruder_size;  
 extern unsigned madeira_early_intruder_tag, madeira_early_intruder_prot;
 extern unsigned long madeira_early_pool_size;
 
+/* ml1290: hand the existing JIT pool to a SECOND wine session in this app run.
+ *
+ * The pool is granted by a BRK only a debugger answers, and Madeira detaches the
+ * debugger once the pool is up, so a relaunch could not get a pool of its own.
+ * The memory is still mapped and usable; this releases the state the previous
+ * session left on top of it (head bump, mapping ledger, freelist, FEX tail carve)
+ * and restores the allocator hole. Returns 1 when the pool is ready to be used
+ * again, 0 when there is none and the caller must allocate one as before.
+ *
+ * Defined in build/ntdll-unix/virtual_ios.c. */
+int ios_jit_pool_new_session(void);
+
 /* The same two facts, as functions. A C global `var` is shared mutable state
  * under Swift 6 strict concurrency and cannot be read at all from Swift; these
  * can. Both are written once by the constructor before main and are constant
