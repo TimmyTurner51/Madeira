@@ -8619,48 +8619,64 @@ is the same subsystem refusing to translate it.
 Next probe should print the pool's free/committed state at the moment of the `#UD` and at the
 fault, rather than guessing at the band arithmetic.
 
-### SOLVED (location, not yet cause): `0x70453D8887` is the RW alias of a host JIT pointer
+### RETRACTED within the hour: `0x70453D8887` is NOT the RW alias of a host JIT pointer
 
-The faulting RIP is not a random band and not a truncated guest address. It is an **alias of a
-JIT-pool RX address**, and the identity closes numerically against the pool bounds measured in
-the *same run*:
+Proposed, then falsified. The proposal is recorded in full because it is the most
+plausible-looking dead end in this investigation and it *closes numerically*:
 
 ```
 JIT pool:  RX=0x14c000000  RW=0x7018370000  size=832MB (0x34000000)
 WriteOffset = RW - RX = 0x6ecc370000        ([DUAL_MAP_SANITY])
 
 fault               = 0x70453D8887
-fault - WriteOffset = 0x179068887     <-- inside [0x14c000000, 0x180000000) = the RX pool
-fault               = 0x7018370000 + 0x2D068887  <-- inside [0x7018370000, 0x704c370000) = the RW pool
+fault - WriteOffset = 0x179068887   <-- from this run, inside [0x14c000000, 0x180000000)
+fault               = 0x7018370000 + 0x2D068887  <-- inside [0x7018370000, 0x704c370000)
 ```
 
-Both aliases have the same pool offset (`0x2D068887`, 754 MB into an 832 MB pool -- consistent
-with the reported 789 MB high-water mark), which is exactly the definition of a dual-mapped
-alias pair. So the CPU was sent to **the writable view of executable JIT code** and faulted
-because that view is, by design, never executable.
+So: a guest RIP equal to the *writable* view of executable JIT code, which is never executable
+by design. It explains the fault kind, it uses a real shipped constant, and it even matches the
+pool high-water mark. **It is still wrong, and the falsifier is invariance.**
 
-**Two earlier readings are now retracted as numerical coincidences.** `0x70453D8887` decomposes
-equally well as `0x7000000000 + 0x453D8887` (the RW-alias *hint* plus the low dword of the image
-VA), which is why that looked meaningful, and as `0x1453D8887 + 0x6F00000000`. Both are true
-arithmetic and neither is the mechanism: the pool happens to sit just above `0x7000000000`, and
-`0x7018370000 + 0x2D068887` lands on the same integer. The mechanism is the `WriteOffset`
-translation, which is a real, named, shipped constant.
+`0x70453d8887` is the only value ever observed (75 occurrences across every archived log). The
+pool base, by contrast, moves every launch:
 
-**Why no existing probe ever caught it.** `[rip-leak]` and `[rip-tomb]` exist for exactly this
-class ("guest RIP inside a JIT-POOL mapping means a pool-translated pointer leaked into guest
-control flow") but both test only `rx <= rip < rx + size`. The observed RIP is in the **RW**
-pool, so both are silent by construction: `rip-leak=0`, `rip-tomb=0` in every archived log,
-including runs that crash at this address. `[atomic-alias]` appears only as its LIVE banner, so
-the `WriteOffset` helper is armed but its translations were never logged.
+```
+run        RW base        pool offset of the fault   fault - WriteOffset
+avmap1     0x701aa58000   0x2a980887                 0x1756d0887
+avregion1  0x701da58000   0x27980887                 0x173788887
+datafault1 0x7017658000   0x2dd80887                 0x178dd0887
+decmap     0x701ea54000   0x26984887                 0x172628887
+ferip3b    0x7018370000   0x2d068887                 0x179068887
+```
 
-**This reframes the bug, and it is in scope.** The question is no longer "why does an
-anti-tamper address arithmetic go wrong" but "who puts a **host code pointer** into guest control
-flow, and who then translates it through the *data* alias". A guest RIP should only ever be a
-PE/heap VA; a value of `0x179068887` is a host address, which is the documented `[rip-leak]`
-failure mode being reached from a path the probe cannot see.
+A genuine dual-map alias of a fixed host block would **move with the base** and keep a **fixed
+pool offset**. The observation is the exact opposite: the address is invariant and the pool
+offset drifts with the base. And "the fault lies inside the RW pool" is a tautology -- an 832 MB
+pool starting anywhere in `0x7017..0x7022` necessarily spans the constant `0x7045..`, and
+`fault - WriteOffset` landing in the RX pool is the same statement restated, since
+`WriteOffset = RW - RX` by construction. One measurement can never distinguish those, which is
+why the invariance test, not the arithmetic, is the real evidence.
 
-**Next probe (one `.wcp`, no IPA):** widen `[rip-leak]` to the RW pool -- test
-`rx + WriteOffset <= rip < rx + WriteOffset + size`, print `rip - WriteOffset`, and run
-`ios_jit_reverse_translate` on the un-offset value. That names whether the leaked pointer is a
-live block (a call-return/dispatch bug) or a tombstoned copy. It lives in
-`build/ntdll-unix/signal_arm64_ios.c`, i.e. the unix half.
+**Consequence, and it is a useful constraint:** the fault address is independent of the JIT pool
+in every parameter -- base, size, alias placement, and write offset. Whatever produces it does
+not consult the pool at all. That is consistent with the value being built from *session
+constants* (the image base and a fixed high dword), which is what the earlier
+`(0x70 << 32) | low32(image VA)` reading describes, and it argues against any pool-translation
+or pool-pressure mechanism. Pool saturation at 95% is therefore not supported as the cause by
+this evidence, even though it remains a real condition worth its own test.
+
+**Two decompositions of the constant are arithmetic coincidences, not mechanisms.**
+`0x7000000000 + 0x453D8887` (alias *hint* plus low dword of the image VA) and
+`0x1453D8887 + 0x6F00000000` both give the right integer only because the pool happens to sit
+just above the fixed `0x7000000000` hint. Neither is explanatory on its own; both survive only
+as descriptions of the same unknown.
+
+**Separate, still-valid finding about the probes** (kept, because it is true independent of the
+above): `[rip-leak]` and `[rip-tomb]` exist to catch precisely "guest RIP inside a JIT-POOL
+mapping", but both test only `rx <= rip < rx + size`. An RW-aliased RIP is therefore invisible
+to them by construction -- `rip-leak=0`, `rip-tomb=0` in every archived log. `[atomic-alias]`
+appears only as its LIVE banner, so the `WriteOffset` helper is armed but its translations were
+never logged. A widened RW-pool test now exists in `build/ntdll-unix/signal_arm64_ios.c`
+(`[rip-rwalias]` ml1317); it is expected to stay silent for *this* bug, and will only fire if a
+future RIP actually tracks the base.
+

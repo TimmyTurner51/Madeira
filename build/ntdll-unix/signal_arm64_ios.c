@@ -7255,6 +7255,49 @@ dispatch_guest_fault:
                                     (unsigned long long)(state_rip_q - rx),
                                     towner, tpe);
                             }
+                            /* ml1317: THE RW ALIAS OF A HOST CODE POINTER.
+                             *
+                             * The probes above test only the RX range, so an RW-aliased RIP is
+                             * invisible to them -- [rip-leak] and [rip-tomb] are 0 in every
+                             * archived log, including runs that crash with a RIP in the pool's
+                             * RW band. Close that blind spot: if an RIP tracks
+                             * [RW, RW+size), report its pool offset and the un-offset RX address,
+                             * which is the host pointer that actually leaked into guest control
+                             * flow, and reverse-translate it to say whether it names a live block
+                             * or a tombstoned copy.
+                             *
+                             * This is a blind spot fix, NOT the fh6 explanation. fh6's RIP
+                             * 0x70453d8887 looked like an RW alias -- from any single run the
+                             * arithmetic closes (RX=0x14c000000, RW=0x7018370000,
+                             * WriteOffset=0x6ecc370000, and 0x70453d8887-WriteOffset=0x179068887
+                             * is in the RX pool) -- but that is falsified by invariance: the RIP
+                             * is the SAME constant in all 75 observations while RW moves
+                             * (0x7017..0x7022) and the pool offset drifts with it. A real alias
+                             * moves with the base and holds its offset. So expect this to stay
+                             * silent for fh6; it names a different failure mode.
+                             * WriteOffset is RW-RX and both bases are published, so derive it
+                             * here rather than reading FEX state. */
+                            {
+                                extern void *ios_jit_rw_base_global;
+                                uint64_t rw = (uint64_t)(uintptr_t)ios_jit_rw_base_global;
+                                static int rwalias_n;
+                                if (rx && rw && rw > rx && rwalias_n < 12 &&
+                                    state_rip_q >= rw && state_rip_q < rw + ios_jit_pool_size_global)
+                                {
+                                    uint64_t pool_off = state_rip_q - rw;
+                                    uint64_t rx_addr = rx + pool_off;
+                                    void *ape = NULL;
+                                    void *owner = ios_jit_pool_copy_owner( (void *)(uintptr_t)rx_addr, &ape );
+                                    rwalias_n++;
+                                    dprintf(STDERR_FILENO,
+                                        "[rip-rwalias] ml1317 guest RIP 0x%llx IS THE RW VIEW (off 0x%llx); real host ptr 0x%llx live=%d owner=%p pe=%p\n",
+                                        (unsigned long long)state_rip_q,
+                                        (unsigned long long)pool_off,
+                                        (unsigned long long)rx_addr,
+                                        ios_jit_reverse_translate( rx_addr, &mod_base ) ? 1 : 0,
+                                        owner, ape);
+                                }
+                            }
                         }
                     }
                 }
