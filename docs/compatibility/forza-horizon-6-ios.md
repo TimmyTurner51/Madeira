@@ -8128,3 +8128,32 @@ even though the container `KEY` is now real. Either `f1` decrypts directory 4 wi
 subkey than the header, or it writes it to a different cell than the one the probe reads
 (`image+0xab88150`, copied from `obj[+0x910]`). That is now the single question, and the probe
 prints the exact cell, so one run separates "wrong cell" from "not decrypted".
+
+### The two exceptions arrive in different address spaces, and that matters
+
+`call_vectored_handlers` passes `context->Rip` to the probe, so the probe reports exactly what
+the guest sees. Comparing the two faults:
+
+| fault | `context->Rip` | space | map keys |
+|---|---|---|---|
+| `STATUS_ILLEGAL_INSTRUCTION` | `0x1453D8887` | image | image VAs — comparable |
+| `AV EXEC` | `0x70453D8887` | arena | image VAs — **not** comparable |
+
+The delta is exactly `0x6f00000000`, the arena offset for this image, so both describe the same
+instruction. But the #UD is raised while FEX *decodes* at the image address (so it carries the
+image RIP), while the execute fault is raised when FEX *jumps* into translated arena code (so
+it carries the arena RIP).
+
+That ordering says the #UD is the event to fix, not the AV: once the handler decrypted and
+resumed at the image RIP, the fall-through into an unexecutable arena page would not happen.
+The AV is the corpse of the declined #UD.
+
+It also retires a tempting theory. The handler does contain arena→image rebasing — at
+`0x1453D93A7` it subtracts `rdx` (the arena base) and adds `0x140000000` to four pointers at
+`[rcx+0x48..0x60]` — but that path rewrites a fixed four-element array, not the exception RIP,
+so "the handler forgot to rebase the fault address" is not the defect. The #UD already arrives
+rebased.
+
+So the single open question stays where it was: the map's coverage ends 13,739 bytes below the
+faulting instruction, and the container's dir4 is empty. Whatever should have registered
+`0x1453D8887` did not.
