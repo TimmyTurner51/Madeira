@@ -1114,3 +1114,23 @@ FIX (ml1402): a 1024-entry, direct-mapped page cache in front of the scan. Mappi
 Instrumentation: `[revxlate] ml1402 hot n=... caller=<img>+0xNNN maps=N` after every 4M calls (max 6 lines per process), resolved with `dladdr`, so the *driver* of the storm is named on the next device run. The address is passed in rather than taken with `__builtin_return_address(0)` inside the reporter, which would have named the reporter's own caller (`reverse_translate` itself) — the one address that is always the same.
 
 One local/device divergence to keep in mind while reading the repro: in `repro-x64-child.sh` the three remaining `peb->EcCodeBitMap=0x0` faults are on the SESSION PEB (`0x71ffff0000`), which never passes through `wine_ios_child_main` and so is not covered by the build-38 fix. On the device the session PEB does get a bitmap and those faults were gone. Do not read the local line as a regression of that fix.
+
+### Dead end: the dock cannot be reproduced off-device
+
+`dockhost.exe` (the x64 process that is the dock's launch host) was copied into the local
+prefix's `system32` and spawned as an x64 child of an aarch64 `cmd.exe`, i.e. the same
+topology the device uses:
+
+```
+0024:err:process:NtCreateUserProcess image=L"C:\\windows\\system32\\dockhost.exe"
+[main-exe] open_dll_file('.../dosdevices/c:/windows/system32/dockhost.exe') = 0x0
+```
+
+It does **not** hang the way it does on the phone. It maps, runs, and exits
+`0xC0000005` (printed as `[Wine child thread] child exited with code -1073741819`), with
+the CLI session's threads all parked in `wait_select_reply` and nothing spinning at 99%.
+So the dock needs the app-side dock-session environment (the `MADEIRA_DOCK_SESSION`
+transport, its prefix, and the WineProc plumbing in `WineProcessBridge.m`) and not merely
+a PE that can be spawned. The dock hang therefore has **no local repro**; the
+`[revxlate]` diagnostic in the shipping build is the only way to see it. Do not spend
+another local run on it.
