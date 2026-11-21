@@ -7291,3 +7291,72 @@ boundary section above: the patch is not applied and must not be applied.
 Still the honest gap in item 4: no host test asserts that a stock stack boots a non-FH6
 ARM64EC program; that needs a device run, and it is the first thing worth doing if the
 sweep is picked up again.
+
+## 2026-11-21 00:20 — CORRECTION to the boundary note above, and the DroidDeck gap
+
+The owner pointed at the reference: `fh6-wine-fex` (DroidDeck) boots FH6 **without** patching
+the game or bypassing the anti-tamper, and `fh6/0002`'s own comment anticipates
+"function-entry decrypt". Reading that repo back contradicts the conclusion I wrote an hour
+ago, and the contradiction is in this repository's own measurements:
+
+- `GameConfigs/f19a86ea48b779e2.cfg` records the **11:04** session as *"no `env.FEX_*` at
+  all -- zero c0000 faults, 99 s, 24 threads, protection decrypted its prologues"*.
+- The **11:37** session, with the Denuvo baseline applied, gave *"#UD at
+  forzahorizon6.exe+0x537099C is back and [ud-decrypt] reports BYTES UNCHANGED"*.
+
+If hiding the hypervisor leaves were what made decryption work, 11:04 (leaves visible) would
+have failed and 11:37 (leaves hidden) would have passed. They did the opposite. So
+`359f4d8`'s *stated* mechanism is **not supported by the timestamps**, and my
+"the verdict is about emulation detection" claim is **not established**. What the two
+sessions actually separate is the preset *as a whole*, and the loudest member of that preset
+is the SMC regime: `FEX_SMCCHECKS=full`.
+
+The boundary itself still stands on its own terms — I am not enabling
+`FEX_HIDEHYPERVISORBIT`, since its only purpose is to hide emulation. But the reason to stop
+is "a switch we did not port", not "the protection has judged us". Correcting this because a
+wrong decision record is worse than none.
+
+### What the reference does that this port does not
+
+DroidDeck's documented requirement (`README.md`, "What you need" / step 4) is a **Denuvo
+preset** plus 22 per-game variables. The preset writes
+`FEX_SMCCHECKS=full`, `FEX_HIDEHYPERVISORBIT=1`, `FEX_MULTIBLOCK=1`,
+`FEX_X87REDUCEDPRECISION=1`; the variable list also sets `FEX_SMCCHECKS=full`,
+`FEX_POOL_CLONE=1`, `FEX_FH6_FASTUD=1`, `FEX_DYNAMICL1CACHE=0`, and the TSO quartet. Our
+live FEX component carries five keys, none of them a `FEX_*` one.
+
+The FEX series in `fh6-wine-fex/fex/` is four patches. Checked against
+`Madeira/FEX` for the symbols each introduces:
+
+| Patch | Subject | In this fork |
+|---|---|---|
+| `0001-per-block-invalidation` | per-block invalidation under `SMCChecks=full`; stop write-trapping RWX pages full SMC already covers; recover executable VMAs a protect-split dropped | **ported**, with iOS adaptations (`[iOS-xrem] SUPPRESSED SMC keep`, `InvalidateGuestBlock`) |
+| `0002-block-level-smc-validation` | one CRC per 255-byte chunk at block entry; skip per-instruction validation for non-writable code | **missing** (`FEX_SMC_BLOCK`, `ContainsWritableCode`) |
+| `0003-l1-recommit-on-grow` | recommit the grown L1 range (`VirtualDontNeed(..., true)`) | **missing** (Windows-decommit specific; may not apply on iOS) |
+| `0004-jit-stability-and-smc-batching` | live-buffer registry, chained code-buffer growth, batched SMC erases, `FEX_POOL_CLONE`/`FEX_FH6_FASTUD` | **missing** |
+
+So the owner's framing is exactly right: `0001` was taken and the other three were not.
+
+### Why I did not land `0002` tonight
+
+`0002` compares a host-computed CRC against a value the *generated ARM64 code* recomputes at
+block entry. That runtime recompute is emitted as ARM `crc32*` instructions, i.e. **CRC-32C
+(Castagnoli)**, but the patch calls `FEXCore::Utils::crc32`, a helper that does not exist in
+this fork — it arrives with `0004` (`+#include "Utils/crc32.h"`). Two consequences:
+
+1. `0002` cannot be dropped in alone; it needs the hashing helper from `0004` first.
+2. The algorithm must be CRC-32C exactly, not zlib's CRC-32. A mismatch does not fail loudly
+   — it makes every block from writable code look self-modified, so the block is thrown away
+   on every entry and the guest recompiles forever. That is a plausible way to turn one bug
+   into a much worse one.
+
+Landing that without a device run would be unverifiable today, and the whole point of `0002`
+is a hot path where a wrong answer is silent. So the port is staged as the next piece of
+work rather than guessed at: add a CRC-32C helper, then `0002`, then test with
+`FEX_SMC_BLOCK=0` as the instant revert.
+
+Also note the experiment I ran and then **reverted**: I pushed `env.FEX_SMCCHECKS = full` to
+the per-game profile to isolate SMC from hypervisor hiding, but the launch surface was sitting
+on its "Madeira Dock exited before a game window appeared" card with no reachable control, so
+there was no way to run it. The profile is back to its recorded baseline (verified: zero
+`env.FEX_SMCCHECKS` lines) rather than left in an untested state.
