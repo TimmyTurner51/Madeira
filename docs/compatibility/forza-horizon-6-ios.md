@@ -8427,3 +8427,49 @@ the faulting host instruction word at `pc`, and the 32 bytes of guest memory at 
 `x6`/`x7` were loaded from when it is identifiable. If the load is a 64-bit `LDR`, the slot is
 corrupt and the writer is the guest; if the load is a 32-bit `LDR Wt` sign/zero-extended into the
 64-bit register, the truncation is in the code we translated, and the width is the bug.
+
+### MEASURED: the VEH resumes in the arena, and the decrypted stub is what jumps
+
+`ml1312` prints the context after the vectored handler returns, which settles in one line a
+question the earlier notes had answered by inference:
+
+```
+[veh-chain] ml1312 handler 00000001453CD858 -> -1 (CONTINUE_EXECUTION: decrypted, resuming)
+            Rip=000000706B2D0020 Rsp=000000706944EAC8
+```
+
+The handler does **not** resume at `0x1453D8887`. It returns `CONTINUE_EXECUTION` for
+`Rip=0x706B2D0020` -- an address in the game's own arena, 0x20 into the page the protector had
+just decrypted. The earlier note that "the handler decrypted and resumed at the image RIP" is
+withdrawn; the image address never comes back.
+
+The events then run in this order, all inside ~5 log lines:
+
+1. `[set-ctx] req pc=0x706b2d0020 ... is_ec(frame.pc)=0 ec_cur=1` -- the resume point is judged
+   **not** EC code, so it takes the EC->x64 bounce.
+2. `[ec-bounce] ml944 requested pc=0x706b2d0020 ... handoff ctx=... pc=0x706b2d0020`. The
+   bounce **preserves** the pc. It is not the corruptor.
+3. `[guest-rwx] #2 0x706b2d0000+0x4000 prot=r-x -- anonymous guest memory, EXEC is FEX
+   bookkeeping; applying r-- instead`.
+4. `[iOS-noexec] BlockEntry=0x70453D8887` and the AV.
+
+So the pc handed to the guest is correct, the page it names is the freshly decrypted page, and
+the *first thing that page does* is transfer control to `0x70453D8887`. The decrypted stub is
+executing, and what it executes leads into the reserved band. That is the signature of
+**partially decrypted code**: the stub's bytes are not what the protector wrote.
+
+The companion evidence points the same way and is already in the log on every run:
+
+- The arena is first granted `prot=rwx` and we downgrade it: `[guest-rwx] #1
+  0x706b2d0000+0x100c000 prot=rwx ... applying rw- instead`, with
+  `Add SMC interval: 706B2D0000 - 706C2DC000`.
+- The narrow exec grant is downgraded again (`r-x` -> `r--`) at the moment of resume.
+- `Failed to mprotect last page of code buffer.` fires repeatedly in this session, i.e. the
+  protection layer that SMC write-tracking depends on is already failing on these mappings.
+
+A page that is write-tracked for SMC (16 MB+ interval), downgraded away from the protection the
+guest asked for, and reported as failing `mprotect` is exactly where a decryptor's stores can be
+lost or observed out of order. The next probe is to read the bytes: dump the first 64 bytes of
+`0x706B2D0020` when the exec grant arrives and again at the jump. If that page does not begin
+with a well-formed branch sequence, the decryption did not land and the fix is in the
+`[guest-rwx]` downgrade / SMC write-protect interaction, not in the protector.
