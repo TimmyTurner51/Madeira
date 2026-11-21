@@ -8239,6 +8239,41 @@ Both are fixed here:
 
 It ships as the FEX component, so this is a `.wcp` push with no app rebuild — which is the point.
 
+### The reference package's environment list cannot be copied
+
+The DroidDeck package documents 26 environment variables the game needs. Diffed against our FH6
+profile: we set 17, and it sets 10 we lack. That looks like an obvious next experiment, and it is
+almost entirely a dead end — checked against our FEX source, of those 10 **only `FEX_SILENTLOG`
+exists**:
+
+```
+rwx: FEX_POOL_CLONE, FEX_DISKCACHEMAXFILESIZE, FEX_SKIP_SRA_FLUSH,
+     FEX_FH6_FASTUD, FEX_FH6_STATS, FEX_FH6_UDINPROC   -> absent from our FEX entirely
+```
+
+They are options of the reference's own patched FEX (`fh6-dev`), not of upstream FEX, so setting
+them here is a no-op that would read as a test and prove nothing. `PROTON_NO_FSYNC`, `WINEDEBUG` and
+`TU_DEBUG` are real but are sync/logging knobs, and `FEX_POOL_CLONE` in particular — the one its
+README credits with "holds back the recompile storm during load" — does not exist for us to set.
+
+The reference's other three FEX patches are also not boot fixes: 0001 (per-block invalidation), 0002
+(block-level SMC validation) and 0004 (JIT stability/latency) are frame-rate and world-loading work,
+and its README says boot was verified on **stock** DroidDeck-Proton with only the `.wcp`. So the
+ported-and-failed 0003 remains the only reference patch that addressed a load-time fault.
+
+### Not an overcommit-range fault either
+
+FEX has an overcommit tracker that auto-commits an access violation landing inside a reserved range
+it marked (`OvercommitTracker::HandleAccessViolation`, `MarkOvercommitRange` from `LookupCache`). Our
+log already settles this: `[iOS-xquery] MISS tracker=0x1775ca108 addr=0x70453d8887`. The tracker
+explicitly has no interval covering the fault, so the fault never reached the auto-commit path and
+this is not an overcommit range FEX is failing to commit.
+
+Worth noting while reading that tracker: on Wine it commits the whole allocation up to the fault with
+`PAGE_READWRITE`. Were an **execute** fault ever routed through it, the commit would leave the page
+writable and still non-executable, so the retry would fault again. It is not what happened here, but
+it is the shape of a latent trap.
+
 ### What the dir4 probe actually found
 
 The offset pass settles the layout. Each cell is a 0x200 slot whose struct begins at `+0x150`:
