@@ -7360,3 +7360,56 @@ the per-game profile to isolate SMC from hypervisor hiding, but the launch surfa
 on its "Madeira Dock exited before a game window appeared" card with no reachable control, so
 there was no way to run it. The profile is back to its recorded baseline (verified: zero
 `env.FEX_SMCCHECKS` lines) rather than left in an untested state.
+
+### 2026-11-21 00:55 — the WCP loop for FEX, and the missing half of `0002` is a perf fix, not a boot fix
+
+Two things were settled by reading the code rather than the phone.
+
+**How `xtajit64.dll` is actually found.** `wine/dlls/ntdll/loader.c:5409` builds
+`WCHAR module[64] = L"C:\\windows\\system32\\xtajit64.dll"` and loads by that *Windows* path,
+so the file that runs is whatever the prefix's `drive_c/windows/system32/xtajit64.dll` link
+resolves to -- and `madeira_apply_wcp_components` re-points that link at
+`Documents/Components/<id>/files/...` after the bundle symlink pass has run. So a FEX `.wcp`
+push does reach the loader, and the app does not have to be rebuilt to change the emulator.
+The `push-fex-to-device.sh` comment about the bundle shadowing was true of the state before
+that ordering existed; its extra bundle writes are now belt-and-braces.
+
+One hole remained: `WINEDLLPATH` named the bundle alone, so any name Wine resolves through
+the DLL search (rather than the explicit `C:\windows\system32` path above) still went to the
+signed bundle copy. `WineProcessBridge.m` now sets
+`WINEDLLPATH=<prefix>/drive_c/windows/system32:<bundle>`: every componentized name is
+authoritative, the bundle stays the fallback, and the loop is one package push. Pinned by
+`tests/host/check-wcp-dll-precedence.py`, which fails on the old source (4 checks) and passes
+on the new one, so it is not vacuous.
+
+**Ported `0002`'s cheap half.** `FEX_SMC_WRITABLE_ONLY=1` makes `DecodedBlockInformation`
+carry `ContainsWritableCode` (set in `Decoder::CheckRangeExecutable`) and skips the
+per-instruction SMC check for blocks whose bytes were never writable -- they can only change
+through a protect/remap the frontend already invalidates. Off by default, so the default path
+is byte-for-byte what it was.
+
+The other half -- one CRC per 255-byte chunk at block entry, the part that actually buys the
+speed-up -- cannot be ported as written. This fork's `IROp_ValidateCode` holds 16 raw bytes
+(`std::array<uint8_t,16> CodeOriginal` in `IRDefines.inc`), so a 255-byte chunk has nowhere to
+live, and the reference's version compares a CRC32 the JIT recomputes with ARM `crc32*`
+instructions. `FEXCore::Utils::crc32` did not exist here at all; I added
+`FEXCore/Source/Utils/crc32.h` implementing **CRC-32C** (the variant those instructions
+compute) and proved it against three standard vectors (0xE3069283 for "123456789",
+0x00000000 for empty, 0x48674BC7 for four zero bytes) before anything else uses it. The
+remaining step is to give the op a CRC field and regenerate `IRDefines.inc`.
+
+Important: that half is a *performance* fix. It does not change which bytes are trusted or
+whether a changed block is detected -- DroidDeck already gets in-world and runs at 44-48 fps
+with it, and the frames-per-second numbers in `fh6-fex/0004` are what it was for. It is not a
+prerequisite for booting. So it is not worth putting a hot path at risk for it tonight while
+the decisive boot question is still open.
+
+**The decisive question, staged and waiting on the phone.** `tools/wcp/fh6-fex-env-smc.json`
+sets `FEX_SMCCHECKS=full` and `FEX_SMC_WRITABLE_ONLY=1` and deliberately **not**
+`FEX_HIDEHYPERVISORBIT`, and build `2edb3d79` is pushed as component version 55 with that
+environment (verified by reading `state.json` back off the device). If decryption returns
+under those two keys alone, the mechanism is SMC fidelity and the DroidDeck path is
+reproduced legitimately; if it does not, the discriminator is something else in the 22-variable
+list and this is still not an emulator-detection verdict. The run is blocked only because
+`usbmux` dropped the phone (AFC unavailable) while the screen channel kept working, so the log
+could not be read.

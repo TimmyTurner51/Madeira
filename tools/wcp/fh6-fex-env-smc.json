@@ -1,0 +1,12 @@
+{
+  "description": "EXPERIMENT 2026-11-21: does the reference's SMC regime alone restore decryption? FEX_SMCCHECKS=full is what DroidDeck's Denuvo preset sets and what fh6-fex/0001 was written for; this port has never run it as an isolated variable. FEX_SMC_WRITABLE_ONLY=1 enables Madeira's half of fh6-fex/0002 (skip per-instruction validation for provably non-writable code). Deliberately contains NO FEX_HIDEHYPERVISORBIT: if decryption returns with only these two, the mechanism is SMC fidelity, not emulator detection. Base it on fh6-fex-env.json so the VKD3D and Proton variables are unchanged.",
+  "environment": {
+    "PROTON_NO_NTSYNC": "1",
+    "PROTON_NO_ESYNC": "1",
+    "WINE_FAST_YIELD": "1",
+    "VKD3D_FEATURE_LEVEL": "12_2",
+    "VKD3D_SHADER_MODEL": "6_9",
+    "FEX_SMCCHECKS": "full",
+    "FEX_SMC_WRITABLE_ONLY": "1"
+  }
+}
