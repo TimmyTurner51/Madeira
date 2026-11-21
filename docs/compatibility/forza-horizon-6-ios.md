@@ -8996,3 +8996,52 @@ is **not applied** — `Function_4000_0000h` still returns `eax=0x40000001` and 
 `tools/wcp/fh6-fex-env.json`'s description still asserts the 11:04 conclusion that this same
 document retracts at "⛔ RETRACTED (2026-11-15 11:53)"; the description was corrected to point
 at the retraction so no future session treats a process that never ran as a fix.
+
+## 2026-11-21 — the 28k arena hunt is three phases, and two of them are our own ranges
+
+The "28,416 rejected hinted VirtualAllocs" is usually read as one thing (Mach refusing
+because the address space is full). Reading one run's log in order shows three distinct
+phases with different refusers, and the first two are mechanisms this port owns:
+
+**Phase 1 — `err=3` inside our own Mach reservations.** The first probe is
+`hint=0xffeeffeeffeeffee` and returns `0xC000000D` (`STATUS_INVALID_PARAMETER`), not
+`NO_SPACE` — that is the no-hint sentinel, and it should be read as "no hint given", not as a
+failure. Every probe after it walks `0x14c3c3000, 0x15c3c4000, 0x16c3c5000 …`, i.e. **stride
+`0x10001000` (256 MB + 64 KB)**, requesting a constant `0x1001000` (16 MB + 64 KB),
+`type=0x3000`, `protect=0x40`. All 507 sampled are `KERN_NO_SPACE`, never
+`STATUS_CONFLICTING_ADDRESSES`. `NO_SPACE` at a fixed address means the *host* page range is
+already mapped and our view tree was not consulted — so something we reserved with a direct
+`mach_vm_map` covers the whole sweep.
+
+**Phase 2 — our own view tree refuses, with a growing size.** The moment phase 1 ends, the
+next attempts are refused by Madeira itself and say so:
+
+```
+[alloc-fail] #28416 status=c0000018 hint=0x70512c1000 ... STAGE=fixed-map err=3
+[fixed-map] refuse#1 view base=0x70522c0000 size=0x1003000 -> STATUS_CONFLICTING_ADDRESSES
+[fixed-map] refuse#2 view base=0x70532c0000 size=0x1004000 -> ...
+[fixed-map] refuse#24 view base=0x70692d0000 size=0x100a000 -> ...
+```
+
+Base advances `+0x1000000` and the request **size grows `+0x1000` per step** — that is not a
+hunt for a fixed hole, it is a sweep with an increasing requirement. Here the refuser is
+unambiguously ours (`refuse#… view`), not Mach.
+
+**Phase 3 — success past our last range.** `0x70712e0000+0x1002000`, then
+`[guest-rwx] … applying rw- instead`, an SMC interval, `[veh-add] enter #1
+func=00000001453CD858 … via=EC`, and immediately the ciphertext `#UD`.
+
+Consequence for the standing "leading suspect": the sweep is *not* evidence that Mach finds
+the address space full. In phases 1 and 2 the space it wants is held by **our** reservations
+(a direct Mach reservation first, then the view tree), and the allocator is behaving
+correctly for a space that really is occupied. On Windows those hints would be free, so the
+sweep is still the most Windows-unlike input — but the cause now has an owner and a location
+rather than being an unexplained count. Whether it matters at all is a separate question
+that one probe answers: the protector registers its VEH only *after* phase 3, so the sweep
+completes before anything is decided, and the `#UD` follows within a few lines.
+
+Also from this run: `[veh-add] enter #1 first=1` means the handler we intercept is the
+**first** VEH the process registers, and it is registered on the far side of the sweep with
+nothing between it and the fatal call. That ordering is what makes the "protection never
+installed anything" reading impossible and the "decrypt-map global is null when the #UD
+arrives" reading (`0x1453D9DF3` → `.data 0xAB885B8`) the live one.
