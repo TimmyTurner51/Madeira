@@ -16,6 +16,32 @@ shopt -s nullglob
 patches=("$R"/build/fex-patches/*.patch)
 # Nothing to do without patches (and bash 3.2 under set -u rejects "${patches[@]}" when empty).
 [ ${#patches[@]} -gt 0 ] || exit 0
+
+# True when the patch's own target files already contain everything it
+# introduces: identifiers of 12+ characters on added lines that no removed line
+# uses -- long enough to be specific to the change, so a random match cannot
+# fake one. Measured on 0002-arm64ec-x64-debug-registers: 22 of 22 present in
+# the hand-ported tree.
+patch_superseded() {
+    local p="$1" id target missing=0 any=0
+    local added removed targets
+    added=$(grep '^+' "$p" | grep -v '^+++' | sed 's/^+//' \
+            | grep -oE '[A-Za-z_][A-Za-z0-9_]{11,}' | sort -u)
+    removed=$(grep '^-' "$p" | grep -v '^---' | sed 's/^-//' \
+              | grep -oE '[A-Za-z_][A-Za-z0-9_]{11,}' | sort -u)
+    targets=$(grep '^+++ ' "$p" | sed 's|^+++ b/||')
+    [ -n "$added" ] && [ -n "$targets" ] || return 1
+    for id in $added; do
+        printf '%s\n' "$removed" | grep -qxF "$id" && continue
+        any=1
+        local found=0
+        for target in $targets; do
+            if [ -f "$F/$target" ] && grep -qF "$id" "$F/$target"; then found=1; break; fi
+        done
+        [ "$found" = 1 ] || { missing=1; break; }
+    done
+    [ "$any" = 1 ] && [ "$missing" = 0 ]
+}
 if [ "${1:-}" = --revert ]; then
     for ((i = ${#patches[@]} - 1; i >= 0; i--)); do
         p="${patches[$i]}"
@@ -32,6 +58,15 @@ for p in "${patches[@]}"; do
     elif git -C "$F" apply --check "$p" 2>/dev/null; then
         git -C "$F" apply "$p"
         echo "fex-patches: applied $(basename "$p")"
+    elif patch_superseded "$p"; then
+        # The working tree can supersede a patch: madeira's own FEX work lives
+        # in the checkout (the fh6-fex wcp source) and has hand-ported, extended
+        # versions of some patches in it, which makes the patch file unappliable
+        # while containing everything the patch introduces. When every long
+        # identifier the patch adds is already in the patch's own target files,
+        # skipping changes nothing. Anything else stays fatal: a patch that does
+        # not apply and is not present would silently drop a change.
+        echo "fex-patches: $(basename "$p") already present (the working tree supersedes it)"
     else
         echo "fex-patches: $(basename "$p") does not apply on FEX $(git -C "$F" rev-parse --short HEAD)" >&2
         exit 1
