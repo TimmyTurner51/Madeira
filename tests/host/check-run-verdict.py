@@ -263,26 +263,40 @@ check("switch on but nothing adopted -> FAIL, not a silent pass",
 # evidence when the run could still load its images AND stayed inside its bound.
 bounded = POOL + NOCOPY1 + [
     pool_slot(7798784, 0, 7778917, 6959745, 819172, 1354088, arenas=601),
-    "[pool-retain] enabled=1 adopted=741000 arenas=16 budget=16",
+    "[pool-retain] enabled=1 adopted=741000 arenas=872 live=16 budget=16",
 ]
 r = run(bounded)
 check("a bounded run inside its budget -> PASS",
       section(r.stdout, "retention A/B") == "PASS", r.stdout[-700:])
 check("and it reports the bound it stayed inside",
-      "arenas <= budget" in r.stdout, r.stdout[-700:])
+      "LIVE <= budget" in r.stdout, r.stdout[-700:])
 
 over = POOL + NOCOPY1 + [
     pool_slot(7798784, 0, 7778917, 6959745, 819172, 1354088, arenas=601),
-    "[pool-retain] enabled=1 adopted=741000 arenas=41 budget=16",
+    "[pool-retain] enabled=1 adopted=741000 arenas=872 live=41 budget=16",
 ]
 r = run(over)
-check("retained arenas past the budget -> FAIL, not a pass",
+check("LIVE retained arenas past the budget -> FAIL, not a pass",
       section(r.stdout, "retention A/B") == "FAIL" and "budget" in r.stdout,
       r.stdout[-700:])
 
+# 9.73: arenas= is a session SUM (fetch_add, never subtracted), so it exceeds the
+# budget on every healthy run once more than budget-many arenas have been adopted
+# across the session. Scoring that as FAIL was a false alarm on a real device run
+# (872 vs 16 with 0 EXHAUSTED and 9731 presents). A log without live= cannot
+# answer the bound question at all, so it must say UNKNOWN.
+pregauge = POOL + NOCOPY1 + [
+    pool_slot(7798784, 0, 7778917, 6959745, 819172, 1354088, arenas=601),
+    "[pool-retain] enabled=1 adopted=313997 arenas=872 budget=16",
+]
+r = run(pregauge)
+check("pre-gauge log with a cumulative arenas= -> UNKNOWN, not a false FAIL",
+      section(r.stdout, "retention A/B") == "UNKNOWN" and
+      "cumulative" in r.stdout, r.stdout[-700:])
+
 starved = POOL + NOCOPY1 + [
     pool_slot(7798784, 0, 7778917, 6959745, 819172, 1354088, arenas=601),
-    "[pool-retain] enabled=1 adopted=531369 arenas=56 budget=64",
+    "[pool-retain] enabled=1 adopted=531369 arenas=872 live=56 budget=64",
     "[jit-pool] EXHAUSTED (image 0x71db660000+0xe0000): want=0xe4000 "
     "bump=0x1bd7c000/0x20e54000 tail_resv=0x5000000 freelist=0 — FAILING the load",
 ]

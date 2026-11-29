@@ -5593,3 +5593,284 @@ real_compiles` below the same run at `FEX_POOL_RETAIN=0`. If `A` exceeds `B`, th
 is not being enforced. If the pool exhausts anyway, 64 MB is still too much for this
 image set and the budget must come down — the setting exists so that is a config change,
 not a rebuild.
+
+### 9.70 The 122 ms "D3D12 worker bottleneck" is not the bottleneck: 113 of 114 hitch frames are guest CPU, and the count matches FEX compiling (2026-11-29, measured on device)
+
+This is the first run with every instrument live at once — `Madeira-D3D12-v7` (ml1439
+GPU split + ml1440 window draws), `ml1438`, replay-split, `NOCOPY=1`, retention off —
+and it settles the frame-time question that §9.38, §9.53 and the task list have
+circled for days.
+
+**The session.** 47 ml1108 windows, **median 52.9 fps** (min 6.9, max 60.1), 9,714
+presented frames, 0 `[jit-pool] EXHAUSTED`. The median is roughly double the ~23 fps
+§9.44 recorded, and that difference is §9.67's `NOCOPY=1` doing its job: the same
+content, booted instead of starving.
+
+**The D3D12 layer is 2.3 ms of a 52.9 fps frame.** Median over 47 windows:
+
+| component | ms/frame |
+|---|---|
+| encode + open/end | 0.6 |
+| replay | 0.7 |
+| list Reset waits | 1.0 |
+| **total layer** | **2.3** |
+
+`corr` nothing here needs to be retired: 2.3 ms cannot explain a 19 ms frame, and the
+per-command spread confirms it from the other side — ml1436's spike profile shows
+`draw max 1 us` and `barrier max 1 us` with 1.2–1.8 % of commands over 50 us. There are
+no pathological commands to batch away. **The layer is not the FPS lever, and this is
+now measured rather than argued** (§9.53 retired the same target from an unrepresentative
+log; this run is the representative one).
+
+**Hitch attribution, which is what the objective actually wanted.** Splitting all 114
+hitch frames (> 40 ms) by which term dominates:
+
+```
+GPU-dominated (gpu >= 50% of frame):   1
+OTHER-dominated (other >= 50%):      113
+neither:                               0
+other-dominated frames: 53.5 s of frame time, 52.7 s unaccounted guest CPU
+```
+
+`other` is not a mystery term — it is exactly `frame - gpu - wait - pso - tex - heap -
+ecl`, i.e. time the frame spent touching no D3D12 site and not waiting on the GPU. A
+3,857.9 ms frame reads `gpu 5.4`, `cpu-wait 0.1`, `pso 0.0`, `tex 2.2`, `heap 0.0`,
+`ecl 0.0`: **3,850 ms of the frame is guest code running.** 98.5 % of all hitch time is
+in that bucket. There is no D3D12 worker stall to find — the worker is idle because the
+render thread is still inside the game.
+
+**What the guest was doing.** The same run's compile census:
+
+```
+[CB_SUMMARY] total=25,083,906 real_compiles=851,410 cache_hits=24,232,496 hit_rate=96%
+```
+
+851,410 JIT compiles against 25.08 M compile-path lookups. Divided into the 52.7 s of
+unaccounted guest CPU that is **~62 µs per compile** — the right order of magnitude for
+a FEX translation, and it closes the loop with §9.60's per-window measurement
+(`corr(fps, compiles | draws held) = -0.86`, recomputed on this log: `corr(fps, draws) =
+-0.35`, `corr(fps, compiles) = -0.81`, `corr(draws, compiles) = +0.53`, so draws is the
+confounded one, not compiles).
+
+So the frame-time chain is: guest code issues a miss in the compile path → FEX compiles
+→ the render thread is not in `present()`, so the frame takes as long as the compile
+plus the game's own work → `other` absorbs it → the window's fps drops. The one
+GPU-dominated frame is a different bug and is genuinely GPU-bound: 4,103.3 ms with
+4,095.9 ms of GPU, a single command buffer holding 24 lists / 2,663 commands (ml1439's
+split, working as designed).
+
+**This redirects the objective.** Frame time is set by how much code FEX has to
+translate, which is what `0002` (bounded in §9.69) exists to reduce. The D3D12-side
+targets — replay splitting, draw batching, Reset depth — would have optimised 2.3 ms
+and changed nothing; they stay retired. The remaining FPS work is entirely on the FEX
+side, and it now has a numeric goal: cut the 851k compiles and the 52.7 s should fall
+roughly in proportion until some other term takes over.
+
+**Two instrument defects worth fixing later, neither affecting the above.**
+
+1. `hottest_rip≈0x14541c426 repeats~18446744073684692648` — that is `2^64 - 390`. The
+   repeat counter is being read as an unsigned delta of a counter that moved backwards,
+   so the field is garbage. The RIP itself is plausible and the other fields are sane.
+2. ml1436's per-frame spike line omits the `state` bucket in some frames and includes it
+   in others (`state max 0 us 6 of 150815` appears in the third sample only). It is a
+   top-N ranking, so a bucket that never spikes should still be zero rather than absent;
+   absent reads like "not measured".
+
+### 9.71 The dull, non-shiny car paint in the garage is `tex-drop-mip = 2`, not a hitch, not anticheat, and not bad FP math (2026-11-29, evidence from log; on-device A/B pending)
+
+**Reported.** The car in the garage has no shine and its colours read flat. The
+question was whether this was a hitch, an anti-cheat response, or wrong values
+reaching the shaders.
+
+**What the log rules out, with numbers.**
+
+* *Not a hitch.* The symptom is static, and this run's frame-time census is the
+  §9.70 one: median 52.9 fps with GPU done in 8.9-9.6 ms. A hitch would make the
+  garage stutter, not change how the paint reflects.
+* *Not anti-cheat.* Client-side rendering cannot be degraded by a server, and the
+  garage is an offline scene. There is no mechanism here to punish.
+* *Not wrong values or a bad instruction.* `0` occurrences of `nan`,
+  `denormal` or `precision fault` in the log (the 67 grep hits are the word
+  `nanosleep` in thread samples). The FP probe passes its blessed case
+  (`execute-after-write -> 42 (want 42)`), and the texture path reports
+  `0 fallbacks` in both `ml1072 texture heaps` and
+  `ml1049 command buffers ... visibility fallbacks 0`. No format is being
+  silently substituted, so the shader inputs are the ones the game asked for.
+
+**What it is.** `madeira.cfg` sets `tex-drop-mip = 2` with
+`tex-drop-mip-min = 128`, and that knob is not cosmetic:
+
+```
+[madeira-d3d12] tex-drop-mip: 1795 sampled textures dropped top mip(s), ~361 MB saved
+```
+
+1,795 sampled textures are rebuilt without their top two mip levels, and their
+SRVs have `MostDetailedMip` shifted by 2 so the shader samples what used to be
+mip 2. That is **one quarter of the linear resolution on every sampled 2D
+texture at or above 128 px** (`madeira_d3d12.c:15822`). The filter deliberately
+covers all sampled 2D textures with no format exemption, which means it hits
+exactly the maps that make paint look like paint:
+
+* the packed metallic/roughness maps. Downsampling these averages roughness and
+  metallic toward their mean, and a material whose roughness has been flattened
+  toward a constant responds to light like matte plastic rather than like paint;
+* the car's detail and flake maps, which are high-frequency by definition. Metal
+  flake at a quarter resolution is not "slightly softer", it is gone.
+
+So the paint reads flat because its *lighting inputs* have been blurred, not
+because a frame was late or a value was wrong. Cubemaps are not affected (the
+drop is gated on `DIMENSION_TEXTURE2D`), so reflection is not removed, just
+degraded wherever it is driven by a 2D map.
+
+**Why it can be fixed now.** §9.16 measured the garage's mip floor at **+536 MB
+per restored mip** and concluded the cost was unaffordable at the time; §9.22
+noted that the recovered headroom made `tex-drop-mip = 1` and possibly `0`
+affordable, and queued garage visual verification — which this report is the
+first evidence for. §9.67's `NOCOPY=1` is what changed the budget, since images
+now map instead of copying into the 768 MB pool.
+
+**The ladder, cheapest first.** `2 -> 1` restores half the lost resolution for
+about +536 MB and is the first step; `1 -> 0` restores the rest and costs
+roughly double that, which may meet the 6144 MB jetsam ceiling. This is a
+`madeira.cfg` change, not a rebuild, so both steps are one edit apart.
+
+**Not yet verified.** Nothing above proves the paint looks right at `1` or `0`;
+it proves the current setting is the only unexplained visual deficit in the log
+and quantifies what it removes. The A/B is a garage observation at
+`tex-drop-mip = 1` versus `2`, with presents and jetsam watched so a visual gain
+is not bought with a boot failure. Recorded as a hypothesis until that run
+exists.
+
+### 9.72 Why "Xbox Live verified" was never established: the instrument was in the wrong module (2026-11-29)
+
+`ml1438` prints one line per completed HTTP response and was installed for the
+§9.70 run specifically to settle the online question. It was **live and it
+printed zero lines** for a 9,714-frame session. That is not a broken instrument,
+and this entry corrects the read that would have followed from it ("no HTTP
+happened").
+
+**The instrument was provably live.** The packaged `winhttp.dll` has
+`SizeOfImage = 0xb0000`, and the run's image table contains exactly
+`image 0x71eb670000+0xb0000 (winhttp.dll)` — the patched module loaded, at the
+right size, and never produced a line.
+
+**The module was wrong.** Wine's `wininet` is a separate HTTP implementation
+(`dlls/wininet/http.c` has its own `read_line`, status-line parse and
+chunked/gzip stream handling). It does not call into `winhttp`
+(`dlls/winhttp/request.c`) at all. FH6 loads `wininet.dll` — the log shows it
+mapped several times — while resolving
+`gameservices.fh6.forzamotorsport.net`, `achievements.xboxlive.com`,
+`userpresence.xboxlive.com` and the Steam hosts through `[dns]`. So the traffic
+exists and the thing watching for it was looking at a module the title does not
+use for this. A `winhttp`-only instrument cannot answer the question for any
+WinINet title, which is most of them.
+
+**The second instrument (`ml1443`).** `HTTP_GetResponseHeaders()` is wininet's
+choke point — every response for every handle passes through it — so the line is
+printed there, after the `do { } while (codeHundred)` loop so an interim
+`100 Continue` is never reported as the answer:
+
+```
+[http-inet] #<n> <verb> https://<host><path> -> <status>
+```
+
+Host comes from `request->session->hostName`, verb from `request->verb`, path
+from `request->path`, status from the parsed numeric `request->status_code`.
+Query strings are stripped before printing so OAuth/XSTS material cannot reach
+the log, the converted buffers are force-terminated, and the counter is
+interlocked because the header parse can run on more than one thread.
+
+**Pinned by `tests/host/check-wininet-summary.py`** — 13 invariants validated
+against the applied source and 4 more against the patch when the tree has not
+applied it (17 total, both modes verified). It encodes the failure modes that
+matter here rather than "the string exists": the print must sit in
+`HTTP_GetResponseHeaders`, must come *after* the 100-Continue loop, must strip
+the query *before* printing, must keep `HTTP_ProcessHeader(Status)` after it, and
+must use `[http-inet]` rather than winhttp's `[http]` tag so a log says which
+module spoke. Two mutants die on named checks: deleting the query strip fails
+"query string is stripped before printing", and printing a constant instead of
+`request->status_code` fails "status is the parsed numeric status_code".
+
+**Status: instrumentation, not verification.** Nothing here shows a service
+answered. It removes the reason the question could not be asked before. The
+verdict comes from the next run's `[http-inet]` lines: a `2xx` against
+`gameservices.fh6.forzamotorsport.net` or `achievements.xboxlive.com` is a
+completed exchange; the absence of any line, now that both HTTP stacks are
+instrumented, is itself the answer.
+
+### 9.73 The bounded-retention run booted fine — and proved my own telemetry was the thing that was wrong (2026-11-29, measured on device)
+
+The bounded budget (§9.69) was built to fix §9.68, where unbounded retention
+starved the image loader. Arm B with `FEX_POOL_RETAIN=1`,
+`FEX_POOL_RETAIN_ARENAS=16`, on `NOCOPY=1`:
+
+| | unbounded (§9.68) | bounded (this run) |
+|---|---|---|
+| presented frames | **10** (frozen) | **9,731** |
+| `[jit-pool] EXHAUSTED` refusals | 2 | **0** |
+| adopted stubs | 531,369 | 313,997 |
+
+The starvation is gone, and the mechanism engaged: 313,997 pooled stubs were
+carried across code-buffer rollovers. So the bound works.
+
+**Then the run failed my own verdict tool**, on this line:
+
+```
+[pool-retain] enabled=1 adopted=313997 arenas=872 budget=16 arenas_mb=64
+```
+
+`arenas=872` against `budget=16`. The tool scored it FAIL, "the bound is not
+being enforced". That reading was wrong, and the evidence that it was wrong was
+in the same log: **0 EXHAUSTED and 9,731 presents.** A run with no pool
+refusals that presents nine thousand frames is not a run whose bound is broken.
+
+**What `arenas=` actually was.** Written by `fetch_add(Adopted)` at each
+handover and **never** subtracted, so it is a session SUM over every adoption,
+not the current retained set. It grows with the number of rollovers even when
+the ceiling holds perfectly, so it can never demonstrate a ceiling. This is the
+same class of defect as §9.63's tautological share: a number that looks like a
+measurement and cannot answer the question it appears to answer.
+
+**The gauge that can.** `GetGlobalLivePoolArenas()` already existed and is
+already correct — counted once by `AddPoolArena(Arena, true)` when an arena is
+allocated and once by `~GuestToHostMap()` when it is freed. It was simply never
+printed. Because adoption moves ownership between maps without changing
+liveness, the arena is counted exactly once for its lifetime, which is why
+`check-retention-patch.py`'s existing "migration must not change the budget"
+check is right and stays.
+
+`[pool-retain]` now carries it:
+
+```
+[pool-retain] enabled=1 adopted=<> arenas=<cumulative> live=<retained now> budget=<>
+```
+
+`live <= budget` is the property that means the bound holds; `arenas` is only
+evidence of how many handovers happened. Non-iOS builds have no such gauge and
+keep the 9.68 shape rather than inventing one.
+
+**A mistake worth recording, because the harness caught it.** The first attempt
+at this fix added `GetGlobalLivePoolArenas().fetch_add(1)` to the adoption
+loop, on the reasoning that the destructor decrements adopted arenas so they
+must be invisible to the gauge. That reasoning is wrong: the allocator already
+counted the arena, so the increment would have counted it **twice** and made
+`ArenaCap` refuse real allocations. `check-retention-patch.py` failed on the
+pre-existing invariant and stopped it before it reached a device. The lesson is
+narrow and dull, which is why it is written down: when a gauge looks wrong, find
+its increment site before adding one.
+
+**Tooling.** `fh6-run-verdict.py` now parses `live=`, FAILs only when `live`
+exceeds the budget, reports both numbers, and returns **UNKNOWN** — not FAIL —
+for a pre-gauge log, whose `arenas=` cannot answer the question either way.
+`check-run-verdict.py` pins all three (bounded → PASS, live over budget → FAIL,
+pre-gauge → UNKNOWN); replacing the live check with `elif False:` kills the
+middle one by name. `check-retention-patch.py` pins that adoption does not
+double-count and that the line carries `live=`.
+
+**Still open: the frames.** This arm measured a median **41.0 fps** against
+52.9 fps for the earlier `FEX_POOL_RETAIN=0` run, with **1,474,430** real
+compiles against 835,256. That looks like retention making things *worse*, but
+the two runs are not yet a controlled comparison (different content path, and
+this one spent time being driven through menus). Arm A — `FEX_POOL_RETAIN=0` on
+the same package and the same script — is the measurement that decides it, and
+the retention hypothesis stays unproven until it exists.

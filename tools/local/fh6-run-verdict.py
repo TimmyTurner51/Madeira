@@ -51,7 +51,7 @@ GPU_SPLIT = re.compile(r"\| gpu in (\d+) cbs, longest ([\d.]+)ms")
 # The FEX pool-slot mechanism (upstream 0005). Every field matters: slot_reuse
 # is the whole point of the patch, and slot_new is what it failed to prevent.
 POOL_RETAIN = re.compile(
-    r"\[pool-retain\] enabled=1 adopted=(\d+)(?: arenas=(\d+) budget=(\d+))?")
+    r"\[pool-retain\] enabled=1 adopted=(\d+)(?: arenas=(\d+))?(?: live=(\d+))?(?: budget=(\d+))?")
 POOL_SLOT = re.compile(
     r"\[pool-slot\] hits=(\d+) templates=(\d+) slot_reuse=(\d+) slot_new=(\d+) "
     r"slot_fb=(\d+) arenas=(\d+) rips=(\d+) c1=(\d+) avg_sz=(\d+) "
@@ -160,9 +160,15 @@ def analyse(text):
             m = POOL_RETAIN.search(line)
             if m:
                 pool_retain = {"adopted": int(m.group(1))}
-                if m.group(2) is not None and m.group(3) is not None:
+                if m.group(2) is not None:
                     pool_retain["arenas"] = int(m.group(2))
-                    pool_retain["budget"] = int(m.group(3))
+                # live= is the gauge the bound is actually about (9.73). arenas=
+                # is a session sum that grows with every rollover, so it can
+                # never demonstrate a ceiling.
+                if m.group(3) is not None:
+                    pool_retain["live"] = int(m.group(3))
+                if m.group(4) is not None:
+                    pool_retain["budget"] = int(m.group(4))
         elif "[pool-low] region C" in line:
             m = REGION_C.search(line)
             if m:
@@ -451,10 +457,21 @@ def judge(d):
                           "never fired, so the run does not test the hypothesis even "
                           "though it looks like it does", adopted)
         elif d["pool_retain"].get("arenas") is not None and \
+                "live" not in d["pool_retain"] and \
                 d["pool_retain"]["arenas"] > d["pool_retain"].get("budget", 0):
-            v.set("FAIL", "the retained arena count EXCEEDED its budget, so the bound "
-                          "is not being enforced; this is the unbounded shape that "
-                          "starved the image loader (9.68)", d["pool_retain"]["arenas"])
+            # A pre-9.73 log has no live= gauge, and arenas= there is a session SUM
+            # that grows with every rollover, so it cannot show a ceiling either
+            # way. Say that instead of failing a run that may be perfectly bound.
+            v.set("UNKNOWN", f"{adopted} stubs were adopted, but this log predates the "
+                             f"live= gauge: arenas={d['pool_retain']['arenas']} is a "
+                             f"cumulative count, not the retained set, so the bound "
+                             f"cannot be judged from it (9.73)", adopted)
+        elif d["pool_retain"].get("live") is not None and \
+                d["pool_retain"]["live"] > d["pool_retain"].get("budget", 0):
+            v.set("FAIL", "the LIVE retained arena count EXCEEDED its budget, so the "
+                          "bound is not being enforced; this is the unbounded shape "
+                          "that starved the image loader (9.68)",
+                  d["pool_retain"]["live"])
         elif d["exhausted"]:
             # 9.68, first arm: adopted>0 looked like a pass while the pool was full and
             # the game had stopped presenting. Retention is only demonstrated by a run
@@ -469,9 +486,10 @@ def judge(d):
                           f"-- the win is the per-window compile count against a "
                           f"FEX_POOL_RETAIN=0 baseline", adopted)
         if d["pool_retain"].get("arenas") is not None:
-            v.note(f"bound: arenas={d['pool_retain']['arenas']} "
+            live = d["pool_retain"].get("live")
+            v.note(f"bound: live={live} arenas(cumulative)={d['pool_retain']['arenas']} "
                    f"budget={d['pool_retain'].get('budget')} "
-                   f"(FEX_POOL_RETAIN_ARENAS; a run is healthy only with arenas <= budget)")
+                   f"(FEX_POOL_RETAIN_ARENAS; the bound holds when LIVE <= budget)")
         out.append(v)
     return out
 

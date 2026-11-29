@@ -1,0 +1,42 @@
+Windows: Allocator::VirtualProtect reported success as failure
+
+FEXCore::Allocator::VirtualProtect is documented by its callers as
+"true means the protection was applied": both callers log
+"Failed to mprotect last page of code buffer." on a false result, and the
+POSIX definition returns `::mprotect(...) == 0`, which is true on success.
+
+The Windows definition returned `::VirtualProtect(...) == 0`. Win32
+VirtualProtect returns nonzero on success, so the Windows build inverts the
+result: every successfully armed code-buffer guard page logged a failure,
+and a real failure would have been silent. Measured on iOS: 32-36 such lines
+per run, ~1,088 in one long session, all successes. The protection change
+itself always happened, so nothing was mis-protected -- only the diagnostics
+were backwards, in both directions.
+
+Consequences worth stating: the guard-page tripwire is armed and did not
+fire during the Settings access violation, so that crash is not a
+code-buffer overrun; and any analysis that read those lines as a count of
+failed armings drew the opposite conclusion from the truth.
+
+Wine's VirtualProtectEx is set_ntstatus(NtProtectVirtualMemory(...)),
+which is FALSE only on failure, so the same reading holds there.
+
+Madeira-only: not for FEX-Emu. Applies on willfaust/FEX f1ea1145a
+(Madeira's FEX pin), after 0001 and 0002.
+
+diff --git a/FEXCore/include/FEXCore/Utils/AllocatorHooks.h b/FEXCore/include/FEXCore/Utils/AllocatorHooks.h
+index f6d02391a..5afcaa852 100644
+--- a/FEXCore/include/FEXCore/Utils/AllocatorHooks.h
++++ b/FEXCore/include/FEXCore/Utils/AllocatorHooks.h
+@@ -243,7 +243,10 @@ inline bool VirtualProtect(void* Ptr, size_t Size, ProtectOptions options) {
+     LOGMAN_MSG_A_FMT("Unknown VirtualProtect options combination");
+   }
+ 
+-  return ::VirtualProtect(Ptr, Size, prot, nullptr) == 0;
++  // Win32 VirtualProtect returns nonzero on success; mprotect (below) returns 0.
++  // Comparing to 0 inverts this helper, so a guard page that WAS armed reports
++  // failure and a real failure is silent. Callers treat true as success.
++  return ::VirtualProtect(Ptr, Size, prot, nullptr) != 0;
+ }
+ 
+ FEX_DEFAULT_VISIBILITY extern VirtualNamePtr VirtualName;
