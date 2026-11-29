@@ -4280,3 +4280,46 @@ FPS claim needs that context or it is measuring a different configuration.
 `video64.dll` 26.4). That is a concrete, plausible saving if the overlay and the
 Steam video pipeline can be slimmed without breaking FH6's Steam licensing — and
 it is larger than the entire margin the working run had spare.
+
+### 9.46 CORRECTION to §9.44: the config is findable — I read LiveContainer's `Documents`, not the guest Madeira's
+
+§9.44 said the operative config could not be located and withdrew the NOCOPY
+instruction. The file *is* locatable; §9.44 simply read the wrong container, and
+the withdrawal is itself withdrawn.
+
+**Madeira runs as a guest inside LiveContainer**, so there are two `Documents`
+trees and only the inner one belongs to the runtime:
+
+```
+Documents/                                              <- LiveContainer's own
+Documents/Data/Application/EDAFB512-48D7-4839-98DA-E66816D6174E/
+    Documents/madeira.cfg                               <- the one the runtime reads
+    Library/Application Support/GameConfigs/<hash>.cfg  <- per-game lines (MADEIRA_CFG_GAME)
+```
+
+The container id is `EDAFB512-48D7-4839-98DA-E66816D6174E`. §9.44 pulled
+`Documents/madeira.cfg` — the outer one — and treated its disagreement with the
+runtime's echo as evidence that the file was unfindable. That was my error: the
+key that disagreed (`env.MADEIRA_X64_IMAGE_NOCOPY = 1`) simply belongs to a file
+the runtime never opens.
+
+**Why the path is trustworthy:** the per-game file under that same container path
+was read directly in the session log — it returns `exe-window-mb = 256` and
+`totalphys = 8192`, and `good.log`'s `[game-cfg]` echo independently reports
+`exe-window-mb=256`. Content and path corroborate each other. The `totalphys` line
+was written at 03:38, *after* `good.log` (03:22) echoed `totalphys=16384`, so that
+apparent contradiction is just ordering.
+
+**Independently confirmed:** the working run prints
+`[madeira-env] ml1062 MADEIRA_X64_IMAGE_NOCOPY=0`, so 0 is what the runtime saw —
+consistent with the outer file being irrelevant.
+
+**So the NOCOPY experiment of §9.43 stands, with the path corrected.** Edit
+`Documents/Data/Application/EDAFB512-48D7-4839-98DA-E66816D6174E/Documents/madeira.cfg`,
+not `Documents/madeira.cfg`, and set the same value in the container's
+`GameConfigs/<hash>.cfg` so the `[game-cfg]` layer cannot disagree. Confirm
+`[madeira-env] ml1062 MADEIRA_X64_IMAGE_NOCOPY=1` in the next log before reading
+any gameplay result — that single line is the check §9.44 said was missing.
+
+Given §9.45 (the pool is at 99.6% with 3 MiB spare), skipping the 180 MiB main-exe
+copy and the DLL copies is the highest-value single change available.
