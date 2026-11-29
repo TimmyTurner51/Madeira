@@ -5354,3 +5354,23 @@ the `Seq` carry fails with `FAIL the slot sequence is carried over, never reset`
 **Status is unchanged: audited, still not exercised.** No device run has executed this
 path, and the device remains locked. This section makes the hypothesis safer to test,
 not tested.
+
+**The A/B is now packaged, so the run is one import.** `dist/ml1441-poolretain-fex.wcp`
+(1,015,915 bytes, `type=FEXCore`, sha256 `3f21b9b6…70d85e90`) is built from
+`Madeira/FEX` at `f1ea1145a` **plus `0002`** through `build/fex-arm64ec/build.sh`
+(`FEX_IOS_HOST=1`, arm64ec). The before/after is proven at the binary level, not just in
+source: the packaged `libarm64ecfex.dll` (sha256 `3a1145d2…f85e32f5`) contains
+`[pool-retain] enabled=1 adopted={}` and `FEX_POOL_RETAIN`, and the shipped
+`bin/libarm64ecfex.dll` (`dee27b25…`) contains neither, so a run that prints nothing
+cannot be a stale module.
+
+| decision | why |
+| --- | --- |
+| the package carries **no** `FEX_POOL_RETAIN` env entry | §9.40 measured that package environment blocks are inert; putting the switch there would produce a run that looks like a test and is not one. The flag goes in the guest-container `madeira.cfg`. |
+| `bin/libarm64ecfex.dll` is **not** replaced | otherwise the known-good module used by every other check would be silently swapped for one that merely *can* retain. The A/B module lives only in `dist/`. |
+| default stays off | with the flag unset both the migration and its `[pool-retain]` line are dead, so the log and behaviour match `0001`. The binary is a rebuild, not byte-identical; the behaviour is what the switch guards. |
+
+So the device run on unlock is: import `ml1441`, add `env.FEX_POOL_RETAIN=1` to the
+guest-container `madeira.cfg`, run, then `tools/fh6-run-verdict.py`. Its `adopted` count
+is the first thing to read: `0` means the migration never fired and the run proves
+nothing, which is exactly the verdict §9.64 added.
