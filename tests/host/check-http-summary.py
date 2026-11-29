@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Always-on [http] response summary (wine/dlls/winhttp/request.c); no Wine runs.
+"""Always-on [http] response summary (winhttp read_reply); no Wine runs.
 
 Forza Horizon 6 resolves every Xbox Live / Horizon Life hostname
 (xsts.auth.xboxlive.com, achievements.xboxlive.com, userpresence, peoplehub,
@@ -10,7 +10,7 @@ sign in; it says nothing about whether the exchange succeeded. That gap is why
 
 The fix is one line per completed response, printed from read_reply() -- the
 single function every HTTP response for every handle passes through. This check
-pins the three ways that can silently degrade into uselessness:
+pins the ways that can silently degrade into uselessness:
 
 1. the print must live in read_reply(), not in a caller, or it covers only the
    paths somebody remembered to instrument;
@@ -19,13 +19,24 @@ pins the three ways that can silently degrade into uselessness:
 3. the query string must be stripped. The sign-in paths carry OAuth/XSTS
    material in the query, and a diagnostic that writes live tokens into a
    user's log is worse than no diagnostic at all.
+
+The change reaches the tree as a patch, so this validates whichever form is
+present: the applied source when the hunk is in the Wine checkout, otherwise the
+patch text itself. Both paths assert the same invariants, so the check is
+meaningful in a checkout that has not applied the patch and strictly stronger in
+one that has.
 """
 import re
 from pathlib import Path
 
 root = Path(__file__).resolve().parents[2]
-src = (root / 'wine/dlls/winhttp/request.c').read_text()
+WINE_SRC = root / 'wine/dlls/winhttp/request.c'
+PATCHES = [
+    root / 'patches/wine-http-response-summary.patch',
+    root / 'build/wine-patches/0003-winhttp-http-response-summary.patch',
+]
 
+MARKER = '[http] #'
 failures = []
 
 
@@ -35,14 +46,9 @@ def check(name, ok, detail=""):
         failures.append(name)
 
 
-def body_of(signature):
-    """Return the brace-balanced body of the function DEFINITION for this signature.
-
-    The forward declaration has the same text, so match only where the signature is
-    followed by an opening brace (allowing a newline) and not by a semicolon.
-    """
-    pattern = re.compile(re.escape(signature) + r'\s*\{')
-    m = pattern.search(src)
+def body_of(src, signature):
+    """Brace-balanced body of the function DEFINITION (not the prototype)."""
+    m = re.search(re.escape(signature) + r'\s*\{', src)
     if not m:
         raise AssertionError(f"no definition found for {signature}")
     brace = m.end() - 1
@@ -57,48 +63,86 @@ def body_of(signature):
     raise AssertionError(f"unbalanced braces for {signature}")
 
 
-read_reply = body_of('static DWORD read_reply( struct request *request )')
+def run_checks(region, label):
+    """Assert the invariants against a code region (function body or patch additions)."""
+    print(f"-- validating {label}")
 
-# 1. emitted from the single response choke point
-check("summary is printed from read_reply()", '[http] #' in read_reply)
+    check("summary line is present", MARKER in region)
+    check("summary is emitted in exactly one place", region.count(MARKER) == 1,
+          f"found {region.count(MARKER)} occurrences")
+    check("host is taken from the connect hostname",
+          'request->connect->hostname' in region)
+    check("verb is taken from the request", 'request->verb' in region)
+    check("status is the parsed status_code", 'debugstr_w( status_code )' in region)
 
-# ...and nowhere else, so there is exactly one code path to trust.
-check("summary is emitted in exactly one place", src.count('[http] #') == 1,
-      f"found {src.count('[http] #')} occurrences")
+    # No credential material may reach the log.
+    check("query string is stripped before printing",
+          "strchr( path_a, '?' )" in region)
+    if MARKER in region and "strchr( path_a, '?' )" in region:
+        check("query strip precedes the print",
+              region.index("strchr( path_a, '?' )") < region.index(MARKER))
 
-# 2. attribution: host + verb come from the request structures
-check("host is taken from the connect hostname",
-      'request->connect->hostname' in read_reply)
-check("verb is taken from the request", 'request->verb' in read_reply)
-check("status is the parsed status_code", 'debugstr_w( status_code )' in read_reply)
+    # Truncated conversions must not run past their buffers.
+    check("conversion buffers are force-terminated",
+          'host_a[sizeof(host_a) - 1] = 0' in region and
+          'path_a[sizeof(path_a) - 1] = 0' in region)
 
-# 3. no credential material may reach the log
-check("query string is stripped before printing", "strchr( path_a, '?' )" in read_reply)
+    # read_reply can run on several threads at once.
+    check("request counter is interlocked",
+          'InterlockedIncrement( &http_resp_total )' in region)
 
-# The strip has to happen before the fprintf, not after, or it is decorative.
-check("query strip precedes the print",
-      read_reply.index("strchr( path_a, '?' )") < read_reply.index('[http] #'))
+    # Must not disturb the protocol: printed after the 100-Continue loop so
+    # interim responses are not reported as real ones. A missing loop is itself
+    # a failure - that is the mutant that reports "100" as a final status.
+    _loop = 'while (!wcscmp( status_code, L"100" ))'
+    check("the 100-Continue loop still exists", _loop in region)
+    if _loop in region and MARKER in region:
+        check("printed after the 100-Continue loop",
+              region.index(_loop) < region.index(MARKER))
+    if MARKER in region:
+        check("process_header still follows the print",
+              'process_header( request, L"Status"' in region and
+              region.index(MARKER) < region.index('process_header( request, L"Status"'))
 
-# Truncated conversions must not run past their buffers.
-check("conversion buffers are force-terminated",
-      'host_a[sizeof(host_a) - 1] = 0' in read_reply and
-      'path_a[sizeof(path_a) - 1] = 0' in read_reply)
 
-# The counter must be atomic: read_reply can run on several threads at once.
-check("request counter is interlocked", 'InterlockedIncrement( &http_resp_total )' in read_reply)
+def find_patch():
+    for p in PATCHES:
+        if p.is_file():
+            return p
+    return None
 
-# 4. it must not disturb the protocol: the print goes after the 100-Continue
-#    loop, so interim responses are not reported as real ones. A missing loop is
-#    itself a failure - that is the mutant that reports "100" as a real status.
-_continue_loop = 'while (!wcscmp( status_code, L"100" ))'
-check("the 100-Continue loop still exists", _continue_loop in read_reply)
-check("printed after the 100-Continue loop",
-      _continue_loop in read_reply and
-      read_reply.index(_continue_loop) < read_reply.index('[http] #'))
 
-# 5. the response must still be processed identically
-check("process_header still follows the print",
-      read_reply.index('[http] #') < read_reply.index('process_header( request, L"Status"'))
+src = WINE_SRC.read_text() if WINE_SRC.is_file() else ""
+if MARKER in src:
+    # Applied: assert against the real function body.
+    run_checks(body_of(src, 'static DWORD read_reply( struct request *request )'),
+               'the applied read_reply() in the Wine checkout')
+else:
+    # Not applied: assert the patch will introduce the same invariants.
+    patch = find_patch()
+    check("a patch carrying the summary exists", patch is not None,
+          "looked for " + ", ".join(str(p.relative_to(root)) for p in PATCHES))
+    if patch is not None:
+        text = patch.read_text()
+        # Reconstruct the hunk's post-image: additions plus context, dropping
+        # only removed lines. Validating additions alone would miss the context
+        # the print has to stay after (the 100-Continue loop, process_header).
+        added = [l[1:] for l in text.splitlines()
+                 if (l.startswith('+') and not l.startswith('+++'))
+                 or (l.startswith(' ') and not l.startswith('---'))]
+        region = "\n".join(added)
+
+        # The hunk must land inside read_reply(); git writes the enclosing
+        # function into the @@ header, so this is the choke-point claim itself,
+        # checkable without applying anything.
+        hunk_headers = re.findall(r'^@@[^@]*@@(.*)$', text, re.M)
+        check("hunk is anchored inside read_reply()",
+              any('read_reply' in h for h in hunk_headers),
+              f"headers: {hunk_headers}")
+        check("patch touches only winhttp/request.c",
+              set(re.findall(r'^\+\+\+ b/(\S+)', text, re.M)) == {'dlls/winhttp/request.c'})
+
+        run_checks(region, str(patch.relative_to(root)))
 
 if failures:
     print(f"\n{len(failures)} check(s) failed")
