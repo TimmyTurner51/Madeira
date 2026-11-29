@@ -5247,7 +5247,7 @@ is what the relocation whitelist already guarantees is safe (§9.61).
 
 **Three lines are load-bearing, and each is a single edit away from a silent
 use-after-free.** They are now pinned by `tests/host/check-retention-patch.py`
-(14 checks, 8 mutants confirmed to die):
+(14 checks and 8 mutants at the time; §9.65 takes it to 16):
 
 | invariant | what breaks if it is dropped |
 | --- | --- |
@@ -5332,14 +5332,24 @@ too.
 is `HostCode` (into the adopted arena), `CodePages` (guest addresses), `GuestCRC` /
 `GuestCRCLen`, `Epoch` — no code-buffer pointer, so moving it is sound.
 
+**A third load-bearing detail, found by reasoning about the reuse it enables.**
+`GetPoolSlot` chooses the reusable slot as the minimum `Seq` (`LookupCache.h:326`), and
+allocates with `++PoolSlotSeq` (`:331`, `:355`). If the new map's counter started at
+zero while adopted slots held, say, `Seq 4000`, then a RIP with one adopted and one new
+slot would read the *fresh* copy as the oldest and overwrite it on its next hit —
+destroying the two-slot rotation that exists to keep the newest copy intact. So the
+handover must carry the counter forward (`Src.PoolSlotSeq > PoolSlotSeq`), which `0002`
+does and nothing pinned until now.
+
 **A second stale-pointer class found while looking.** `Stash` (`LookupCache.h:123`) is
 not a duplicate of `BlockList`; it is fed by `StashBlock()` moving entries out of
 `BlockList` on an SMC invalidation (`LookupCache.h:414`), and its `HostCode` may point
 into the outgoing code buffer. Leaving it behind is what makes those entries correctly
 unreachable, since the new map starts with an empty `Stash`. `0002` never touches it,
 and that is now a pinned check rather than an accident — `check-retention-patch.py` is
-15 checks, and a mutant that adds `Stash.insert_or_assign` beside the `PoolSlots` copy
-fails with `FAIL the SMC stash is not migrated` and exit 1.
+16 checks, and a mutant that adds `Stash.insert_or_assign` beside the `PoolSlots` copy
+fails with `FAIL the SMC stash is not migrated` and exit 1, while a mutant that drops
+the `Seq` carry fails with `FAIL the slot sequence is carried over, never reset`.
 
 **Status is unchanged: audited, still not exercised.** No device run has executed this
 path, and the device remains locked. This section makes the hypothesis safer to test,
