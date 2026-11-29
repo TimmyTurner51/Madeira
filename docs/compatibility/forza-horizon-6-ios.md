@@ -4178,3 +4178,53 @@ decisive, which is why this is worth the next run.
 Note the per-image accounting could not be computed from the captured logs: the
 copy line is `ERR(...)`-level and `WINEDEBUG=-all` filters it. If the next run
 needs the breakdown, log at a level that survives, or read `used 0x…/0x…` from it.
+
+### 9.44 CORRECTION: there are two config layers, `[game-cfg]` wins, and the NOCOPY value §9.43 prescribed is NOT the one the runtime used
+
+§9.43 ended with "set `env.MADEIRA_X64_IMAGE_NOCOPY = 1` in `madeira.cfg`". That
+instruction is unsafe and is withdrawn: the value the runtime actually used does
+not come from the file that can be read on the device, so editing it may change
+nothing.
+
+**Verified: two layers, and the second wins.** The same run echoes both, in this
+order, and the allocation proves which took effect:
+
+| source | pool | exe-window-mb | X64_IMAGE_NOCOPY |
+| --- | --- | --- | --- |
+| `madeira.cfg` (log line 54) | `512` | — | `0` |
+| `[game-cfg]` (log line 57) | `896` | `256` | — |
+| actually allocated | **896 MB** | | |
+
+So `[game-cfg]` — a library game's own lines, exported as `MADEIRA_CFG_GAME`
+(`app/Madeira/MadeiraConfig.swift:92`) — overrides `madeira.cfg`, both for
+`env.NAME` and for plain keys. That also corroborates §9.47 from the other side:
+the `exe-window-mb = 256` that fix prescribes arrives through this layer.
+
+**Not verified, and the reason for the correction.** `Documents/madeira.cfg` as
+pulled from the device today says `pool = 512`, `swap-images = 0`,
+`env.MADEIRA_X64_IMAGE_NOCOPY = 1`. The run of 2026-11-29 03:22 echoed
+`pool = 512` (agrees), `swap-images = 1` and `NOCOPY = 0` (both disagree). The
+file has no duplicate keys, and the pull is reproducible, so this is not a parser
+quirk or a flaky transfer:
+
+- the operative `madeira.cfg` is **not** the file reachable at
+  `Documents/madeira.cfg`, or
+- that file changed after the run (its mtime, Nov 27 01:05, argues against it).
+
+Either way, the claim in §9.43 that FH6 runs with `NOCOPY = 0` "and nothing records
+deciding that" is not proven. The effective value was 0; **which file set it is
+unknown.** Editing `Documents/madeira.cfg` to 1 would therefore be a no-op at best.
+
+**What to do first, before any experiment.** Identify the config the runtime
+reads, then change that. Two concrete routes, both cheap:
+
+1. Log the resolved path. `MADEIRA_CFG_GAME` and the `madeira.cfg` path are not
+   printed anywhere in the capture, which is why this could not be answered from
+   the log. Print both once at startup.
+2. Set the value in *both* layers (the per-game file under
+   `GameConfigs/<hash>.cfg` and `Documents/madeira.cfg`) so precedence cannot
+   matter, and confirm the `[game-cfg]`/`madeira.cfg` echo shows `NOCOPY=1`
+   before reading any gameplay result.
+
+Route 2 is faster and cannot be fooled by precedence; route 1 is what stops this
+class of confusion recurring. Do 2 to get the answer, 1 to keep it.
