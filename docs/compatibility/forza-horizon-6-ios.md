@@ -5289,3 +5289,58 @@ makes every ordinary run exit non-zero, turning a research instrument into a
 permanently red health check. Worth recording because it is the mirror image of this
 campaign's usual failure: not a confident number from a broken instrument, but a
 correct number reported in a way that made the tool unusable.
+
+### 9.65 The retention patch's safety premise, audited instead of asserted (2026-11-29, offline)
+
+§9.61 and §9.64 both rest on one sentence: pooled stubs are safe to carry across a
+rollover because they contain "no host pointers relative to the old code buffer". That
+is true but it was asserted from the relocation whitelist, and it is the single
+assumption that turns `0002` from a JIT win into a delayed use-after-free. It has now
+been traced instruction by instruction, and the real guarantee is both narrower and
+more useful than the sentence suggested.
+
+**Pooled stubs do contain host pointers. Two kinds, and they are frozen.** The bytes
+that go into a slot are not the template as stored; `PatchPoolCopy` (`Core.cpp:1873`)
+copies the template and then rewrites relocations — but for
+`RELOC_NAMED_SYMBOL_LITERAL` and `RELOC_NAMED_THUNK_MOVE` it does nothing at all
+(`Core.cpp:1883`, a bare `break`). Those sites are copied verbatim from
+`Template->Host`, which `MakePoolTemplate` filled from `Code.BlockBegin`
+(`Core.cpp:1975`) — that is *post*-relocation code, because the code buffer is emitted
+with `ForStorage=false` (`CodeCache.cpp:523`, `:528`) and therefore carries the **real**
+resolved address, not the `0` used when writing a cache to disk.
+
+So a pooled stub has real host pointers baked in at template-creation time that are
+never re-resolved. The question is only whether their targets outlive a rollover, and
+the type list answers it — `GetNamedSymbolLiteral` has exactly one case,
+`SYMBOL_LITERAL_EXITFUNCTION_LINKER`, returning `CTX.Dispatcher->GetExitFunctionLinkerAddress()`
+(`Arm64Relocations.cpp:15-20`), assigned once in `Dispatcher`'s constructor
+(`Dispatcher.cpp:446`); the only other source is `CTX.ThunkHandler->LookupThunk()`.
+Both live in `ContextImpl`, which outlives any number of code-buffer generations. No
+pooled stub can embed a code-buffer address, and not because of a filter — because
+`MakePoolTemplate`'s `default:` arm rejects every other relocation type outright
+(`Core.cpp:2024-2026`), and the guest-RIP arms are bounds-checked to
+`[GuestRIP, GuestRIP+Length]` or the block's `Target` (`Core.cpp:1997`).
+
+**The consequence a maintainer needs, which the doc did not say.** The stub pool
+*already* depends on thunk and exit-linker addresses never changing for the process
+lifetime. That is a pre-existing property of the mechanism, not something `0002`
+introduces; `0002` only widens the window over which it must hold, from one generation
+to N. If thunks ever became per-generation, the pool breaks with `FEX_POOL_RETAIN=0`
+too.
+
+**The migrated entry was audited the same way.** `BlockEntry` (`LookupCache.h:112-118`)
+is `HostCode` (into the adopted arena), `CodePages` (guest addresses), `GuestCRC` /
+`GuestCRCLen`, `Epoch` — no code-buffer pointer, so moving it is sound.
+
+**A second stale-pointer class found while looking.** `Stash` (`LookupCache.h:123`) is
+not a duplicate of `BlockList`; it is fed by `StashBlock()` moving entries out of
+`BlockList` on an SMC invalidation (`LookupCache.h:414`), and its `HostCode` may point
+into the outgoing code buffer. Leaving it behind is what makes those entries correctly
+unreachable, since the new map starts with an empty `Stash`. `0002` never touches it,
+and that is now a pinned check rather than an accident — `check-retention-patch.py` is
+15 checks, and a mutant that adds `Stash.insert_or_assign` beside the `PoolSlots` copy
+fails with `FAIL the SMC stash is not migrated` and exit 1.
+
+**Status is unchanged: audited, still not exercised.** No device run has executed this
+path, and the device remains locked. This section makes the hypothesis safer to test,
+not tested.
