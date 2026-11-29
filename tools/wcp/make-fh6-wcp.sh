@@ -72,6 +72,7 @@ cat > "$WORK/profile.json" <<EOF
     "FEX_VECTORTSOENABLED": "0",
     "FEX_MEMCPYSETTSOENABLED": "0",
     "FEX_DYNAMICL1CACHE": "0",
+    "FEX_L1SHAPE": "1",
     "FEX_PROFILESTATS": "0",
     "FEX_SILENTLOG": "1",
     "FEX_HIDEHYPERVISORBIT": "1",

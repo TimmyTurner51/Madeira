@@ -355,8 +355,22 @@ if [ "$BOOT_MADEIRA" -eq 1 ]; then
         # The AFC pull can miss the log entirely (Madeira rewrites it on start),
         # which used to print a blank size and, worse, silently fall through to
         # a bogus 800 MB default. Report the gap instead of inventing a number.
-        echo "JIT pool: size unknown (log pull missed the allocation line) — not retrying"
-        break
+        # The AFC pull can miss the log entirely (Madeira rewrites it on start).
+        # Never invent a number, and never restart on this alone: the pull is the
+        # unreliable part, not the JIT. Re-pull a couple of times; if it is still
+        # missing, proceed and let the FH6 launch be the judge, because that path
+        # already hard-aborts with "JIT is unavailable" rather than running slow.
+        for repull in 1 2; do
+          sleep 2
+          pull_log /tmp/fh6-boot-check.log
+          POOL_LINE=$(rg 'pool-split|Allocating [0-9]+MB JIT pool|jit-debugger\] attached|JIT pool =' /tmp/fh6-boot-check.log | tail -n 3 || true)
+          POOL_MB=$(echo "$POOL_LINE" | rg -o 'Allocating [0-9]+MB JIT pool|requested [0-9]+MB budget|one [0-9]+MB|[0-9]+MB span' | rg -o '[0-9]+' | tail -n 1 || true)
+          [ -n "$POOL_MB" ] && break
+        done
+        if [ -z "$POOL_MB" ]; then
+          echo "JIT pool: size still unknown after 3 pulls — proceeding; the FH6 launch checks JIT itself"
+          break
+        fi
       fi
       if [ "$POOL_MB" -ge 750 ]; then
         echo "JIT pool OK (${POOL_MB} MB)"
@@ -366,8 +380,12 @@ if [ "$BOOT_MADEIRA" -eq 1 ]; then
     else
       echo "Attempt $attempt did not reach Madeira library; retrying..."
     fi
+    # Kill BOTH. Killing only LiveContainer leaves StikDebug attached to a dead
+    # session, so its "Enable JIT" alert never reappears on the next pass and
+    # the game launches with JIT unavailable (seen repeatedly 2026-11-29).
     iosdev kill-bundle LiveContainer >/dev/null 2>&1 || true
-    sleep 3
+    iosdev kill-bundle StikDebug >/dev/null 2>&1 || true
+    sleep 4
   done
 fi
 
