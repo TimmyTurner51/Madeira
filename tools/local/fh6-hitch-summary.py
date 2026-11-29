@@ -45,7 +45,10 @@ SLOW_CB_UNKNOWN = re.compile(
 WINDOW = re.compile(
     r"ml1140 frames (\d+): p50 ([\d.]+)ms p99 ([\d.]+)ms worst ([\d.]+)ms "
     r"\| >20ms (\d+) >33ms (\d+) >50ms (\d+) \| worst frame: gpu ([\d.]+)ms "
-    r"cpu-wait ([\d.]+)ms")
+    r"cpu-wait ([\d.]+)ms"
+    # ml1440: the window's own draw load. Optional so a log from a build without
+    # it still parses -- an absent measurement must not read as a zero one.
+    r"(?: \| ([\d.]+) draws/frame \(max (\d+)\)(?: at ([\d.]+) fps)?)?")
 ML1108 = re.compile(
     r"ml1108 ([\d.]+)s: presents=(\d+) \(([\d.]+) fps\) cbs=(\d+) "
     r"gpu_busy=(\d+)ms \(([\d.]+)% of wall")
@@ -112,6 +115,9 @@ def main():
                         "worst": float(g[3]), "gt20": int(g[4]), "gt33": int(g[5]),
                         "gt50": int(g[6]), "worst_gpu": float(g[7]),
                         "worst_wait": float(g[8]),
+                        "draws": float(g[9]) if g[9] else None,
+                        "draws_max": int(g[10]) if g[10] else None,
+                        "fps": float(g[11]) if g[11] else None,
                     })
             elif "ml1108 " in line:
                 m = ML1108.search(line)
@@ -158,10 +164,21 @@ def main():
     # the limit and the cost section below is the answer. Computed before the
     # JSON return so both outputs carry the verdict.
     def load_verdict(rate, draws):
-        if not rate or not draws or len(rate) != len(draws):
-            return None
-        pairs = list(zip(draws, [r["fps"] for r in rate]))
-        # Bin by D3D12 workload (doubling bins) so the comparison is between
+        # ml1440 / doc 9.55: prefer the windows' own (draws, fps) pairs. Each
+        # ml1140 window now carries both, measured over exactly the same
+        # interval, so nothing is reconstructed by matching two lines by stream
+        # position -- the reports are NOT 1:1 (one ml1108 window can be
+        # accompanied by several ml1140 windows), so positional pairing can
+        # attach a draw count to the wrong frame rate. Only a log from a build
+        # without ml1440 falls back to pairing.
+        selfpairs = [(w["draws"], w["fps"]) for w in windows
+                     if w.get("draws") and w.get("fps")]
+        if len(selfpairs) >= 5:
+            pairs = selfpairs
+        else:
+            if not rate or not draws or len(rate) != len(draws):
+                return None
+            pairs = list(zip(draws, [r["fps"] for r in rate]))        # Bin by D3D12 workload (doubling bins) so the comparison is between
         # windows doing the SAME amount of layer work. A single band around the
         # median draw count is not enough: a session's draw counts are bimodal
         # (a heavy in-world mode and a light menu/loading mode), so the median

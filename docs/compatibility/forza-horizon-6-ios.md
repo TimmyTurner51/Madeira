@@ -4770,3 +4770,43 @@ table and the same harness, with the line untagged
 (`[perf] slow command buffer: ... the GPU held it the whole time ...`).
 `fh6-hitch-summary.py` accepts both forms, so a log parses whether or not the
 tree carries the census; `tests/host/check-gpu-spike-split.py` pins that too.
+
+### 9.55 The band table without the pairing: `ml1440` (2026-11-29)
+
+§9.53's conclusion — at the same D3D12 draw load, frame rate swings 11–12× —
+was reached by pairing an `ml1140` window's frame times with an `ml1108`
+window's fps and a third line's draw count. Those three reports are **not 1:1**:
+one `ml1108` 5-second report can be accompanied by several `ml1140` windows, or
+by none, and the same holds for the replay-split line that carries the draw
+count. So the pairing had to be reconstructed by stream position, which is
+exactly the kind of matching that silently misattributes — a draw count can end
+up on a frame rate measured over a different interval, and the result still
+looks decisive.
+
+`ml1440` removes the pairing. Every `ml1140` window now counts the draws
+submitted between its own two presents and states its own rate over that same
+interval:
+
+```
+[perf] ml1140 frames 176: p50 17.0ms p99 116.2ms worst 1371.8ms | >20ms 57 >33ms 15 >50ms 3
+       | worst frame: gpu 0.2ms cpu-wait 0.0ms | 152 draws/frame (max 411) at 33.3 fps
+```
+
+- draws are counted where the list accounting already runs (`e.draws`);
+  `g_apo_draws` could **not** be reused because the `ml1406` autopsy clears it on
+  its own schedule, so it holds "draws since the last autopsy", not "draws this
+  frame";
+- the window's fps comes from `frames / (now - t0)` with `t0` set to the present
+  *before* the window's first frame, so frames and draws cover one interval;
+- `fh6-hitch-summary.py` prefers these self-contained pairs and only falls back to
+  positional pairing for a log with fewer than five of them,
+- and `tests/host/check-window-draws.py` pins that preference with a log whose
+  positional pairing yields the **opposite** verdict from the truth: ten windows
+  at 100 draws/frame half at 60 fps and half at 5 fps must read `stalls`, while
+  the fallback data is arranged to read `layer`. Reverting to pairing makes that
+  check fail, as does accepting a window that has draws but no fps.
+
+**Why it matters beyond cleanliness.** The §9.53 verdict is now produced from one
+line per window instead of three lines aligned by luck, so the next device run
+answers "is gameplay throughput-set or stall-set" without a reconstruction step
+that can be wrong in either direction.

@@ -502,6 +502,17 @@ static LONG g_fence_waits, g_fence_updates, g_barriers;   /* ml1091 */
  * on the line next to the frame that tripped the threshold -- bounded to 8 lines a
  * run and 10 s apart, so the log stays small enough to read. madeira.cfg
  * autopsy-ms sets the trip point (default 60 ms); 0 turns it off. */
+/* ml1440: draws submitted between two presents, so an ml1140 window can say what
+ * the scene was drawing. Without it the load-vs-fps band table has to pair two
+ * log lines by stream position, which misattributes whenever a window holds
+ * more or fewer frames than the report beside it.
+ *
+ * g_apo_draws cannot be reused: the ml1406 autopsy clears it on its own
+ * schedule, so it counts "draws since the last autopsy", not "this frame". */
+static volatile LONG g_frame_draws;
+static LONG64 g_fh_draws;      /* the open window's draw total, over g_fh_n frames */
+static LONG g_fh_max_draws;    /* the busiest single frame in the open window */
+static LONGLONG g_fh_t0;       /* the QPC of the present before the window's first frame */
 static volatile LONG g_apo_cmds, g_apo_draws;   /* filled by the per-list accounting */
 static int g_apo_n;
 static struct { LONG cbs, bar, fw, fu, ra, rr, tv; } g_apo_prev;
@@ -10666,6 +10677,7 @@ static void mad_exec_list(struct mad_queue *q, struct mad_list *l, obj_handle_t 
         InterlockedExchangeAdd(&acc_draws, (LONG)e.draws);
         InterlockedExchangeAdd(&g_apo_cmds, (LONG)l->ncmds);   /* ml1406 frame autopsy */
         InterlockedExchangeAdd(&g_apo_draws, (LONG)e.draws);
+        InterlockedExchangeAdd(&g_frame_draws, (LONG)e.draws);   /* ml1440: this frame's draws */
         InterlockedExchangeAdd(&acc_skipped, (LONG)e.skipped);
         InterlockedExchangeAdd(&acc_tc_hit, (LONG)e.tc_hit);      /* madeira-bcd table-cache */
         InterlockedExchangeAdd(&acc_tc_miss, (LONG)e.tc_miss);
@@ -11094,8 +11106,20 @@ static void mad_perf_present(void) {
         /* ml1420: this frame's CPU-side cost by site, read and cleared once per
          * frame so a hitch line attributes THAT frame, not a running total. */
         LONG64 fa_pso, fa_tex, fa_heap, fa_ecl;
+        LONGLONG prev = s_last_qpc;
         if (s_last_qpc) dt = 1000.0 * (double)(now.QuadPart - s_last_qpc) / (double)fq.QuadPart;
         s_last_qpc = now.QuadPart;
+        if (dt > 0) {
+            LONG fd = InterlockedExchange(&g_frame_draws, 0);   /* ml1440 */
+            /* The window starts at the previous present, so the frames and the
+             * draws counted for them cover exactly one interval -- which is what
+             * lets the report state its own fps instead of being paired with a
+             * neighbouring line by stream position. */
+            if (!g_fh_n) g_fh_t0 = prev;
+            g_fh_draws += fd;
+            if (fd > g_fh_max_draws) g_fh_max_draws = fd;
+        }
+        else InterlockedExchange(&g_frame_draws, 0);
         fa_pso  = InterlockedExchange64(&g_fa_pso_us, 0);
         fa_tex  = InterlockedExchange64(&g_fa_tex_us, 0);
         fa_heap = InterlockedExchange64(&g_fa_heap_us, 0);
@@ -11266,9 +11290,13 @@ static void mad_perf_present(void) {
             qsort( g_fh_ms, g_fh_n, sizeof(double), fh_cmp );
             for (i = 0; i < g_fh_n; i++) { if (g_fh_ms[i] > 20) gt20++; if (g_fh_ms[i] > 33) gt33++; if (g_fh_ms[i] > 50) gt50++; }
             p99 = (g_fh_n * 99) / 100; if (p99 >= g_fh_n) p99 = g_fh_n - 1;
-            d3d12_log("[perf] ml1140 frames %d: p50 %.1fms p99 %.1fms worst %.1fms | >20ms %d >33ms %d >50ms %d | worst frame: gpu %.1fms cpu-wait %.1fms\n",
-                      g_fh_n, g_fh_ms[g_fh_n / 2], g_fh_ms[p99], g_fh_max, gt20, gt33, gt50, g_fh_max_gpu, g_fh_max_wait);
-            g_fh_n = 0; g_fh_max = g_fh_max_gpu = g_fh_max_wait = 0;
+            d3d12_log("[perf] ml1140 frames %d: p50 %.1fms p99 %.1fms worst %.1fms | >20ms %d >33ms %d >50ms %d | worst frame: gpu %.1fms cpu-wait %.1fms"
+                      " | %.0f draws/frame (max %ld) at %.1f fps\n",
+                      g_fh_n, g_fh_ms[g_fh_n / 2], g_fh_ms[p99], g_fh_max, gt20, gt33, gt50, g_fh_max_gpu, g_fh_max_wait,
+                      (double)g_fh_draws / (double)g_fh_n, g_fh_max_draws,
+                      (g_fh_t0 && now.QuadPart > g_fh_t0)
+                          ? (double)g_fh_n * (double)fq.QuadPart / (double)(now.QuadPart - g_fh_t0) : 0.0);
+            g_fh_n = 0; g_fh_max = g_fh_max_gpu = g_fh_max_wait = 0; g_fh_draws = 0; g_fh_max_draws = 0; g_fh_t0 = 0;
         }
         g_perf_ecl = g_perf_signals = g_perf_waits = g_perf_polls = g_perf_qwait_sleeps = 0; g_perf_wait_ticks = g_perf_sig_lat_ticks = 0; g_perf_sig_lat_n = 0;
         /* ml1430: CLOSE THE REPORT WINDOW -- restoring what ea22407a deleted.
