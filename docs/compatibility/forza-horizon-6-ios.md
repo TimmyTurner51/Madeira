@@ -5429,3 +5429,96 @@ variable in the retention A/B, and this campaign has already been burned by exac
 (the upscaler confound, the L1 config confound). It belongs in its own patch and its own
 package, and it should go upstream, because on a native Windows host the tripwire is
 currently missing without any diagnostic — the opposite of what a guard page is for.
+
+### 9.67 `MADEIRA_X64_IMAGE_NOCOPY=1` is what gets the game into the world (2026-11-29, measured on device)
+
+The pool-exhaustion blocker that §9.44–§9.47 chased through two config layers is
+closed by a single setting, and it was already in the file the whole time — set to `0`.
+`Documents/Data/Application/EDAFB512-.../Documents/madeira.cfg:12` reads
+`env.MADEIRA_X64_IMAGE_NOCOPY = 0`, and `[madeira-env] ml1062
+MADEIRA_X64_IMAGE_NOCOPY=0` confirms the runtime resolved exactly that. The `[game-cfg]`
+layer overrides `pool=896` but never mentions NOCOPY, so `madeira.cfg` is the operative
+source and setting it to `1` takes effect without touching the other layer.
+
+Two runs, same binary, same `ml1441` FEXCore component, same ~5 min drive, differing in
+one digit:
+
+| | NOCOPY=0 (§ earlier this session) | NOCOPY=1 (control arm) |
+|---|---|---|
+| `presents=` | **0** | **6603** |
+| `[jit-pool] EXHAUSTED` | 4 | **0** |
+| failing image | FSR upscaler, `want=0x1558000`, `bump=0x30000000/0x30000000` | — |
+| ml1140 hitch windows | none | present |
+
+With NOCOPY=0 the loader copies each PE image into a pool whose bump pointer is already
+at `0x30000000/0x30000000`; the 21.8 MB `amd_fidelityfx_upscaler_dx12.dll` is refused and
+the process never presents. With NOCOPY=1 the images map directly, the bump pointer is
+never asked for `0x1558000`, and the session runs to 6,603 presented frames and grows
+steadily (1479 at 60 s → 3210 at 90 s → 4790 at 120 s → 5664 at 150 s → 6603 at 210 s).
+
+**This is the first measured run that reaches rendering since the pool work began**, so it
+also finally produces the evidence §9.38/§9.53 wanted. The ml1140 windows from this arm
+show `gpu done this frame 8.9–9.6 ms` against frame times of 46.5, 81.3, 1550.8 and
+523.1 ms with `cpu-wait 0.0–0.7 ms`. The GPU finishes in under 10 ms on every sampled
+frame, so the frame time is not GPU work and not waiting on the GPU; it is produced
+before the GPU is asked. That is consistent with the earlier CPU-bound finding and with
+§9.60/§9.61, and it retires "the D3D12 layer is the 22 ms throttle" as an FPS story.
+
+**Correction to §9.53's "pool is not the FPS lever".** That entry is right that freeing
+image copies does not speed FEX up, and this run does not contradict it: the win here is
+*admission*, not throughput. But the distinction matters operationally — a config that
+cannot boot cannot be profiled, so NOCOPY=1 is a precondition for every remaining
+measurement, not an optimisation.
+
+### 9.68 The retention A/B fails the boot test: retained arenas starve the image pool (2026-11-29, measured on device)
+
+The `0002` retention patch is functionally correct — §9.65's lifetime audit holds and the
+mechanism demonstrably runs — but enabling it at this stub population **stops the game
+booting**. This is the experiment §9.64 built the A/B for, and the answer is negative.
+
+Both arms use the same `ml1441-poolretain` component, the same `NOCOPY=1`, and the same
+drive script; only `env.FEX_POOL_RETAIN` differs.
+
+| | arm A: `FEX_POOL_RETAIN=0` | arm B: `FEX_POOL_RETAIN=1` |
+|---|---|---|
+| `presents=` | **6603**, rising 1479→3210→4790→5664→6303→6603 | **10**, frozen at 10 for 30 s, 60 s and 90 s |
+| `[jit-pool] EXHAUSTED` | 0 | **2** |
+| `[pool-retain] adopted=` | absent (switch off) | 531369 |
+| arenas reached | 387 | 56, then stopped |
+| `hits` / `rips` / `real_compiles` | 5,111,808 / 4,498,878 / 865,992 | 786,432 / 499,056 / 148,215 |
+| tail free list | `free_left=70`, cycling | `free_left=63`, then `tail CAP: refusing` |
+
+Arm B dies at log line ~19,910 of 33,446, before the world. The refusals are for images
+of only `0xe0000` (917 KB) and `0x90000` (590 KB) — the pool is not short of a big
+allocation, it is simply full — and the allocator says so explicitly:
+`[jit-pool] tail CAP: refusing 0x2000000 (cap 0x1000000, tail_resv=0x5000000)`.
+
+**Mechanism.** `AdoptPooledStubsFrom` moves arena ownership to the new map, which is
+exactly what makes the patch work (a retained stub must keep its backing memory). The
+same ownership move is what makes the memory unreclaimable: before the patch, a code
+buffer rollover destroyed the old map and its arenas returned to region C; after the
+patch, those arenas stay live forever. At 531,369 adopted stubs × ~289 B the retained set
+is roughly 150 MB held out of the region permanently, and the image loader carves from
+the same region. Arm A's 387 arenas are benign precisely because they are recycled —
+the counter keeps climbing while the bytes are handed back. Arm B's 56 arenas are a
+different thing: they are the whole live set, and it never shrinks.
+
+**Why the earlier arm looked like a pass.** The first run this session
+(`FEX_POOL_RETAIN=1`, `NOCOPY=0`) also reported `adopted=547124` and was scored PASS by
+`tools/local/fh6-run-verdict.py`, which is correct on its own terms — the verdict
+deliberately answers only "did the mechanism engage", not "is it faster". It engaged. It
+just engaged into a config that was already out of pool, so nobody could see the cost.
+The control arm is what exposed it: with boot fixed, retention alone still fails.
+
+**Consequence for `0002`.** The patch cannot ship enabled. The safe form needs a bounded
+retained set rather than whole-map ownership transfer — a byte cap with oldest-arena
+eviction, so retained memory is a fixed budget that cannot starve the image loader, and
+so `AdoptPooledStubsFrom` can decline when the budget is spent. `check-retention-patch.py`
+should then pin that bound, because it is the invariant whose absence made this fail.
+Until then `ml1441` stays a diagnostic package and the working device config is
+`NOCOPY=1` / `FEX_POOL_RETAIN=0`.
+
+**What survives.** The compile-count comparison the A/B was built to make is still
+unmade, and the numbers above cannot make it: arm B never reached the workload, so its
+148,215 compiles are a truncated prefix of arm A's 865,992, not a saving. The retention
+prize (§9.62's 20–45%) remains unmeasured rather than disproven.
