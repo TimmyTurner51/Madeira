@@ -3901,3 +3901,64 @@ enabled/disabled choices are lost and a **different build than intended can run
 for a whole session** -- measured, a session ran `Madeira-D3D12-v4` while the
 tool reported v5 active. The installer now normalizes every layout entry to
 `{source, dest}` and validates the full component schema before pushing.
+
+### 9.38 Measured: the D3D12 worker cost is **~4 ms/frame, not the ~122 ms/frame** the goal names (2026-11-29 on-device)
+
+The `ml1119` caller-thread line and the encode split have been in the build for
+many sessions; read over the whole in-world run (73 report windows, `D3D12-v6`,
+`FEX_DYNAMICL1CACHE=0`) they give the D3D12 layer's per-frame cost directly:
+
+| metric | median | min | max |
+| --- | --- | --- | --- |
+| frame time | 55.9 ms | 16.7 ms | 1329.7 ms |
+| `ExecuteCommandLists` (caller thread) | **0.35 ms** | 0.00 | 3.53 |
+| `Present` (caller thread) | 0.01 ms | 0.01 | 0.07 |
+| Metal encode calls (worker) | 2.19 ms | 0.03 | 3.60 |
+| encoder open+end (worker) | 2.65 ms | 0.10 | 4.15 |
+| encode calls per frame | 235 | 6 | 328 |
+
+**D3D12 total ≈ 4.2 ms of a 102 ms mean frame (4.1 %).** The caller thread is
+essentially free (0.36 ms); the cost is 235 Metal encoders replayed at ~12 µs
+each. Whatever produced the ~122 ms/frame figure, it is not this build and not
+this path — a 122 ms D3D12 worker would be 30x every encode in the frame.
+
+Note the shape of the frame-time column: median 55.9 ms against a mean of
+102.2 ms. The mean is dominated by the tail, which is the §9.35 finding (88.2 %
+of hitch time is guest code) and not something the D3D12 layer can fix.
+
+### 9.39 `FEX_DYNAMICL1CACHE=1` still fails on this build, but not with the storm (2026-11-29 on-device)
+
+Re-tested against `ml1341` + `D3D12-v6`, one line changed from the working
+configuration:
+
+| `FEX_DYNAMICL1CACHE` | result |
+| --- | --- |
+| `0` | reaches the world, streams it, 73 report windows (§9.35). |
+| `1` | the early screens work (`Start Game`, the save chooser, the Main Menu all reached), then **Wine exits with code 0** during the world load. Peak L1-miss rate 1.86M/s — nowhere near the 10.9M/s storm of 2026-11-27, so this is a *different* failure, not a recurrence. |
+
+So the flag has at least two distinct failure modes on this build. `0` remains
+the only verified-working setting, and that is a standing performance cost: the
+dynamic L1 table is FEX's own cache-growth heuristic, so the configuration that
+works is running with a fixed-size L1.
+
+Two properties of the dynamic path that matter for whoever picks this up:
+
+1. **A size change does not rehash.** The table is addressed by
+   `Address & L1PointerMask`, so when the mask widens from `N-1` to `2N-1`
+   (or narrows back) up to half the resident entries sit at an index the lookup
+   path will never consult. This self-heals, because a miss re-adds the entry,
+   but it converts one resize into a burst of up to `CurrentL1Entries`
+   lookups — and the grow/shrink heuristics are hysteretic, so an operating
+   point near either threshold converts the burst into a steady cost.
+2. **The `[l1-miss]` top-RIP histogram cannot answer "which RIP" as built.**
+   It holds four slots, replaces them with the most recently seen distinct
+   misses, and therefore reports counts of ~65 out of the 1,048,576 misses
+   between prints (`top miss_rip[0]=0x7062e30000x41`). Those are "recent", not
+   "hottest" — the earlier reading that one RIP held ~all of the storm was
+   never something this instrument could demonstrate. Deciding the one-RIP vs
+   2MB-congruence question needs a real histogram (fixed slots that only give
+   way to a strictly larger count), not this.
+
+Also worth recording: `FEX_SMCCHECKS=full` is deliberate. §9.31's block-level SMC
+validation patch is what makes full mode correct *and* affordable for FH6; a
+cheaper mode is not a free win here and would trade correctness for the CPU time.
