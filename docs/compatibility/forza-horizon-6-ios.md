@@ -1687,6 +1687,52 @@ Two things follow, and neither is comfortable:
   was added to separate those two, and the follow-up run aborted before reporting. **No
   result yet.**
 
+**CORRECTION (2026-11-29): the table above is stale by about four days, and
+three of its six rows are wrong.** Verified against `FEX/` at `182c9afda`, by
+symbol, not by memory:
+
+| claim in the table | verdict | where it actually is |
+| --- | --- | --- |
+| `FEX_POOL_CLONE` absent | **wrong — present and in use** | `FEXCore/Source/Interface/Core/Core.cpp:359,1775-2190`; `env.FEX_POOL_CLONE = 1` in `configs/madeira.fh6-verified.cfg:44`. The `libarm64ecfex-poolclone.dll` named above does not exist even in the reference (`bin/` holds only `libarm64ecfex.dll`) |
+| `FEX_FH6_FASTUD` absent | **wrong — ported under another name** | `FEX_FAST_UD`, `JIT/MiscOps.cpp:84-96`, `ARM64EC/Module.cpp:795-812`, `Dispatcher.cpp:791-805` |
+| `FEX_FH6_SPINSAMPLE` absent | **right, and it should stay absent** | Android-only (a `NtSuspendThread` sweep writing to `Z:\storage\...`); suspending arbitrary threads is both unavailable and hazardous on iOS |
+| `FEX_FH6_STATS` absent | **right, but redundant** | our own `[CB_SUMMARY]`, `[l1-miss]`, `[pool-slot]`, `[gen]`, `[gen-sweep]` answer the same questions |
+| `FEX_DISKCACHEMAXFILESIZE` absent | **right, but a non-feature** | it is in the reference's `README.md:87` only; this FEX lineage has no disk cache at all to cap |
+| cross-thread debug-register lookup | **right, and not a `0004` feature** | self-documented at `ARM64EC/Module.cpp:2038-2061` |
+
+Commit `63fe537b7` (2026-11-26) had already ported most of reference `0004`;
+`57489d3e1`/`182c9afda` added chained growth. So "the reference's load-bearing
+pieces are the ones we do not have" does not survive verification. Of the
+load-bearing `0004` mechanisms — batched SMC, stash reuse, chained growth,
+HostCode-only linking, `FEX_POOL_CLONE` templates, L2 fill, identity-copy elision,
+`FAST_UD` — exactly two are genuinely missing:
+
+1. **`OnCodeBufferAllocated` de-duplication (ref F12).** `Core.cpp:894-903`
+   appends every buffer to `CodeBufferList` with no map comparison. Both consumers
+   (`InvalidateCodeBuffersCodeRange` `:3279`, `InvalidateCodeBuffersBlock` `:3364`)
+   take the write lock **once per buffer**, so with chain growth on, a 4-buffer
+   chain sharing one map pays 4 acquisitions per protection change. ~6 lines,
+   and its cost *grows* with the ports already shipped.
+2. **Overflow continuation (ref F11).** `StartOverflowCodeBuffer`
+   (`CPUBackend.cpp:793`) has **zero call sites** — verified by grep. Both
+   "buffer full" sites still `ClearCodeCache` (`JIT.cpp:1317`, `:1561`), so every
+   exhaustion costs a whole-process L1/L2 flush plus `ResetCallRetStack`.
+
+Two claims about F11 that were checked and did **not** hold: it does not
+self-deadlock (the `LatestMutex` is taken in a scoped block at `:795-798` and
+released before `AllocateNew` is called), but its default budget is **1024 MB**
+at `:809` where the iOS path uses **128 MB** at `:749` — a real inconsistency to
+fix if it is ever wired.
+
+**Most important consequence for §12/§13:** nothing in reference `0004` fixes the
+boot-time JIT pool exhaustion, and two of its mechanisms make it worse by design
+(chain growth and overflow continuation both exist to *retain* memory). The lever
+that matches the evidence is `FEX_MAX_POOL_ARENAS` — `FEX_POOL_CLONE` arenas are
+4 MB each carved from the same 768 MB pool, 64 by default = **256 MB, a third of
+the budget**, and `src/LookupCache.h:136-148` already records that at 84 arenas
+every later 4 MB carve was refused (265k `[jit-pool] TAIL REFUSED`). The verified
+config does not set it, so the default 64 applies.
+
 ### 4ak. The reference's root cause is REAL and the app ships the broken copy
 
 Asked directly "does the DroidDeck code hide FEX from file/module queries?", so here is
@@ -6091,8 +6137,9 @@ digits; the time is spent before submission. That is the §9.70 conclusion again
 
 ## 12. Where the frame time actually goes (2026-11-29, working baseline)
 
-Measured on the §11 baseline: 294 s, 600 presents, median window 56.8 fps,
-worst frame 2976.6 ms.
+Measured on the §11 baseline: 294 s, 11,566 presents at 240 s (the `+600` in the
+`[promote]` lines is a *per-10 s window* delta = 60 fps, not a session total),
+median window 56.8 fps, worst frame 2976.6 ms.
 
 ### 12.1 Not the D3D12 layer, and not compile volume
 
@@ -6234,3 +6281,343 @@ an untested address change is how a booting run becomes a non-booting one. The
 evidence above is what a targeted experiment needs: log pool placement, then
 place the overflow band relative to the pool's actual end rather than at a fixed
 address.
+
+## 13. Settings entry: the crash is `COMCTL32.345`, and it is a packaging gap (2026-11-29)
+
+The operator reported "settings entry causes a stall until it eventually crashes."
+It was logged, in the run that the `default-buffer-swap-wire=1` experiment had
+left running (`/tmp/fh6-now.txt`, 12,592,306 bytes, 12:27:06 → 12:39:31). The
+session was healthy — **19,073 presents, 56-60 fps** — right up to the settings
+screen, and then it was not.
+
+### 13.1 The actual chain, in order
+
+```
+12:38:01.7  [sock-tl] ... total=4397.2ms ... fate=upgrade-sent      <- 4.4 s socket stall
+12:38:02.0  [fault_rip] rip=0x143600130 addr=0x10 kr=INVALID_ADDRESS  <- first fault
+            [mach_exc] UNHANDLED #1 pc=0x130b81878 addr=0x10 x18=0x0
+            [guest-regs] rax=0x2 rcx=0x766684b8d0 rdx=0x708e4be900
+            [guest-obj] rcx vt=0x1466b6768  (fh6.exe RVA 0x66b6768)
+            [guest-mem] [rcx+0] = 466b6768 00000001 65d5c160 00000076 ...
+12:38:08.2  [fault_rip] cnt=3 rip=0x160e1b9dc addr=0x708dcc3f20 kr=PROTECTION_FAILURE
+12:38:08.2  [stack-ovf] StackBase=0x708e4c0000 StackLimit=0x708dcc4000
+            [fault_rip] guest-obj rdx=0xc00000fd   <- STATUS_STACK_OVERFLOW
+            [rip-leak] guest RIP 0x160e1b9dc IS POOL addr          <- x86 decoder on ARM64
+12:39:31    [waiters] parked=12 over60s=8 (age 87-115 s), then dead
+```
+
+The stall is **not** a hang we caused and then failed to break: between 12:38:02
+and 12:38:08 the game is executing its own exception path, and the 87-115 s of
+parked waiters afterwards is that path flailing on a stack it has already
+overflowed. `[rip-leak]` is the end state, not the beginning: the guest RIP has
+become a FEX pool address, so the "x86" bytes in `[guest-x86-post32]`
+(`e0 03 08 aa fd 7b 42 a9 ...`) are in fact ARM64 — the crash dump is decoding
+host code as x86, and every register printed after that point is meaningless.
+
+### 13.2 `COMCTL32.dll.345`, 1,042 times
+
+Three lines above the overflow, and then again through the run:
+
+```
+wine: Call from 0000000160DD6724 to unimplemented function COMCTL32.dll.345, aborting
+```
+
+`grep -c` on the log: **1,042**. Ordinal 345 is `TaskDialogIndirect`; ordinal 344
+is `TaskDialog`. FH6 calls it on this path, Wine cannot resolve it, and the
+unimplemented-stub path aborts the calling thread. §9.42 already identified this
+same abort at boot; what is new here is that it is *also* what settings entry
+does, and that it repeats a thousand times instead of once, which is what turns
+it from "process exits" into "stall, then stack overflow, then exit."
+
+### 13.3 Why it cannot resolve, and this is the real defect
+
+FH6's own embedded manifest asks for it explicitly:
+
+```xml
+<dependency><dependentAssembly>
+  <assemblyIdentity type="win32" name="Microsoft.Windows.Common-Controls"
+    version="6.0.0.0" processorArchitecture="*" publicKeyToken="6595b64144ccf1df"/>
+</dependentAssembly></dependency>
+```
+
+Activation-context resolution is implemented here (`wine/dlls/ntdll/actctx.c`)
+and it is the standard Wine mechanism: `lookup_winsxs()` scans
+`C:\windows\winsxs\manifests` for a name matching
+`<arch>_<name>_<token>_<major>.<minor>.*.*_<lang>_*.manifest`, then
+`get_manifest_in_manifest_file()` maps the assembly's `<file name="comctl32.dll">`
+to a real module. That means the assembly has to exist twice on disk: a manifest
+in `winsxs\manifests`, and the DLL beside it.
+
+Neither half is shipped:
+
+| module | built? | RT manifest | `TaskDialogIndirect` |
+| --- | --- | --- | --- |
+| bundle `arm64ec-windows/comctl32.dll` | yes (1,966,080 B) | probe only | **absent** |
+| `dlls/comctl32_v6` → `comctl32_v6.dll` | **no — never built** | v6 assembly + `<file name="comctl32.dll">` | **ordinal 345** |
+
+`wine/loader/wine.inf.in` lists `11,,comctl32_v6.dll,-` in two places, so the
+tree has always *intended* to install it; `tools/build/build-wine.sh` only builds
+headers out of `build-arm64ec`, and `find wine/build-* -name 'comctl32_v6.dll'`
+was empty in all three trees. So the app requests v6, there is no assembly with
+that identity to satisfy it, and the loader quietly falls back to the plain
+`comctl32.dll` — the trimmed 71-export build that has no ordinal 345.
+
+**So this is a packaging gap, not a guest bug and not a translation bug.** The
+guest is entitled to that export.
+
+### 13.4 The fix, built and verified offline
+
+`make -C wine/build-arm64ec dlls/comctl32_v6/all` builds cleanly (5,242,880 B,
+420 exports, 126 named, RT manifest present, `OrdinalBase=2`):
+
+```
+ordinal 344 <- TaskDialog
+ordinal 345 <- TaskDialogIndirect
+```
+
+That is exactly the pair FH6 asks for. Note `OrdinalBase=2`: the export-table
+index for `TaskDialogIndirect` reads 343, and `2 + 343 = 345` — read the base, or
+the ordinal check will look off by two.
+
+### 13.5 The install attempt that did not boot — and what it does and does not prove
+
+Packaged with `tools/wcp/make-builtin-wcp.sh` (1.2 MB) and installed with
+`tools/local/wcp-install-offline.py --enable`, the next launch failed:
+
+```
+[jit-pool] EXHAUSTED (image 0x71d5290000+0x950000): want=0x954000
+           bump=0x2feec000/0x30000000 ... FAILING the load
+[jit-pool] shell32.dll / dinput8.dll / advpack.dll: no JIT-pool copy ...
+[Wine ntdll/server] process_exit_wrapper(-1073741515)   <- 0xC0000135
+[exit-report] status=0xc0000135
+```
+
+with ~60 repeated `[file-fail] ... NtCreateFile ... comctl32.dll` probes before
+it. The pool was at 767 MB of 768 MB, which is §9.42's documented boot failure
+arriving on its own schedule, so **this run does not by itself convict the new
+DLL** — the honest statement is that it is unattributed, not that it is proven
+harmless or proven guilty. Two things are worth noting for the next attempt:
+
+1. The failure mode is `STATUS_DLL_NOT_FOUND` via pool exhaustion, and the v6
+   module is **+3.3 MB** larger than the base it replaces, loaded several times
+   per session (`[jit-pool] image ... (comctl32.dll)` appears four times in one
+   healthy run). On a 768 MB pool that already touches 767 MB, size is not free.
+2. The override never appears to have been *found* — every probe is
+   `C:\windows\system32\comctl32.dll` and friends returning
+   `0xc0000034`. A component on `WINEDLLPATH` that the loader probes but never
+   opens is a packaging-layout problem in its own right, independent of the DLL.
+
+The component was disabled immediately and the baseline re-verified rather than
+left in an unknown state: **7,218 presents and climbing at 180 s**, base
+`comctl32.dll` loading normally from the bundle.
+
+### 13.6 What this means for the next attempt
+
+The ordinal is the requirement; how it is delivered is an implementation choice
+with very different risk:
+
+- **Replace the base DLL** (what was tried). Correct by construction — the module
+  the game already loads gains the export, no actctx dependency. But it grows the
+  module 2.7x and depends on a component layout the loader did not resolve here.
+- **Ship the v6 assembly properly** — `winsxs\manifests\<id>.manifest` plus the
+  DLL under `winsxs\<id>\comctl32.dll`. This is the mechanism the manifest asks
+  for and adds nothing to any module the game already loads. It is more files.
+- **Add 344/345 to the trimmed base.** Smallest delta and no new assembly. Needs
+  `taskdialog.c` plus the `SysLink` class in the base build, which is exactly the
+  source set `dlls/comctl32_v6` already carries.
+
+Whichever is chosen, the check is the same and it is cheap: a settings entry that
+produces `0` matches for `COMCTL32.dll.345` in the log, and a session that does
+not end in `STATUS_STACK_OVERFLOW` / `[rip-leak]`.
+
+### 13.7 The non-booting attempt: attributed, and it was the override after all
+
+§13.5 called the failure unattributed and §13.7's first draft guessed it was
+independent of the DLL. **Both were wrong, and the second draft was written on
+weaker evidence.** The comparison that settles it is copy counts per module:
+
+| | healthy run | failed run |
+| --- | --- | --- |
+| distinct maxima | 6 (`ws2_32`, `wintrust`, `winmm`, `wininet`, `windowscodecs`) | **62 `comdlg32`, 44 `shell32`, 40 `winmm`, 40 `shlwapi`, 39 `dinput8`** |
+| total image copies | 388 | 354 (in a run that died early) |
+| `comctl32.dll` pool copies | **6** | **0** |
+| `comctl32.dll` ever an image | yes, 6× | **never** |
+| unloads / unmaps | — | **0** |
+
+Three candidate causes, all eliminated from the log first:
+
+| candidate | present? | evidence |
+| --- | --- | --- |
+| `FEX_POOL_RETAIN` unbounded retention | **no** | 0 occurrences of `pool-retain` |
+| pool-clone arena residency (256 MB of 768) | **no** | no `[pool-slot]` line was ever printed; FH6 died during startup |
+| `MADEIRA_X64_IMAGE_NOCOPY=1` missing | **no** | present in the `[madeira.cfg]` echo and it still exhausted |
+
+**The mechanism.** The replacement `comctl32.dll` was packed at
+`files/lib/wine/arm64ec-windows/comctl32.dll`, but the builtin component layout the
+app resolves is `Components/<id>/pe/arm64ec-windows/` — that path is stated in
+`tools/wcp/make-builtin-wcp.sh`'s own header and the package violates it. So the
+override was never found: **zero** pool copies, and 56 failed `NtCreateFile`
+probes for `comctl32.dll` on every Windows search path.
+
+A module that every one of shell32 / comdlg32 / shlwapi / shdocvw / cryptui /
+mlang imports then could not load, and each consumer load was **retried from
+scratch**: a fresh image window, a fresh pool copy, and no unload anywhere in the
+run. `shell32` alone was mapped 44 times at successively lower bases —
+
+```
+image 0x71fe560000+0x950000 (shell32.dll) → used=0x197c000   (25 MB)
+image 0x71fa0f0000+0x950000 (shell32.dll) → used=0x5f1c000   (95 MB)
+image 0x71f94e0000+0x950000 (shell32.dll) → used=0x6b3c000  (107 MB)
+image 0x71f8800000+0x950000 (shell32.dll) → used=0x7830000  (120 MB)
+```
+
+— always from the identical loader stack (`0x108a80000+0x1eeb4c …`). That is the
+410 MB `[pool-img-top]` attributed to shell32, and 44 copies × 7.3 MB accounts for
+it without needing any other explanation.
+
+**So: not the DLL's size, and not a pre-existing pool bug.** The retry loop is a
+*consequence* of the unresolvable override, and the pool exhaustion is a
+consequence of the retry loop. Two lessons worth keeping:
+
+1. **The counter is cumulative.** `ios_pool_img_top[].bytes` is incremented with
+   `+=` and `ios_pool_img_dump()` labels it "cumulative pool bytes copied"
+   (`virtual_ios.c:3807-3850`). It measures how many times an image was copied,
+   not how much is resident. Read it that way or the numbers make no sense
+   (410 MB for a 7 MB DLL).
+2. **A module that fails to resolve is far more dangerous than one that is merely
+   large**, because the cost is paid per consumer retry, not once. Any component
+   override should be validated by `grep -c '(name.dll) → pool'` being non-zero —
+   zero copies for a module the title needs is the failure signature to look for
+   first, and it is checkable in 10 seconds.
+
+## 14. Why the comctl32 override crashed at boot, and what actually fixed it
+
+Section 13 built the fix and section 13.7 got the component to load. It then crashed
+the guest **at boot, before a single present**, in two consecutive runs. The cause was
+not the TaskDialog code and not the override mechanism. It was the **debug sections the
+build tree emits**.
+
+### 14.1 The A/B that isolated it
+
+`thermal=serious` was present in both the healthy run and the failures, so heat was
+eliminated as the variable. The only difference left was whether the override was
+enabled:
+
+| run | override | presents @150s | `fault_rip` | `process_exit_wrapper` |
+|---|---|---|---|---|
+| control | **off** | 6,600 | **0** | 0 |
+| 1.16 (with fix) | on | 0 | 19 | 2 |
+| retry (with fix) | on | 0 | 17 | 2 |
+| 1.17 (rebuild, **no** fix) | on | 0 | 17 | 2 |
+| 1.18 (with fix, **stripped**) | on | 6,669 | **0** | 0 |
+
+The third row is the important one. `1.17` contains no TaskDialog code at all, and its
+`.text` is **byte-identical to the shipped DLL** (both 589,824 B), yet it crashed with
+the same 17 faults. That exonerates the patch and points at the only thing all three
+failing packages shared: the file itself.
+
+### 14.2 What differed
+
+The build tree emits **14 sections**; the shipped DLL has **8**. The extra six are
+`.debug_info`, `.debug_abbrev`, `.debug_line`, `.debug_str`, `.debug_aranges` and
+`.debug_ranges`, which take the file from 1,966,080 B to 4,325,376 B. The crash
+signature is a use-after-free (`process_exit_wrapper(-1073741819)` then
+`brk #0xb001` with `guest_rip=0x0`), not a missing export — the module's own code never
+ran far enough to matter.
+
+Note the earlier suspicion in section 13 that this might be the `0001` import-thunk
+prologue problem was **wrong**: `pe-thunks.py` reports `hotpatch=0 bare-ff25=0` for both
+DLLs, identical shape. Only `kernel32` is affected by that warning.
+
+### 14.3 The fix
+
+Strip at package time. `tools/wcp/make-builtin-wcp.sh` now runs `llvm-strip
+--strip-debug` on every DLL it packages, which reproduces the shipped section table
+exactly:
+
+| build | file | `.text` | sections |
+|---|---|---|---|
+| shipped | 1,966,080 | 589,824 | 8 |
+| rebuild, unstripped | 4,325,376 | 589,824 | 14 |
+| rebuild **with fix**, unstripped | 4,587,520 | 655,360 | 14 |
+| rebuild **with fix**, stripped | 2,031,616 | 655,360 | **8** |
+
+The stripped artifact is `shipped + exactly .text growth`, with the same eight sections
+in the same order. It boots with 6,669 presents and 0 faults.
+
+**Rule:** a `Wine-Builtin` override is only a minimal delta when its section table
+matches the shipped image. Strip it, and gate on the table matching —
+`tests/host/check-comctl32-taskdialog.py` now fails any DLL whose section set differs
+from the shipped one (mutation-tested against both the unstripped fix and the no-fix
+control). Two entire launches were burned on a 2.4 MB pile of debug info.
+
+## 15. The steer valve cannot help FH6, and the reason is by design
+
+Section 12 recorded the footprint stepping 1.3 -> 2.45 GB and the hitch rate tripling
+(2.04 -> 7.48 per 10 s), and attributed the step to **11 failed steer allocations**. That
+attribution was right about the count and wrong about the cause, in a way worth writing
+down because the first reading of the evidence pointed at a plausible-looking bug.
+
+### 15.1 What the log first looked like
+
+Every attempt fails, and 0 bytes are ever steered:
+
+```
+[steer] #1..11 size=0x4af0000.. reserved_total=0MB armed=va-pressure -> FAILED, falling back 0x0
+[va-scan] FAILED window=0x7400000000..0x7800000001 ... tries=0 skips=0
+          | seen=0x7400000000..0x73ffff0000 ... stop=window<size@entry(bottom-up)
+[va-scan] ml749 INVERTED WINDOW base=0x7400000000 >= end=0x73ffff0000
+```
+
+`tries=0 skips=0` plus an inverted window reads as "the window is misconfigured" — the
+steer fallback base `0x7400000000` sits 64 KB above `ios_furniture_ceiling`
+(`0x73ffff0000`), and if `limit_high` is dropped the clip to the ceiling collapses the
+range. That was the working hypothesis, and it is **wrong**.
+
+### 15.2 Why that reading is unsound
+
+`ios_scan_base`, `ios_scan_end` and `ios_scan_stop` are **process globals**, not
+per-call state. A concurrent FEX-arena scan legitimately has the window
+`0x705325c000..0x73ffff0000`, and it overwrites those globals between the steer thread
+setting them and the FAILED line printing them. The giveaway is the mixed line above:
+base `0x7400000000` belongs to the steer request, end `0x73ffff0000` belongs to the arena
+request. The printed window (`0x7400000000..0x7800000001`) is in fact a perfectly valid
+16 GB range, and `tries=0` came from the other thread.
+
+**Do not read `seen=`/`stop=` from a `[va-scan]` line on a multi-threaded title.** Use
+`[slot#N]`, which is a direct `mach_vm_region` walk and cannot race.
+
+### 15.3 What the authoritative probe shows
+
+```
+[slot#1] 0x7400000000+16GB CLEAR                    (periodic, at boot)
+[slot#1] 0x7400000000+16GB DIRTY regions=5 occupied=16384 MB
+         first=0x73ffff0000+0x2aaa40000             (jumbo reserve failed)
+[slot#2] 0x7800000000+16GB DIRTY regions=1 occupied=19797 MB
+[slot#3] 0x7c00000000+16GB DIRTY regions=2321 occupied=16384 MB   (FEX arena)
+```
+
+Slot#1 is **100 % occupied** — 16,384 MB of 16 GB — and its first occupant starts at
+`0x73ffff0000`, 64 KB *below* the slot, which is the ml106 guard-style packing signature
+(a 10.9 GB reserve overhanging its slot by 64 KB). So the steer valve's second range is
+not truncated by a bad bound; every byte of it is already taken by CEF's
+PartitionAlloc pools.
+
+That is **working as designed**, and the source says so: the ml106 comment reserves
+`[0x73ffff0000, 0x78)` for the guard-style pool and `[0x78,0x7C)` plus `[0x7C,0x80)` for
+the off=0 pools, "all three pools fit". The steering valve's own comment already warned
+that "PartitionAlloc owns those slots and could commit into one later". In a CEF title it
+does, immediately, every run.
+
+### 15.4 Conclusion
+
+The steer valve's fallback range is **structurally unavailable in FH6**. It is not a bug
+to fix and there is no spare VA to point it at: usable VA is one ~63 GB window
+(`0x7038000000..0x7fffffffff`), of which the FEX arena takes 16 GB, the CEF pools take
+32 GB, and furniture needs the rest. Retire this lead — the footprint step needs a
+different explanation, and a "fix the steer collision" change would only relocate the
+fallback, not create room.
+
+Instrumentation added meanwhile: `[poolwin]` (`MADEIRA_POOLWIN=1`, off by default) prints
+the pool-band request at each stage. It is only useful together with the caveat above,
+which is why the gate defaults to off.

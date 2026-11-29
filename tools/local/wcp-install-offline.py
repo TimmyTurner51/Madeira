@@ -182,6 +182,44 @@ def dest_key(dest):
     return head + sep + tail
 
 
+def builtin_dest(source, base_name):
+    """Mirror the app's `builtin` layout derivation (WCPComponents.swift).
+
+    A PE override is only found because it is staged at
+    `Components/<id>/pe/<arch>-windows/<dll>` and that `pe/` folder is put *in
+    front of* the app bundle on WINEDLLPATH. The app derives this itself from the
+    package's own paths rather than trusting a profile `target`; writing the
+    profile's `${system32}/...` through verbatim (what this script used to do)
+    produces a component the app lists and enables but never puts on the search
+    path.
+
+    Measured on device 2026-11-29: a comctl32 override recorded as
+    `${system32}/comctl32.dll` was never resolved -- 0 pool copies, and 56 failed
+    `NtCreateFile` probes for comctl32.dll -- while every working builtin records
+    `pe/arm64ec-windows/<dll>`. The game then could not load comctl32 at all,
+    every one of its 44-62 consumers retried from scratch, and the retries ate
+    the 768 MB JIT pool (§13.7).
+    """
+    parts = {p.lower() for p in source.split("/")}
+    for face in ("arm64ec-windows", "aarch64-windows", "i386-windows"):
+        if face in parts:
+            return f"pe/{face}/{base_name}"
+    return None
+
+
+def layout_for(ptype, profile):
+    """state.json `layout` entries, with `dest` derived the way the app does it."""
+    out = []
+    for e in profile.get("files", []):
+        src = e.get("source") or ""
+        base = os.path.basename(src) or os.path.basename(e.get("target") or "")
+        dest = e.get("target")
+        if ptype == "Wine-Builtin":
+            dest = builtin_dest(src, base) or dest
+        out.append({"source": src, "dest": dest})
+    return out
+
+
 def resolve_precedence(state, cid, kind, suffix, want):
     """Disable every enabled component that would shadow `cid`. Returns their ids.
 
@@ -286,10 +324,19 @@ async def main():
         dest = f"{COMP}/{cid}"
         await svc.makedirs(dest)
         for full, rel in payload:
-            target = f"{dest}/{rel}"
+            # The app MOVES a builtin from its packaged path to the loader's
+            # override folder (`pe/<arch>-windows/<dll>`) during install, because
+            # that folder is what WINEDLLPATH is pointed at
+            # (WCPComponents.swift, `if kind == .builtin`). Re-stage it the same
+            # way here, or the component lists as enabled while the loader never
+            # sees the file.
+            staged = rel
+            if ptype == "Wine-Builtin":
+                staged = builtin_dest(rel, os.path.basename(rel)) or rel
+            target = f"{dest}/{staged}"
             await svc.makedirs(os.path.dirname(target))
             n = await push(svc, full, target)
-            print(f"  put {rel} ({os.path.getsize(full)} bytes)")
+            print(f"  put {staged} ({os.path.getsize(full)} bytes)")
         await push(svc, os.path.join(work, "profile.json"), f"{dest}/profile.json")
 
         # Record / update the entry.
@@ -309,16 +356,14 @@ async def main():
                 "type": ptype,
                 "versionCode": profile.get("versionCode", 1),
                 "versionName": name,
-                "layout": [{"source": e.get("source"), "dest": e.get("target")}
-                           for e in profile.get("files", [])],
+                "layout": layout_for(ptype, profile),
             }
             state["components"].append(comp)
         else:
             comp["detail"] = profile.get("description", comp.get("detail", ""))
             comp["fileCount"] = len(payload)
             comp["enabled"] = want
-            comp["layout"] = [{"source": e.get("source"), "dest": e.get("target")}
-                              for e in profile.get("files", [])]
+            comp["layout"] = layout_for(ptype, profile)
 
         for gone in resolve_precedence(state, cid, kind, suffix, want):
             print(f"  disabled {gone}")

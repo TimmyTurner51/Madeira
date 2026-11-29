@@ -33,6 +33,20 @@ for dll in "$@"; do
     [ -f "$dll" ] || { echo "missing $dll" >&2; exit 1; }
     base="$(basename "$dll")"
     cp "$dll" "$WORK/files/lib/wine/arm64ec-windows/$base"
+    # Strip debug sections. A Wine-Builtin override is only a minimal delta from the
+    # shipped DLL when its section table matches it: the build tree emits 14 sections
+    # (six .debug_*), the shipped copy has 8. Shipping the unstripped file crashes the
+    # guest at boot -- 17 fault_rip / 0xC0000005 within ~30s, before any present -- even
+    # for a DLL whose .text is byte-identical to the shipped one, so the debug sections
+    # themselves are the trigger, not the code. See docs sec.14.
+    STRIP="$(command -v llvm-strip || true)"
+    [ -n "$STRIP" ] || STRIP="$ROOT/toolchains/llvm-mingw-20260421-ucrt-macos-universal/bin/llvm-strip"
+    if [ -x "$STRIP" ]; then
+        "$STRIP" --strip-debug "$WORK/files/lib/wine/arm64ec-windows/$base" || {
+            echo "strip failed on $base" >&2; exit 1; }
+    else
+        echo "WARNING: no llvm-strip found; $base keeps its debug sections and may crash the guest" >&2
+    fi
     FILES="$FILES${FILES:+,}
     {
       \"source\": \"files/lib/wine/arm64ec-windows/$base\",

@@ -23284,6 +23284,22 @@ static NTSTATUS map_view( struct file_view **view_ret, void *base, size_t size,
         if (limit_high && (void *)limit_high < end) end = (char *)limit_high + 1;
 
 #ifdef WINE_IOS
+        /* [poolwin] ml2150 probe — gate matches the one before map_view. */
+        {
+            static int pw2_on = -1;
+            static unsigned pw2;
+            if (pw2_on < 0) { const char *e = getenv( "MADEIRA_POOLWIN" ); pw2_on = (e && e[0] == '1'); }
+            if (pw2_on && (ULONG_PTR)limit_low >= 0x7000000000ULL && pw2 < 48)
+            {
+                pw2++;
+                dprintf(2, "[poolwin] clamped start=%p end=%p size=0x%lx limit_high=0x%lx "
+                            "ceiling=0x%lx rev=ml2150\n", start, end, (unsigned long)size,
+                        (unsigned long)limit_high, (unsigned long)ios_furniture_ceiling);
+            }
+        }
+#endif
+
+#ifdef WINE_IOS
         /* WoW64 guest windows: a window is a Wine reserved area, so without
          * this the ordinary furniture search would place 64-bit views inside
          * a 32-bit pseudo-process's [B, B+4G) and starve it.  Requests that
@@ -23420,6 +23436,18 @@ static NTSTATUS map_view( struct file_view **view_ret, void *base, size_t size,
             unsigned int skips0 = ios_va_scan_skips;
 
             ptr = map_free_area( start, end, host_size, top_down, unix_prot, align_mask );
+            /* [poolwin] ml2150 probe — same MADEIRA_POOLWIN gate as above. */
+            {
+                static int pw3_on = -1;
+                static unsigned pw3;
+                if (pw3_on < 0) { const char *e = getenv( "MADEIRA_POOLWIN" ); pw3_on = (e && e[0] == '1'); }
+                if (pw3_on && (ULONG_PTR)limit_low >= 0x7000000000ULL && pw3 < 48)
+                {
+                    pw3++;
+                    dprintf(2, "[poolwin] scan start=%p end=%p %s -> %p rev=ml2150\n",
+                            start, end, start >= end ? "INVERTED" : "ok", ptr);
+                }
+            }
 #ifdef WINE_IOS
             /* the holdback is now a reserved area: place the view there */
             if (!ptr && ios_cage_release_on_exhaustion( start, end, view_size ))
@@ -33083,8 +33111,29 @@ static NTSTATUS allocate_virtual_memory( void **ret, SIZE_T *size_ptr, ULONG typ
 #endif
             if (vprot & VPROT_WRITECOPY) status = STATUS_INVALID_PAGE_PROTECTION;
             else if (is_dos_memory) status = allocate_dos_memory( &view, vprot );
-            else status = map_view( &view, base, size, type, vprot, limit_low, limit_high,
-                                    align ? align - 1 : granularity_mask );
+            else {
+                /* [poolwin] ml2150 probe: gated on MADEIRA_POOLWIN=1. Used to show what a
+                 * pool-band request looks like at each stage. NOTE the [va-scan] "seen="
+                 * and "stop=" fields beside it are NOT reliable for these calls:
+                 * ios_scan_base/ios_scan_end/ios_scan_stop are process globals, so a
+                 * concurrent FEX-arena scan (window ...0x73ffff0000) overwrites them and
+                 * the line mixes two threads' geometry. Trust [slot#N] (a Mach query)
+                 * instead. */
+                static int poolwin_on = -1;
+                static unsigned poolwin_n;
+                if (poolwin_on < 0) { const char *e = getenv( "MADEIRA_POOLWIN" ); poolwin_on = (e && e[0] == '1'); }
+                if (poolwin_on && limit_low >= 0x7000000000ULL && poolwin_n < 48)
+                {
+                    poolwin_n++;
+                    dprintf(2, "[poolwin] #%u base=%p size=0x%lx limit_low=0x%lx limit_high=0x%lx "
+                                "ceiling=0x%lx rev=ml2150\n", poolwin_n, base,
+                            (unsigned long)size, (unsigned long)limit_low,
+                            (unsigned long)limit_high,
+                            (unsigned long)ios_furniture_ceiling);
+                }
+                status = map_view( &view, base, size, type, vprot, limit_low, limit_high,
+                                   align ? align - 1 : granularity_mask );
+            }
 #ifdef WINE_IOS
             /* ml1310: no room for a whole big placeholder: its first step, the rest lazily */
             if (status == STATUS_NO_MEMORY && !base && !is_dos_memory && (vprot & VPROT_FREE_PLACEHOLDER) &&
