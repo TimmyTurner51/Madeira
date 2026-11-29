@@ -78,14 +78,15 @@ def reported_total(text):
     if rc != 0:
         return None, rc, out
     for line in out.splitlines():
-        if "D3D12 layer CPU per frame:" in line:
-            return float(line.split(":")[1].split("ms")[0].strip()), rc, out
+        if "D3D12 layer CPU per frame" in line:
+            # "… per frame (median of N windows): 18.9 ms" or "… per frame: 18.9 ms"
+            return float(line.split(":")[-1].split("ms")[0].strip()), rc, out
     return None, rc, out
 
 
 rc, out = summarise(LOG)
 check("tool exits 0 on a trustworthy synthetic log", rc == 0, out)
-check("a total is reported", "D3D12 layer CPU per frame:" in out, out)
+check("a total is reported", "D3D12 layer CPU per frame" in out, out)
 
 reported, _, _ = reported_total(LOG)
 check("total equals encode + replay + reset waits", reported is not None

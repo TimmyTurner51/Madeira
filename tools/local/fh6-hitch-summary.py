@@ -61,7 +61,7 @@ def main():
     a = ap.parse_args()
 
     hitches, windows, rate, m109 = [], [], [], []
-    layer = {}
+    layer = {"enc": [], "rep": [], "rst": [], "wrk": [], "draws": [], "waits": [], "jobs": []}
     with open(a.log, "r", errors="replace") as f:
         for line in f:
             if "ml1140 hart" in line or "ml1140 hitch" in line:
@@ -101,24 +101,23 @@ def main():
             elif "encode split per frame" in line:
                 m = ENCODE.search(line)
                 if m:
-                    layer["encode_ms"] = float(m.group(1))
-                    layer["encoder_end_ms"] = float(m.group(2))
+                    layer["enc"].append(float(m.group(1)) + float(m.group(2)))
             elif "replay split per frame" in line:
                 body = line.split("replay split per frame:", 1)[1]
                 items = {k.strip(): float(v) for k, v in REPLAY_ITEM.findall(body)}
                 if items:
-                    layer["replay_ms"] = sum(items.values())
+                    layer["rep"].append(sum(items.values()))
                     layer["replay_items"] = items
                 m = re.search(r"draw ([\d.]+) ms \((\d+)\)", body)
                 if m:
-                    layer["draws"] = int(m.group(2))
+                    layer["draws"].append(int(m.group(2)))
             elif "ml1120 async per frame" in line:
                 m = ASYNC.search(line)
                 if m:
-                    layer["worker_ms"] = float(m.group(1))
-                    layer["worker_jobs"] = float(m.group(2))
-                    layer["reset_wait_ms"] = float(m.group(3))
-                    layer["reset_waits"] = float(m.group(4))
+                    layer["wrk"].append(float(m.group(1)))
+                    layer["jobs"].append(float(m.group(2)))
+                    layer["rst"].append(float(m.group(3)))
+                    layer["waits"].append(float(m.group(4)))
 
     multi = [w for w in windows if w["frames"] > 1]
     nonzero109 = [x for x in m109 if x[0] > 0.0]
@@ -168,18 +167,21 @@ def main():
 
     # Doc 9.47: the layer's cost is the SUM of encode, replay, and the blocking
     # Reset waits. Reporting only the encode half is how 9.38 concluded 4.2 ms
-    # when the truth was ~22 ms, so the total is what gets printed.
-    if layer:
-        enc = layer.get("encode_ms", 0.0) + layer.get("encoder_end_ms", 0.0)
-        rep = layer.get("replay_ms", 0.0)
-        rst = layer.get("reset_wait_ms", 0.0)
+    # when the truth was ~22 ms, so the total is what gets printed -- and it is a
+    # MEDIAN over the windows in this log, because one window is one sample and
+    # the layer cost moves with what the frame is drawing.
+    if layer["enc"]:
+        def med(xs):
+            return sorted(xs)[len(xs) // 2] if xs else 0.0
+        enc, rep, rst = med(layer["enc"]), med(layer["rep"]), med(layer["rst"])
         total_ms = enc + rep + rst
-        print(f"\nD3D12 layer CPU per frame: {total_ms:.1f} ms")
+        print(f"\nD3D12 layer CPU per frame (median of {len(layer['enc'])} windows): "
+              f"{total_ms:.1f} ms")
         print(f"  encode+open/end {enc:5.1f}   replay {rep:5.1f}"
-              f"   reset waits {rst:5.1f}   (worker busy {layer.get('worker_ms', 0):.1f})")
-        if layer.get("draws"):
-            print(f"  {layer['draws']} draws, {layer['reset_waits']:.1f} reset waits, "
-                  f"{layer['worker_jobs']:.1f} worker jobs")
+              f"   reset waits {rst:5.1f}   (worker busy {med(layer['wrk']):.1f})")
+        if layer["draws"]:
+            print(f"  {med(layer['draws']):.0f} draws, {med(layer['waits']):.1f} reset waits, "
+                  f"{med(layer['jobs']):.1f} worker jobs")
         gpu = [r["gpu_pct"] for r in rate]
         if gpu:
             gm = sorted(gpu)[len(gpu) // 2]
