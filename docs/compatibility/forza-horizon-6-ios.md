@@ -5389,13 +5389,14 @@ protection change succeeded.
 
 1. The arm64ec module is built by mingw, so `_WIN32` is defined and the
    `AllocatorHooks.h:58` branch is the one compiled — not the POSIX `mprotect` branch.
-   Proven from the artifact, not the source: the module imports
-   `NtProtectVirtualMemory` and does **not** import `VirtualProtect`, which is exactly
-   mingw's shape of an inline `VirtualProtect` implemented over the ntdll call.
+   The artifact agrees: it imports `NtProtectVirtualMemory` and no `VirtualProtect`,
+   the route `libkernel32.a` takes on arm64ec.
 2. The Windows implementation is `return ::VirtualProtect(Ptr, Size, prot, nullptr) == 0;`
    (`AllocatorHooks.h:246`) while the POSIX one is `return ::mprotect(...) == 0;`
-   (`:287`). Win32 `VirtualProtect` returns **nonzero on success**; `mprotect` returns
-   0. So the POSIX line is right and the Windows line returns `true` on *failure*.
+   (`:287`). `mprotect` returns 0 on success, so `:287` is right; `VirtualProtect`
+   returns non-zero, so `:246` reports `true` on *failure*. That is the convention the
+   compiler itself assumes: a probe compiled with this exact toolchain turns the call
+   into `cset w0, ne`, i.e. "success iff the return is not zero".
 3. Wine agrees on the convention: `VirtualProtectEx` is
    `return set_ntstatus(NtProtectVirtualMemory(...))` (`wine/dlls/kernelbase/memory.c:569`),
    i.e. FALSE only on failure.
