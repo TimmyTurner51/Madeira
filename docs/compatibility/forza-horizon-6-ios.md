@@ -4228,3 +4228,55 @@ reads, then change that. Two concrete routes, both cheap:
 
 Route 2 is faster and cannot be fooled by precedence; route 1 is what stops this
 class of confusion recurring. Do 2 to get the answer, 1 to keep it.
+
+### 9.45 The JIT pool is not "sometimes" exhausted — it runs at 96-100% in every successful session, and the top six images own half of it
+
+Computed offline from the `[jit-pool] image … used=X/budget` lines, which unlike
+the per-image copy line survive `WINEDEBUG=-all`. This is the attribution §9.42
+wanted and ml1435 automates:
+
+| | working run (`l1off`, 77 report windows) | failing run (`good`) |
+| --- | --- | --- |
+| named copies | 742 MiB over 138 modules | 712 MiB over 129 modules |
+| final `used` | **765 / 768 MiB = 99.6%** | 736 MiB = 95.8%, then refused |
+| result | reached the world | `COMCTL32.345` abort |
+
+Consumers, identical at the top of both runs:
+
+| image | pool bytes | share |
+| --- | --- | --- |
+| `forzahorizon6.exe` | **180.0 MiB** | 23% |
+| `libxess.dll` | **74.2 MiB** | 9.7% |
+| `shell32.dll` | 56.2 MiB | 7.3% |
+| `steamclient64.dll` | 49.5 MiB | 6.4% |
+| `video64.dll` | 26.4 MiB | 3.4% |
+| `amd_fidelityfx_upscaler_dx12.dll` | 21.3 MiB | 2.8% |
+| `kernelbase.dll` | 17.4 MiB | 2.3% |
+| `user32.dll` | 12.2 MiB | 1.6% |
+
+The top six are **407 MiB — 53% of the pool.**
+
+**The finding that matters: the successful session was 3 MiB from death.** This
+is not a tight-but-fine budget; it is a coin flip. The failing run and the working
+run differ by a ~26 MiB swing in which images load late, which is exactly the
+run-to-run flakiness reported as "sometimes it boots, sometimes it stalls". Two
+consequences:
+
+1. The `COMCTL32.345` abort (§9.42) is the *symptom* of the last loader losing
+   that race, not an independent defect.
+2. Nothing else in the runtime can be tuned meaningfully while a 768 MiB pool
+   holds 742 MiB of image copies. The ceiling is the constraint.
+
+**FH6 loads two upscalers.** `libxess.dll` (Intel XeSS, 74.2 MiB) *and*
+`amd_fidelityfx_upscaler_dx12.dll` (FSR, 21.3 MiB) — 95.5 MiB between them. In the
+failing run FSR lost the race and did not load at all
+(`no JIT-pool copy for executable section .text`); in the working run it did
+(`image 0x71db9a0000+0x1552000 … used=0x2f3e2000/0x30000000`). So the FSR
+availability is itself a coin flip, which means *frame-time results are not
+comparable between runs* unless the upscaler that loaded is recorded. Any hitch or
+FPS claim needs that context or it is measuring a different configuration.
+
+**Steam costs ~76 MiB of the ceiling** (`steamclient64.dll` 49.5 +
+`video64.dll` 26.4). That is a concrete, plausible saving if the overlay and the
+Steam video pipeline can be slimmed without breaking FH6's Steam licensing — and
+it is larger than the entire margin the working run had spare.
