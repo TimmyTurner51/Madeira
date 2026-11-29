@@ -56,6 +56,9 @@ POOL_SLOT = re.compile(
     r"miss\(cap/off\)=(\d+)/(\d+) rej\(shape/reloc/crc\)=(\d+)/(\d+)/(\d+) "
     r"smc\(q/b/fb\)=(\d+)/(\d+)/(\d+) real_compiles=(\d+)")
 # The JIT code region the slots and the 128 MB code buffers are carved from.
+# MaxPoolArenas on the iOS host (LookupCache.h): AddPoolArena refuses past this, so
+# the number of arenas divides into a generation count.
+IOS_MAX_POOL_ARENAS = 64
 REGION_C = re.compile(r"\[pool-low\] region C 0x[0-9a-f]+\+(\d+)MB")
 ML1108 = re.compile(r"ml1108 ([\d.]+)s: presents=(\d+) \(([\d.]+) fps\)")
 ML1140 = re.compile(r"ml1140 frames (\d+): p50 ([\d.]+)ms p99 ([\d.]+)ms worst ([\d.]+)ms"
@@ -325,6 +328,18 @@ def judge(d):
         requested_mb = (new + s_["fb"]) * s_["avg_sz"] / 1048576.0
         v.note(f"{hits} hits over {rips} distinct RIPs ({repeat} repeats, "
                f"{second_pct:.1f}% second-use), {s_['real_compiles']} real compiles")
+        # 'rips' counts a stub again after every code-buffer rollover, because
+        # GuestToHostMap::ClearCache drops PoolSlots. AddPoolArena refuses at
+        # MaxPoolArenas (64 on iOS), so arenas/64 estimates the generation count
+        # and rips/generations estimates the real stub population. Across 35 runs
+        # that estimate lands at 544k-847k, which matches the reference platform's
+        # "about half a million stubs" -- so this is the same workload, not a
+        # bigger one, and the raw 'rips' number must not be read as the set size.
+        if s_["arenas"] >= 2 * IOS_MAX_POOL_ARENAS:
+            gens = s_["arenas"] / float(IOS_MAX_POOL_ARENAS)
+            v.note(f"~{rips / gens:.0f} real stubs per code-buffer generation "
+                   f"({gens:.1f} generations from {s_['arenas']} arenas / {IOS_MAX_POOL_ARENAS}); "
+                   f"raw 'rips' re-counts each stub once per generation")
         v.note(f"{new} new slots + {s_['fb']} fallbacks at ~{s_['avg_sz']} B = "
                f"~{requested_mb:.0f} MB of JIT code requested"
                + (f" against a {d['region_mb']} MB region" if d["region_mb"] else ""))

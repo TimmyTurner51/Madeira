@@ -59,9 +59,9 @@ def section(out, needle):
 
 
 
-def pool_slot(hits, reuse, new, rips, c1, real_compiles=900, avg=297, fb=0):
+def pool_slot(hits, reuse, new, rips, c1, real_compiles=900, avg=297, fb=0, arenas=64):
     return (f"[pool-slot] hits={hits} templates=1421 slot_reuse={reuse} slot_new={new} "
-            f"slot_fb={fb} arenas=64 rips={rips} c1={c1} avg_sz={avg} "
+            f"slot_fb={fb} arenas={arenas} rips={rips} c1={c1} avg_sz={avg} "
             f"miss(cap/off)=0/0 rej(shape/reloc/crc)=400/0/0 smc(q/b/fb)=11/11/0 "
             f"real_compiles={real_compiles}")
 
@@ -171,13 +171,28 @@ grow = POOL + NOCOPY1 + [
     "[pool-low] region C 0x12e9a8000+278MB",
     pool_slot(65536, 0, 65536, 65535, 0, 116469),
     pool_slot(3932160, 0, 3932160, 3695517, 200000, 702040),
-    pool_slot(7798784, 0, 7778917, 6959745, 819172, 1354088, fb=19867),
+    pool_slot(7798784, 0, 7778917, 6959745, 819172, 1354088, fb=19867, arenas=601),
 ]
 r = run(grow)
 check("a fresh-memory fraction that never falls is reported as unbounded",
       "NOT saturating" in r.stdout, r.stdout[-700:])
 check("and the unbounded FAIL says it grows with run time",
       "grows with run time" in r.stdout, r.stdout[-700:])
+
+# --- the raw rip count is not the stub population -----------------------------
+# arenas/64 estimates the generation count, and rips/generations the real set.
+r = run(grow)   # 601 arenas -> 9.4 generations, 6.96M rips
+check("the per-generation stub estimate is reported",
+      "741138 real stubs per code-buffer generation" in r.stdout, r.stdout[-900:])
+check("and it says raw rips re-count per generation",
+      "re-counts each stub once per generation" in r.stdout, r.stdout[-900:])
+
+# Below one generation's worth of arenas the division is meaningless, so the
+# estimate must not be printed at all rather than printed wrong.
+few = POOL + NOCOPY1 + [pool_slot(400000, 0, 400000, 400000, 0, 500)]
+r = run(few)
+check("no generation estimate below a full arena set",
+      "per code-buffer generation" not in r.stdout, r.stdout[-700:])
 
 # --- no credential may reach a pasted log -------------------------------
 # The instrument strips the query string before printing (ml1438). If a log came

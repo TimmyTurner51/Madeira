@@ -4888,6 +4888,11 @@ stub's **third** use. This workload gives each stub ~1.12 uses: 6.96M first uses
 0.82M second uses, and therefore only ~18k third-or-later uses in the whole run.
 There is almost nothing for a 2-3-slot design to reuse.
 
+> **Corrected by §9.59.** The 6.96M below is *not* 6.96M real stubs: `rips` counts a
+> stub again after every code-buffer rollover, and dividing by the generation count
+> puts the real set at ~0.5–0.8M — the same workload upstream fixed. The rest of this
+> section stands; only the "different workload" conclusion was wrong.
+
 **This is not the bug upstream fixed.** `fh6-wine-fex` §0005 was written against
 "a pool of about half a million small stubs ... rewritten about 2 million times a
 minute" — ~4 rewrites per stub, which is exactly the shape a slot set needs. Ours
@@ -4975,3 +4980,50 @@ is the measurement: `fh6-run-verdict.py` now reports the fresh-slot fraction ear
 late and says *saturating* or **NOT saturating**, so the next run confirms or refutes
 the unbounded claim in one line, and 30 checks (two more mutants die: growth disabled,
 growth sign inverted) keep that distinction from silently disappearing.
+
+### 9.59 Correcting 9.57: the stub set is ~0.5–0.8M, the same as upstream's (2026-11-29, offline, 35 runs)
+
+§9.57 concluded that our stub population (6.96M) was 14x upstream's and that
+`fh6-wine-fex`'s pool-slot fix therefore addressed a workload we do not have. That
+conclusion is wrong, and the correction changes what to do next.
+
+`rips` counts a stub **again after every code-buffer rollover**, because
+`GuestToHostMap::ClearCache` drops `PoolSlots` (§9.58). `AddPoolArena` refuses at
+`MaxPoolArenas`, which is 64 on the iOS host, so `arenas / 64` estimates the number of
+generations and `rips / generations` estimates the real stub set:
+
+| log | arenas | generations | `rips` | **rips / generations** |
+|---|---|---|---|---|
+| `v6b` | 66 | 1.0 | 766,605 | 743,375 |
+| `l1on3` | 218 | 3.4 | 2,661,516 | 781,362 |
+| `run11-end` | 596 | 9.3 | 6,351,758 | 682,068 |
+| `l1off` | 601 | 9.4 | 6,959,745 | 741,138 |
+| `run8-end` | 729 | 11.4 | 7,841,540 | 688,421 |
+| `w` | 1,194 | 18.7 | 10,157,055 | 544,432 |
+| `g1` | 2,327 | 36.4 | 20,515,180 | 564,234 |
+
+Across all 35 logs that have a `[pool-slot]` line the estimate spans **544,432 –
+846,551**, clustering around 570–740k. The reference platform reports "a pool of
+about **half a million** small stubs". So this is the **same workload**.
+
+**Why the estimate is trustworthy and the raw count is not.** The ratio is stable
+across runs whose lengths differ by a factor of 36 (66 to 2,356 arenas). A wrong
+divisor would drift with run length; this does not. The mild downward drift
+(~780k at one generation, ~565k at 36) is what a growing run should show: late
+generations see only the *active* subset of stubs, not every one-time stub the first
+generation saw.
+
+**What this changes.** §9.57's "the set never fills, so the mechanism cannot engage at
+this stub population" was a workload argument, and it was wrong. With ~0.5–0.8M stubs
+and a session long enough for 9–36 generations, upstream's reuse design *is* aimed at
+this population — and it still reports `slot_reuse = 0`, because `PoolSlots` is
+discarded before any stub can reach the third use that reuse requires. So the reuse
+mechanism is not defeated by the workload; it is **disabled by the per-rollover
+clear**. The candidate fix (preserve the slot bookkeeping across `ClearCache`) moves
+from "aimed at a different workload" to "the direct reason reuse never fires", which is
+a much better hypothesis — and still unverified, so still not shipped.
+
+`fh6-run-verdict.py` now prints `~N real stubs per code-buffer generation` beside the
+raw count, and refuses to print it below two full arena sets where the division would
+be trivially wrong. 33 checks; two more mutants die (raw `rips` used as the estimate,
+estimate printed at one generation).
