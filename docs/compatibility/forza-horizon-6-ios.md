@@ -4810,3 +4810,45 @@ interval:
 line per window instead of three lines aligned by luck, so the next device run
 answers "is gameplay throughput-set or stall-set" without a reconstruction step
 that can be wrong in either direction.
+
+### 9.56 One run, every open question: `tools/local/fh6-run-verdict.py` (2026-11-29)
+
+The scarce resource in this campaign is not CPU time, it is a device run: the
+phone must be unlocked, cooled, charged and driven by hand, and a run that
+answers four questions out of five costs another. So the log is read by one tool
+that states, per question, **PASS / FAIL / UNKNOWN** with the lines that decided
+it, and exits non-zero if any question is unanswerable.
+
+UNKNOWN is deliberate and is the reason the tool exists. Three conclusions here
+were wrong because an absent measurement was read as a negative one — 9.38 read a
+counter that was never being written as zero, 9.43 read an ignored config key as
+applied, 9.50 read a mean as a mechanism. A question whose instrument is missing
+from the build is therefore never "fine".
+
+The questions: does the image pool boot at all (`JIT pool:` size, `EXHAUSTED`
+refusals, `[pool-img-top]` consumers); did `NOCOPY` actually apply (the resolved
+`[madeira-env] ml1062` value, because a run whose config edit silently did not
+take answers nothing about memory); which submission held the GPU; is the Reset
+list young or frame-old when waited on; did any service answer and with what
+status; and how the session actually presented.
+
+**The three-way that makes it worth having.** "A build with the instrument where
+no buffer reached 100 ms" and "a build without the instrument" are identical if
+you only grep for `slow command buffer`. The per-frame `| gpu in N cbs, longest
+Xms` split proves the instrument ran, so its presence turns the first into a real
+answer — *the GPU time is spread, not one hung submission*, which points the fix
+away from a single buffer — while its absence stays UNKNOWN.
+
+Two bugs in the tool itself were caught by its own checks, both of the class this
+documentation keeps recording:
+
+1. a trailing "note" called `set("PASS")` unconditionally, so a log full of
+   **403s reported as healthy**. Notes now cannot carry state at all;
+2. the "no instrument" check was **vacuous**: its fixture had no `ml1140 frames`
+   line, so the branch under test was never reached and the mutant that turned
+   UNKNOWN into PASS survived. With the window line added, three separate mutants
+   (note-sets-state, no-instrument-PASS, splits-branch-disabled) each fail
+   between one and four checks.
+
+It also strips query strings on the way in, so a log from a build without that
+stripping cannot leak a credential into a pasted report.
