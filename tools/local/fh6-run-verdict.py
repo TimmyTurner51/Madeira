@@ -328,12 +328,32 @@ def judge(d):
         v.note(f"{new} new slots + {s_['fb']} fallbacks at ~{s_['avg_sz']} B = "
                f"~{requested_mb:.0f} MB of JIT code requested"
                + (f" against a {d['region_mb']} MB region" if d["region_mb"] else ""))
+        # Bounded or unbounded? That decides whether this is "the game needs a lot
+        # of code once" (fine) or a leak that scales with run time (not fine). The
+        # fraction of hits that take FRESH memory is the tell: it must fall as the
+        # stub set saturates. Measured in the world run it stays at 1.00.
+        series = sorted(d["pool_slot"], key=lambda x: x["hits"])
+        growth = None
+        if len(series) >= 3:
+            def frac(x):
+                return (x["new"] + x["fb"]) / x["hits"] if x["hits"] else 0.0
+            third = max(1, len(series) // 3)
+            early = sum(frac(x) for x in series[:third]) / third
+            late = sum(frac(x) for x in series[-third:]) / third
+            growth = early - late
+            v.note(f"fresh-memory fraction: {early:.2f} of hits early, {late:.2f} late "
+                   f"({'saturating' if growth > 0.05 else 'NOT saturating'})")
         if hits < 65536:
             v.set("UNKNOWN", f"only {hits} pool hits: the counters print every 65536, "
                              "so this is too little traffic to judge", hits)
         elif reuse_pct >= 20.0:
             v.set("PASS", f"the mechanism is working: {reuse_pct:.0f}% of hits reused an "
                           f"existing slot", hits)
+        elif growth is not None and growth <= 0.05:
+            v.set("FAIL", f"the stub set never saturates: {reuse_pct:.1f}% reuse and the "
+                          f"fresh-memory fraction does not fall, so JIT code grows with run "
+                          f"time (~{requested_mb:.0f} MB requested), not with the stub set",
+                  hits)
         elif repeat * 4 < hits:
             # Reuse cannot engage even in principle: with a 2-3 slot set it needs a
             # stub's 3rd/4th use, and almost every stub here is used once or twice.

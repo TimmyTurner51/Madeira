@@ -4916,3 +4916,62 @@ workload fact), and **"the set fills and is still not reused"** (a lookup bug).
 rather than judged. 27 checks in `tests/host/check-run-verdict.py`; five mutants
 die, including the two that survived the first attempt because those checks had
 silently failed to insert.
+
+### 9.58 The JIT code growth is unbounded, not a one-off cost (2026-11-29, offline)
+
+§9.57 left one question that decides whether the pool-slot behaviour is a cost or a
+bug: does fresh allocation stop once the stub set is known? It does not. Taking every
+`[pool-slot]` sample in the world run and measuring the fraction of hits that take
+**fresh** memory:
+
+| hits | distinct RIPs | fresh-slot fraction | arenas | real compiles | MB of code requested |
+|---|---|---|---|---|---|
+| 65,536 | 65,535 | 1.00 | 8 | 116,469 | 18 |
+| 3,932,160 | 3,695,517 | 1.00 | 303 | 702,040 | 1,110 |
+| 7,798,784 | 6,959,745 | 0.997 | 601 | 1,354,088 | 2,209 |
+
+The fraction never falls — it is 1.00 from the first sample to the last, in all three
+runs examined (`l1off`, `run11-end`, `attr`). A stub set that saturates would show
+that fraction dropping toward `slot_reuse / hits`. So JIT code grows with **run
+time**, not with the size of the stub set, and there is no plateau in sight at 2.2 GB
+against a 278 MB code region.
+
+**The mechanism, read from the tree.** `GuestToHostMap::ClearCache` clears `PoolSlots`
+and nulls the arena cursor, and it runs on every code buffer rollover:
+
+```
+Stash.clear();
+PoolSlots.clear();
+PoolArenaCursor = nullptr;
+PoolArenaEnd = nullptr;
+// Keep PoolArenaCount / PoolArenaBase / OwnedPoolArenas intact: other threads
+// may still execute inside existing arenas until ~GuestToHostMap() ...
+```
+
+So after a rollover every previously-slotted stub is unknown again, its next hit is
+counted as a **new** RIP, and it takes fresh memory. That is exactly `rips ≈ hits`
+(6.96M vs 7.80M) and exactly `slot_reuse = 0`: reuse needs a stub's *third* use
+without an intervening rollover, and there is no such window.
+
+`AddPoolArena` refuses at `MaxPoolArenas` (64 on iOS), and the arenas are
+`VirtualAlloc`'d separately from the code region and freed only in
+`~GuestToHostMap`, so earlier generations' arenas stay owned.
+
+- **Measured:** the four facts above (fresh fraction, `rips ≈ hits`, `slot_reuse = 0`,
+  2.2 GB requested).
+- **Read from source:** the `ClearCache` clears, the 64-arena cap, the arena lifetime.
+- **Inferred, and labelled as such:** `arenas = 601 ≈ 9.4 × 64` implies the arena set
+  is re-carved once per code-buffer generation while earlier generations remain
+  owned, so pool memory scales with generation count. This is an inference from one
+  counter, not a direct measurement.
+
+**Candidate fixes, with the risk stated.** Preserving `PoolSlots` across `ClearCache`
+would let a revisit reuse its slot; the stub bodies live in arenas, which survive, and
+arena exits are never linked (`ExitFunctionLink` returns the target unresolved), so a
+stale slot should re-look-up rather than jump into cleared code. That reasoning is
+plausible and unverified, and this document already records a corrupted FEX tree from
+acting on plausible JIT reasoning. **So no such change is shipped here.** What ships
+is the measurement: `fh6-run-verdict.py` now reports the fresh-slot fraction early vs
+late and says *saturating* or **NOT saturating**, so the next run confirms or refutes
+the unbounded claim in one line, and 30 checks (two more mutants die: growth disabled,
+growth sign inverted) keep that distinction from silently disappearing.

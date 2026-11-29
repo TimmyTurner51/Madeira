@@ -153,6 +153,32 @@ check("a 2xx is a PASS", section(r.stdout, "online") == "PASS", r.stdout[-600:])
 check("but a 2xx never claims a session was reached",
       "not that an online" in r.stdout, r.stdout[-600:])
 
+# --- bounded or unbounded: the fraction must FALL as the stub set saturates -----
+# A series where fresh allocation stops as the stubs become known is healthy
+# behaviour and must not be reported as a leak, even though total MB is large.
+sat = POOL + NOCOPY1 + [
+    "[pool-low] region C 0x12e9a8000+278MB",
+    pool_slot(200000, 0, 200000, 200000, 0, 200),
+    pool_slot(2000000, 1000, 500000, 400000, 1000000, 400),
+    pool_slot(4000000, 3000000, 520000, 420000, 1900000, 500),
+]
+r = run(sat)
+check("a stub set that saturates is not called a leak",
+      "NOT saturating" not in r.stdout and "saturating" in r.stdout, r.stdout[-700:])
+
+# The measured world run: fresh fraction flat at 1.00 across the whole session.
+grow = POOL + NOCOPY1 + [
+    "[pool-low] region C 0x12e9a8000+278MB",
+    pool_slot(65536, 0, 65536, 65535, 0, 116469),
+    pool_slot(3932160, 0, 3932160, 3695517, 200000, 702040),
+    pool_slot(7798784, 0, 7778917, 6959745, 819172, 1354088, fb=19867),
+]
+r = run(grow)
+check("a fresh-memory fraction that never falls is reported as unbounded",
+      "NOT saturating" in r.stdout, r.stdout[-700:])
+check("and the unbounded FAIL says it grows with run time",
+      "grows with run time" in r.stdout, r.stdout[-700:])
+
 # --- no credential may reach a pasted log -------------------------------
 # The instrument strips the query string before printing (ml1438). If a log came
 # from a build that did not, the tool must not echo it onward into a bug report.
