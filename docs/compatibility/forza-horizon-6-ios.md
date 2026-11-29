@@ -4387,3 +4387,19 @@ encoder count and draw count attacks ~8 ms of the 22 without touching the worker
 session that reached the world, so they are the reliable ones. §9.38's 4.2 ms was
 measured on a 102 ms mean frame that included load hitches, which is how it
 concluded 4.1%.
+
+Computed over all 73 windows of that run by `tools/local/fh6-hitch-summary.py`
+(the median, not one sample — the layer cost moves with what a frame draws):
+
+```
+D3D12 layer CPU per frame (median of 73 windows): 18.9 ms
+  encode+open/end   4.8   replay   8.5   reset waits   5.5   (worker busy 10.4)
+  1567 draws, 3.4 reset waits, 15.1 worker jobs
+  GPU busy median 19% of wall -> CPU-bound
+```
+
+So the corrected figure is **18.9 ms median, not 4.2**, and the largest single
+component over the run is **replay at 8.5 ms**, with reset waits at 5.5. The block
+quoted above (draw 2464, reset waits 9.47) is the heaviest window; both numbers
+are real and the tool now prints the distribution's midpoint so a single heavy
+window cannot be mistaken for the norm.
