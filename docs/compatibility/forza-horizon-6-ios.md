@@ -6088,3 +6088,98 @@ The working baseline still hitches hard: worst frames in the 294 s session were
 `gpu done this frame 1.6-5.4 ms, cpu-wait 0.0-0.1 ms`. The GPU finishes in single
 digits; the time is spent before submission. That is the §9.70 conclusion again
 (guest CPU, dominated by translation), and it is where the FPS work continues.
+
+## 12. Where the frame time actually goes (2026-11-29, working baseline)
+
+Measured on the §11 baseline: 294 s, 600 presents, median window 56.8 fps,
+worst frame 2976.6 ms.
+
+### 12.1 Not the D3D12 layer, and not compile volume
+
+`fh6-hitch-summary.py` on the working log: the D3D12 layer costs **2.3 ms/frame**
+(median of 49 windows), the GPU is busy **14% of wall**, and named CPU sites
+(pso+tex+heap+ecl) account for **10.6 ms of 10744 ms** across the twelve worst
+hitches — 0.1%. The `other` column, the game's own translated code, is the rest.
+
+Compile volume does not explain the worst frames either. Counting real compiles
+in the 3 s before each hitch:
+
+| frame | compiles/s in the prior 3 s |
+|---|---|
+| 2976.6 ms | 2,354 |
+| 1376.8 ms | 4,727 |
+| **763.9 ms** | **109** |
+| 574.4 ms | 150 |
+| 523.9 ms | 176 |
+
+The 763.9 ms frame compiled almost nothing. Across bands the medians are
+220 / 1,323 / 1,192 compiles/s for <50 / 50-200 / >=200 ms, so churn correlates
+with slow *windows* (§9.60) but is not what produces an individual multi-second
+frame.
+
+### 12.2 A chronic 97k-request/second wineserver storm
+
+`[srv-req] ml1055` reports a rolling 200,000 requests:
+
+```
+last 200000 requests in 1.8 s: req29=91739(tid 015c ~46328)
+                                req41=89716(tid 015c ~46127)
+                                req31=15909(tid 015c ~15202)
+```
+
+`req29 = select`, `req41 = release_semaphore`. Since each slot keeps only the
+top four threads, that one thread does at least **46,000 waits and 46,000
+releases in 1.8 s**, and `[xp-t]` bills it **100.5 s of CPU** across a 294 s
+session — 34% of a core, permanently.
+
+The shape histogram says it is mostly `WaitForMultipleObjects` with
+`bWaitAll=TRUE` (`all of many ~40,000` per window) against a semaphore+event
+pair, i.e. a producer/consumer handoff, not a spin.
+
+This is **chronic and pre-existing**: 97k req/s in this run, 99k in the
+9,731-present `v7-online` run, 98k in `control-retain0-nocopy1`. Never
+addressed, and worth fixing, but it is **not** the hitch mechanism: hitches
+cluster in the *slow* request windows (11 of 26 hitches >=200 ms near a <=25k
+req/s window, 2 near a >=125k one). When the game hitches, its threads stop
+issuing requests, so the rate falls. Do not read the storm as the cause.
+
+### 12.3 Footprint growth triples the hitch rate
+
+`[xp]` carries `fpMB` (phys_footprint) and `rdKB`. The session sits at
+**~1,300 MB** for 241 s, then steps to **~2,450 MB** and stays there.
+
+| phase | length | hitch frames | hitches per 10 s | worst frame |
+|---|---|---|---|---|
+| ~1,300 MB | 241 s | 49 | **2.04** | 1377 ms |
+| ~2,450 MB | 53 s | 40 | **7.48** | 2977 ms |
+
+3.7x more hitch frames in the high-footprint phase. The state is
+memory-pressure: the worst frame shows `rdKB` at **264 MB/s** with `fpMB`
+falling 2361 -> 2211 inside one frame, and page-ins peaking at **11,312/s**.
+
+### 12.4 `default-buffer-swap-wire=1` makes it worse - do not use it
+
+`default-buffer-swap=1` was already moving **607 MB** of DEFAULT buffers to
+file-backed storage, but left them pageable. The source warns about exactly that
+(8,081 page-ins/s on Horizon Forbidden West, GPU time 16.5 -> 48-57 ms), so
+`default-buffer-swap-wire=1` looked like the obvious fix. Wiring succeeds
+("3 of them wired, 607 MB; 0 refused by VirtualLock") and it is a clear
+regression:
+
+| | without wire | with wire |
+|---|---|---|
+| session | 294 s | 482 s |
+| median window fps | **56.8** | **31.7** |
+| p50 of p50 frame | **16.7 ms** | **26.0 ms** |
+| D3D12 layer CPU/frame | **2.3 ms** | **7.2 ms** |
+| GPU busy (max) | 51% | 95% |
+| hitch frames / 10 s | 3.0 | 12.7 |
+
+Matched on the opening sequences (first 20/40/60 hitch frames) it is worse at
+every checkpoint: median 138.9/133.6/122.6 ms against 84.2/116.8/116.8 ms. It
+was reverted and is absent from `configs/madeira.fh6-verified.cfg`.
+
+The likely reason follows from §12.3: mlock pins those 607 MB so they cannot be
+reclaimed, which squeezes everything *else* in a process already under pressure,
+and the pages it saves were not the ones being evicted. The footprint line holds
+what the private buffers held before.
