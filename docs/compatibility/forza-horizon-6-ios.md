@@ -5146,3 +5146,32 @@ that kind of plausible JIT reasoning (§9.27).
 Still open: `RELOC_NAMED_THUNK_MOVE` is assumed stable because the thunk handler is
 context-scoped — true in the 2607 source read here, and the single assumption that
 would invalidate the subset if it broke.
+
+### 9.62 The prize: ~90% of the compiles are re-compiles of code that was already translated (2026-11-29, offline, three runs)
+
+§9.61 argued that a rollover discards every translation, so a retention scheme is the
+fix worth building. This sizes what it could recover, from the counters already in the
+logs — `real_compiles` against the stub population §9.59 established.
+
+| log | arenas | gens (§9.59 divisor) | `real_compiles` | stubs/generation | re-compile share |
+| --- | --- | --- | --- | --- | --- |
+| `l1off` | 601 | 9.4 | 1,354,088 | ~144k | **89%** |
+| `run11-end` | 596 | 9.3 | 854,081 | ~92k | **89%** |
+| `run8-end` | 729 | 11.4 | 897,101 | ~79k | **91%** |
+
+If a translation survived its first generation, the total compile count would be one
+generation's worth — roughly 80–145k — instead of 0.85–1.35M. **About 90% of all
+compile work is re-doing translations the process already made**, which is the
+unbounded-growth mechanism of §9.58 restated in the units that matter for frame time.
+
+The table leans on the `arenas / 64` generation divisor from §9.59, so here is a
+divisor-free floor: the stub population peaks at ~847k across the 35 logs, while
+`l1off` reports 1,354,088 compiles. At least **37%** are certainly re-compiles even if
+every stub had been compiled exactly once, and no accounting makes the figure small.
+
+Combined with §9.60 — where the compile count is the strongest independent predictor of
+a slow window (partial correlation −0.85 to −0.89 with draws held fixed) — this is the
+first time the JIT thread has a sized target rather than a mechanism: retaining
+translations across `ChangeGuestToHostMapping` is worth up to ~90% of the compile work,
+on a churn that measurably costs frames. It is still a design conclusion, not a
+shipped fix (§9.61), and the device run that would test it is blocked on the unlock.
