@@ -159,6 +159,84 @@ def unpack(wcp):
     return work, profile, payload
 
 
+# A layout destination is "${token}/relative/path". Two tokens can name the SAME
+# directory in a session: ${sysarm64ec} is system32 in an ARM64EC session and sysx64 in
+# an aarch64 one (see WineProcessBridge.m). Measured on device 2026-11-29: ml1448 wrote
+# "${system32}/xtajit64.dll" and ml1441 wrote "${sysarm64ec}/xtajit64.dll", so a plain
+# string comparison saw no clash and left BOTH enabled -- two different FEX translators
+# enabled at once. For collision purposes the two tokens are therefore one key. That
+# can over-disable in an aarch64 session, where they are different files, but two FEX
+# builds can never both be the live translator, so over-disabling is the safe error.
+_ALIASED_TOKENS = ("system32", "sysarm64ec")
+
+
+def dest_key(dest):
+    """Canonical form of a layout destination, for collision detection only."""
+    if not dest:
+        return None
+    head, sep, tail = dest.partition("/")
+    if head.startswith("${") and head.endswith("}"):
+        name = head[2:-1]
+        if name in _ALIASED_TOKENS:
+            head = "${system32|sysarm64ec}"
+    return head + sep + tail
+
+
+def resolve_precedence(state, cid, kind, suffix, want):
+    """Disable every enabled component that would shadow `cid`. Returns their ids.
+
+    Two independent rules, both needed:
+
+    1. Same family, stripped of version: an older build of the SAME component cannot
+       shadow the new one.
+
+    2. Overlapping DESTINATIONS. Rule 1 keys on names, so it never fires between
+       independently named builds -- and every FEX component writes the same
+       lib/wine/aarch64-windows/libarm64ecfex.dll. Measured on device 2026-11-29:
+       ml1441, ml1442 and ml1448 were all enabled=True at once because each had a
+       different name, and the run then executed whichever the app resolved first.
+       Only one file can exist at a path, so two enabled components writing the same
+       path cannot both be live and the state is a lie either way.
+
+       This is the honest invariant: components sharing a destination file are
+       mutually exclusive, whatever they are called. Components that write DIFFERENT
+       files (wininet's httpsum vs the D3D12 PE set) still coexist, which is why this
+       is not simply "one component per kind".
+
+    Pure function of the state dict, so a check can exercise it with no device.
+    """
+    disabled = []
+    comp = next(c for c in state["components"] if c.get("id") == cid)
+
+    base = re.sub(r"-[a-z]+$", "", cid)       # strip "-wine"/"-native"
+    base = re.sub(r"-[a-z]+$", "", base)      # strip "-pe"
+    base = re.sub(r"-[a-z]+$", "", base)      # strip "-builtin"/"dxil"
+    base = re.sub(r"-v[0-9]+$", "", base)     # strip "-v4"
+    for c in state["components"]:
+        if c.get("id") == cid or c.get("kind") != kind or not c.get("enabled"):
+            continue
+        oid = c.get("id", "")
+        other = oid[:-len(suffix) - 1] if oid.endswith("-" + suffix) else oid
+        other = re.sub(r"-v[0-9]+$", "", other)
+        if other == base:
+            c["enabled"] = False
+            disabled.append(f"{c['id']} (same family, would shadow)")
+
+    if want:
+        mine = {dest_key(e.get("dest")) for e in comp.get("layout", [])} - {None}
+        for c in state["components"]:
+            if c.get("id") == cid or not c.get("enabled"):
+                continue
+            theirs = {dest_key(e.get("dest")) for e in c.get("layout", [])} - {None}
+            clash = mine & theirs
+            if clash:
+                c["enabled"] = False
+                disabled.append(f"{c['id']} (writes the same file: "
+                                f"{', '.join(sorted(clash))})")
+
+    return disabled
+
+
 async def main():
     args = [a for a in sys.argv[1:]]
     if not args or args[0] in ("-h", "--help"):
@@ -242,21 +320,8 @@ async def main():
             comp["layout"] = [{"source": e.get("source"), "dest": e.get("target")}
                               for e in profile.get("files", [])]
 
-        # Precedence: with one enabled provider per family+kind, older siblings
-        # cannot shadow the new one.
-        base = re.sub(r"-[a-z]+$", "", cid)          # strip "-wine"/"-native"
-        base = re.sub(r"-[a-z]+$", "", base)         # strip "-pe"
-        base = re.sub(r"-[a-z]+$", "", base)         # strip "-builtin"/"dxil"
-        base = re.sub(r"-v[0-9]+$", "", base)        # strip "-v4"
-        for c in state["components"]:
-            if c.get("id") == cid or c.get("kind") != kind:
-                continue
-            oid = c.get("id", "")
-            other = oid[:-len(suffix) - 1] if oid.endswith("-" + suffix) else oid
-            other = re.sub(r"-v[0-9]+$", "", other)
-            if other == base and c.get("enabled"):
-                c["enabled"] = False
-                print(f"  disabled sibling {c['id']} (same family, would shadow)")
+        for gone in resolve_precedence(state, cid, kind, suffix, want):
+            print(f"  disabled {gone}")
 
         repaired = normalize_layout(state)
         if repaired:
