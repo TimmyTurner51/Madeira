@@ -4544,3 +4544,74 @@ is mutation-tested by moving the clear above the read.
 
 Packages: `dist/ml1437-resetlat-pe.wcp` + `dist/ml1437-resetlat-dxil-native.wcp`
 (also carries `ml1436`). Requires `replay-split = 1` in `madeira.cfg`.
+
+### 9.52 The online claim had no evidence: sign-in is real, Horizon Life is not, and the log could not have shown either (2026-11-29)
+
+The README said Xbox Live / Horizon Life was "verified end-to-end — XSTS auth,
+user presence, achievements and `gameservices.fh6.forzamotorsport.net` traffic,
+PlayFab polling". Auditing that against the artifact turned up three separate
+things, only one of which the evidence supports.
+
+**What is proven.** Xbox Live sign-in genuinely works on-device: `ml320c`
+(`query-timestamps = 1`) unblocked `ENG_C0`'s frame timer so `PopupRemoteConnect`
+could render, the live QR code signed in on iPhone 17 Pro, and `ml322-cred` made
+the credentials persist across launches (§9.12, §9.13). The profile name is on
+screen, which is direct observation, not inference.
+
+**What is not proven.** "Horizon Life" appears **zero times** in this document.
+No run has held an online freeroam session, so in-session multiplayer — the part
+users actually mean by "online" — has no evidence behind it at all.
+
+**Why the log could never have shown it.** In the world-reaching `l1off` run:
+
+| evidence | count |
+| --- | --- |
+| `[dns]` lines naming an Xbox/PlayFab/Forza host | 144 |
+| `HTTP/1` lines | 0 |
+| `Bearer ` / `Authorization:` lines | 0 |
+| `winhttp` / `libHttpClient` logging beyond module loads | 0 |
+
+Every one of the 72 `xboxlive.com` hits is a `[dns]` line. So the log proves the
+title *resolves* `xsts.auth`, `achievements`, `userpresence`, `peoplehub`, `rta`,
+`title.mgt`, `gameservices.fh6.forzamotorsport.net` and `*.playfabapi.com` — i.e.
+that it intends to sign in and poll every service — and nothing about whether any
+exchange completed. An earlier grep appeared to find 1,107 HTTP hits; all of them
+were `401`/`200` byte patterns inside `[text-sync]` guest dumps. That is how a
+claim like "verified end-to-end" can survive without evidence: the only layer that
+was instrumented was DNS.
+
+**`ml1438` closes the gap at the single choke point.** `read_reply()` in
+`wine/dlls/winhttp/request.c` parses the status line of every response for every
+request handle, so one print there covers all traffic no matter which caller
+issued it:
+
+```
+[http] #12 GET https://xsts.auth.xboxlive.com/xsts/authorize -> 200
+```
+
+Design points that matter, each pinned by `tests/host/check-http-summary.py`
+(11 checks, mutation-tested three ways):
+
+1. printed from `read_reply()`, and from exactly one place — instrumenting a
+   caller would cover only the paths somebody remembered;
+2. host comes from `request->connect->hostname`, verb from `request->verb`, so a
+   line can be attributed to a service;
+3. the query string is stripped *before* the print. The OAuth paths carry
+   `?access_token=`/`?refresh_token=` material, and a diagnostic that writes live
+   tokens into a log is worse than no diagnostic;
+4. after the `100 Continue` loop, so interim responses are not reported as final;
+5. `InterlockedIncrement` on the counter, because `read_reply` runs on several
+   threads; conversions force-terminate so a truncated host cannot overrun.
+
+Package: `dist/ml1438-httpsum-pe.wcp` (140 KB, `type=Wine`, replaces
+`${system32}/winhttp.dll` for the session). The DLL is `--strip-debug`, giving
+`SizeOfImage=0xb0000` and 917504 bytes — an exact structural match to the shipped
+`app/Madeira/arm64ec-windows/winhttp.dll` (also machine `x86-64`, `SizeOfImage
+0xb0000`, which is what FEX instruments at that address in the log), with `.text`
+grown ~4 KB.
+
+**Read any online failure against the title gate first.** The account's cloud save
+requires a newer FH6 build than the installed `461.691` (§9.12), so the service
+may refuse an online session regardless of the Wine/FEX stack. `ml1438` makes
+that distinguishable: a `403`/`426` from `gameservices` is the title gate, a `401`
+is auth, and no line at all is a network/stack problem.
