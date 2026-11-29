@@ -4403,3 +4403,71 @@ component over the run is **replay at 8.5 ms**, with reset waits at 5.5. The blo
 quoted above (draw 2464, reset waits 9.47) is the heaviest window; both numbers
 are real and the tool now prints the distribution's midpoint so a single heavy
 window cannot be mistaken for the norm.
+
+### 9.48 Per-item replay split: draws dominate the total, barriers dominate per call (2026-11-29, offline from the `l1off` run)
+
+§9.47 established the layer's cost but treated "replay" as one number. The
+`replay split` line already breaks it down per item; run over all 73 windows of
+the run that reached the world (median of each item):
+
+| item | ms/frame | calls | µs/call |
+|---|---|---|---|
+| draw | 3.34 | 1567 | 2.13 |
+| barrier | 1.32 | 271 | **4.87** |
+| dispatch | 0.79 | 108 | 7.28 |
+| state | 0.60 | 16401 | **0.037** |
+| copy | 0.47 | 186 | 2.53 |
+| list end | 0.31 | 38 | 8.16 |
+| targets | 0.26 | 198 | 1.31 |
+| **total** | **7.30** | | |
+
+Two facts follow, and they point in different directions:
+
+* **Draws are the largest total** (3.34 of 7.30 ms) purely by count. At 2.13 µs
+  each and roughly two Metal calls' worth of work with dedup on, the cost is the
+  per-call submission itself, not CPU-side bookkeeping — the `state` bucket proves
+  bookkeeping is ~37 ns (`16401` calls in 0.60 ms), so a draw is ~57× a state set.
+* **Barriers are the most expensive per call** (4.87 µs, and `list end` 8.16 µs,
+  `dispatch` 7.28 µs). In `fence-chain=6`, which is what this run used
+  (`ml1110 fence-chain = 6`), a barrier either ends an open compute/blit encoder or
+  closes an unsynced render pass, and every encoder it ends joins the fence set.
+  Those three items sum to 5.4 ms/frame for 417 calls — i.e. **encoder turnover,
+  not draws, is where the per-call cost lives.**
+
+`encode-batch`/`draw-dedup` are already working well, so this is not a batching
+problem that more batching fixes: `2884 chains sent in 235 calls` per frame
+(12.3 chains/call, 0 sent alone) and `18984 of 31752 state sets left out` (60 %).
+The remaining state sets that still go out are ~12768 per frame plus 11181
+offset-form binds.
+
+Autopsy counters agree on the shape: 1125 command buffers carry 15527 draws
+(13.8 draws/cb) with 16891 barriers (15.0 bar/cb) and fence waits on 0.76 of them.
+So barrier count tracks draw count nearly 1:1, which is the thing to look at.
+
+### 9.49 `ml1436`: the mean per bucket can be a lie, so the split now reports the spread (2026-11-29, built, not yet run)
+
+Every number in §9.48 is a mean, and a mean of 2.13 µs per draw is two opposite
+situations:
+
+* every one of 1567 draws pays 2.13 µs → the cost is the Metal call, and the fix
+  is architectural (fewer draws, or fewer encoder boundaries); or
+* 1560 draws pay 0.4 µs and 7 pay ~400 µs → a rare path (pipeline realise, arena
+  flush, fence) is the whole cost, and the fix is local.
+
+Committing to either without evidence would have chosen the wrong fix, so `ml1436`
+adds a second line rather than guessing:
+
+```
+[perf] replay split per frame: draw 3.34 ms (1567) barrier 1.32 ms (271) ...
+[perf] replay spikes per frame (over 50 us): draw max 812 us 3 of 1567 (0.2%)
+  barrier max 640 us 12 of 271 (4.4%) | all commands over: 20 of 20583 (0.10%)
+```
+
+Per bucket: the slowest single command, and how many crossed 50 µs. Buckets are
+ranked by their worst command; `of which argument tables` is excluded because it
+nests inside draw/indirect/dispatch and would double-count; a bucket prints once;
+and a run with nothing over the threshold prints no spike line at all.
+
+Packages: `dist/ml1436-spread-pe.wcp` (332K) and `dist/ml1436-spread-dxil-native.wcp`
+(52K). Requires `replay-split = 1` in `madeira.cfg` (env blocks in a `.wcp` are
+inert, §9.40). Read it with `tools/local/fh6-hitch-summary.py`.
