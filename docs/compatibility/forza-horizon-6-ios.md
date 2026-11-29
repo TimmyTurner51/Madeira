@@ -4615,3 +4615,80 @@ requires a newer FH6 build than the installed `461.691` (§9.12), so the service
 may refuse an online session regardless of the Wine/FEX stack. `ml1438` makes
 that distinguishable: a `403`/`426` from `gameservices` is the title gate, a `401`
 is auth, and no line at all is a network/stack problem.
+
+### 9.53 The D3D12 layer is not what makes a frame slow: at equal load the frame time swings 11-12x (2026-11-29, offline from four logs)
+
+§9.51 concluded "the frame is CPU-bound with the GPU idle 75 %, so the target is
+the 5.5 ms median Reset wait, ~9.5 ms/frame to recover". That conclusion does not
+survive checking which config it was measured in.
+
+**The config.** `l1off`, the run every figure in §9.47-§9.51 came from, has
+`env.FEX_DYNAMICL1CACHE=0` — the *slow* config. §9.28 is the note that flipping
+that one line to `1` took in-world from 15-22 fps to the 60 fps cap. So the 18.9 ms
+layer median was measured in a 17.9 fps session, and it cannot describe a 60 fps
+one at all: 18.9 ms does not fit in a 16.7 ms budget.
+
+**What the fast config reports, and why it is not a clean A/B.** Three logs with
+`FEX_DYNAMICL1CACHE=1`:
+
+| log | windows | fps median | p50 of p50 | layer median | encode / replay / reset waits | draws |
+| --- | --- | --- | --- | --- | --- | --- |
+| `l1off` (L1=0) | 73 | 17.9 | 38.7 ms | **18.9 ms** | 4.8 / 8.5 / **5.5** | 1567 |
+| `run8-end` (L1=1) | 92 | 59.6 | 16.7 ms | 4.2 ms | 1.0 / 1.1 / **2.1** | 32 |
+| `lw` (L1=1) | 88 | 59.8 | 16.7 ms | 4.2 ms | 1.0 / 1.1 / **2.1** | 32 |
+| `run11-end` (L1=1) | 64 | 55.8 | 16.7 ms | 2.2 ms | 0.6 / 0.6 / **1.0** | 32 |
+
+The Reset wait is 5.5 ms in the L1=0 log and **1.0-2.1 ms in all three L1=1 logs** —
+consistent enough to record. But these are **not** a controlled A/B and must not be
+read as one: every L1=1 log has a *median of 32 draws per window* against 1567, so
+their medians are dominated by light scenes, not by in-world gameplay. The layer
+being 4.2 ms there is explained by the 49x lower draw count at least as well as by
+the L1 flag. (The draw counts are bimodal: `run8-end` spans 2-1077 draws, and its
+one window above 500 draws ran at 0.6 fps.) So "L1=1 makes the layer cheaper" is
+**not established**, and is not claimed.
+
+**What IS established, and it retires the plan.** Compare each window's fps with
+the draw count of that same window — the same layer work, so throughput is held
+fixed — by binning draws into doubling bands:
+
+| band (draws) | windows | fps range | spread | |
+| --- | --- | --- | --- | --- |
+| `l1off` 2-3 | 5 | 27.5-30.0 | 1x | layer |
+| `l1off` 16-31 | 10 | 1.1-60.0 | 55x | stalls |
+| `l1off` 128-255 | 8 | 6.0-35.1 | 6x | stalls |
+| `l1off` 1024-2047 | 6 | 0.8-19.3 | 24x | stalls |
+| `l1off` **2048-4095** | 34 | 1.6-19.1 | **12x** | stalls |
+| `run8-end` 32-63 | 45 | 45.1-60.0 | 1x | layer |
+| `run8-end` 64-127 | 16 | 48.0-60.0 | 1x | layer |
+| `run8-end` **128-255** | 13 | 5.6-60.0 | **11x** | stalls |
+
+At the same D3D12 workload the frame time varies by an order of magnitude, in both
+configs, in the bands that matter. A frame that submits 200 draws can run at 60 fps
+or at 5.6 fps. **The layer's cost therefore does not determine whether a frame is
+smooth**, and making it cheaper cannot smooth a run whose bad frames are stalls.
+The direct measurement agrees: over the 704 hitch frames of the world-reaching run
+the D3D12 layer costs 0.63 s (0.42 %) while guest code costs 129.9 s (88.2 %).
+
+So "recover ~9.5 ms/frame by giving Reset more backing" is **retired**, not
+deferred: the frames that ruin the experience are not the ones paying that wait,
+and in every L1=1 log the wait is 1-2 ms anyway. This is the third time a mean has
+pointed at the wrong component (9.38 undercounted it, 9.48 over-attributed barrier
+cost to encoder turnover, now 9.51 over-attributed smoothness to the layer), which
+is why the verdict below is now produced by the tool rather than argued by hand.
+
+`tools/local/fh6-hitch-summary.py` prints the band table and a per-band verdict,
+with the heaviest band (gameplay) and the widest band (outliers) assessed
+**separately** — collapsing them would name the target in whichever direction the
+collapse happened to favour. `tests/host/check-hitch-regime.py` pins that (12
+checks), mutation-tested four ways: taking the lightest band as "heaviest",
+printing only the widest band, using one median-centred band instead of doubling
+bins, and dropping the "most of the band is slow" condition each fail cleanly.
+
+**Next target, from the same log.** The worst frame is 4188.1 ms with **4181.8 ms
+attributed to the GPU** and `cpu pso 0.0 tex 0.3 heap 0.0 ecl 0.1` — a GPU stall,
+not a CPU one, and not the layer. In that frame: an `[mach_exc] UNALIGNED-BACKPATCH`
+(the run's counter reaches 40,400), an 844 ms `sock-tl` post on another thread, and
+`[cap-data]` layered 256x256 readbacks. The backpatch is *not* established as the
+cause: §-ml522 above records its per-fault cost as a one-shot dead-port teardown,
+not per-fault work. What is established is that the smoothness work has to start
+from the GPU-bound and guest-bound spikes, and that it is measurable per band.

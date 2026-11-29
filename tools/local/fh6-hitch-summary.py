@@ -123,9 +123,63 @@ def main():
     nonzero109 = [x for x in m109 if x[0] > 0.0]
     trustworthy = bool(multi) and (not m109 or len(nonzero109) > len(m109) / 2)
 
+    # Doc 9.53: pair fps with the D3D12 workload of the SAME window. If windows
+    # that submit the same number of commands run at wildly different fps, then
+    # the layer's throughput is not what sets the frame, and shrinking it cannot
+    # smooth the run -- the frames that fall over are stalls, and the target is
+    # whatever stalls them. If fps instead tracks the draw count, the layer is
+    # the limit and the cost section below is the answer. Computed before the
+    # JSON return so both outputs carry the verdict.
+    def load_verdict(rate, draws):
+        if not rate or not draws or len(rate) != len(draws):
+            return None
+        pairs = list(zip(draws, [r["fps"] for r in rate]))
+        # Bin by D3D12 workload (doubling bins) so the comparison is between
+        # windows doing the SAME amount of layer work. A single band around the
+        # median draw count is not enough: a session's draw counts are bimodal
+        # (a heavy in-world mode and a light menu/loading mode), so the median
+        # lands in the light mode and the heavy mode -- the one that can be
+        # slow -- is never compared with itself.
+        bins = {}
+        for d, f in pairs:
+            if d <= 0:
+                continue
+            b = 1
+            while b * 2 <= d:
+                b *= 2
+            bins.setdefault(b, []).append(f)
+        bands = []
+        for b in sorted(bins):
+            fs = bins[b]
+            if len(fs) < 5:
+                continue
+            lo, hi = min(fs), max(fs)
+            spread = (hi / lo) if lo > 0 else float("inf")
+            slow = sum(1 for f in fs if f < 45)
+            if spread >= 2.0 and slow * 2 >= len(fs):
+                v = "stalls"
+            elif spread < 1.5:
+                v = "layer"
+            else:
+                v = "mixed"
+            bands.append({"bin_lo": b, "bin_hi": b * 2 - 1, "n": len(fs),
+                          "lo": lo, "hi": hi, "spread": spread,
+                          "slow": slow, "verdict": v, "fps": fs})
+        if not bands:
+            return None
+        # The heaviest band that still has enough windows to compare is the one
+        # that describes gameplay; the widest band is where the outliers live.
+        # They are reported separately, because "the heaviest band is stable at
+        # 18 fps" and "a light band swings 100x" are different findings and
+        # collapsing them into one verdict is how the target gets misnamed.
+        heavy = bands[-1]
+        widest = max(bands, key=lambda c: (c["spread"], c["n"]))
+        return {"bands": bands, "heavy": heavy, "widest": widest}
+
     out = {
         "log": a.log,
         "trustworthy": trustworthy,
+        "fps_vs_load": load_verdict(rate, layer["draws"]),
         "why": None if trustworthy else (
             "ml1140 windows present but none has frames > 1, and/or every ml1109 "
             "reads ExecuteCommandLists 0.0 -- this is the ml1430 window regression "
@@ -193,6 +247,27 @@ def main():
         worst = max(items, key=lambda x: x[1])
         if worst[1] > 0:
             print(f"  largest single item: {worst[0]} at {worst[1]:.1f} ms/frame")
+
+    bv = out["fps_vs_load"]
+    if bv:
+        print("\nframe time vs D3D12 load (same layer work, per load band):")
+        for c in bv["bands"]:
+            print(f"  {c['bin_lo']:>5}-{c['bin_hi']:<5} draws  {c['n']:>3} windows  "
+                  f"{c['lo']:>5.1f}-{c['hi']:<5.1f} fps  {c['spread']:>4.0f}x  {c['verdict']}")
+        h, w = bv["heavy"], bv["widest"]
+        if h["verdict"] == "layer":
+            print(f"  -> the heaviest band ({h['bin_lo']}-{h['bin_hi']} draws) holds "
+                  f"{h['lo']:.1f}-{h['hi']:.1f} fps: gameplay is throughput-stable, so the "
+                  f"layer's cost sets in-world fps and cutting it raises fps")
+        elif h["verdict"] == "stalls":
+            print(f"  -> the heaviest band ({h['bin_lo']}-{h['bin_hi']} draws) itself swings "
+                  f"{h['spread']:.0f}x: even gameplay is stall-set, not throughput-set")
+        else:
+            print(f"  -> the heaviest band ({h['bin_lo']}-{h['bin_hi']} draws) is mixed: "
+                  f"{h['spread']:.0f}x spread")
+        if w["verdict"] == "stalls" and w is not h:
+            print(f"  -> stalls live in the light bands: {w['bin_lo']}-{w['bin_hi']} draws "
+                  f"swings {w['spread']:.0f}x ({w['slow']} of {w['n']} under 45 fps)")
 
     if not hitches:
         print("\nno ml1140 hitch lines (nothing crossed the 40ms threshold, "
