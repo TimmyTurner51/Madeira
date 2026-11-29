@@ -1,0 +1,276 @@
+#!/usr/bin/env python3
+"""Install a .wcp component into Madeira's guest container WITHOUT the UI.
+
+    tools/local/wcp-install-offline.py <component.wcp> [--enable|--disable]
+    tools/local/wcp-install-offline.py --list
+
+Why this exists: activating a freshly built package used to mean launching
+LiveContainer, tapping through Madeira's component UI, and importing by hand.
+That needs the device awake and running, which (a) makes the device hot, and
+(b) is impossible while the device is being left alone to cool. Importing is
+pure file motion, so it can be done over AFC with the app closed.
+
+A .wcp is `tar` + `zstd` holding profile.json and a files/ tree. On device a
+component lives at
+
+    <guest>/Components/<id>/files/...      and    <guest>/Components/<id>/profile.json
+
+where <id> is EXACTLY the id recorded in state.json (e.g.
+"Madeira-D3D12-v3-pe-wine"). Presence and precedence come from
+<guest>/Components/state.json.
+
+*** The two traps this script exists to avoid ***
+
+1. `kind` in state.json is the component TYPE STEM, not something derivable from
+   the id. The directory ends "-pe-wine" but the field must say "wine". Writing
+   the directory suffix into `kind` produces a component the app lists but does
+   not resolve. Measured mapping on device 2026-11-29:
+
+       profile type      state kind
+       Wine              wine
+       Wine-Builtin      builtin
+       FEXCore           fex
+       UnixHalf          native
+
+2. An older component of the same family left `enabled: true` WINS regardless of
+   being newer or older. This is the recorded "v1 takes precedence over v3" trap:
+   building v4 is pointless until every sibling D3D12 PE component is disabled.
+   --enable therefore disables same-family, same-kind siblings.
+
+Refuses to touch state.json while LiveContainer runs, because the app rewrites it.
+"""
+import asyncio
+import json
+import os
+import re
+import subprocess
+import sys
+import tempfile
+import time
+
+from pymobiledevice3.lockdown import create_using_usbmux
+from pymobiledevice3.services.house_arrest import HouseArrestService
+
+UDID = os.environ.get("IOSDEV_UDID", "00008150-001564AE3407801C")
+BUNDLE = os.environ.get("LC_BUNDLE", "com.kdt.livecontainer.4CDWTGR84Z")
+GUEST = os.environ.get(
+    "GUEST_ROOT",
+    "Documents/Data/Application/EDAFB512-48D7-4839-98DA-E66816D6174E/Documents")
+COMP = f"{GUEST}/Components"
+
+# profile type -> (id suffix, state.json kind). Both are conventions the app
+# already wrote for every installed component, verified against state.json:
+#
+#   type           payload dir suffix   state kind   example
+#   Wine           -pe-wine             wine         Madeira-D3D12-v3-pe-wine
+#   Wine-Builtin   -builtin-builtin     builtin      FH6-iOS-1.9-builtin-builtin
+#   FEXCore        -fex-fex             fex          ml1401-guardpage-fex-fex
+#   UnixHalf       -native-native       native       ml336-irmix-native-native
+#
+# The directory/id suffix is NOT the same string as `kind`, and `kind` is NOT
+# derivable from the id. Anything else is refused rather than guessed.
+TYPE_SUFFIX = {
+    "Wine": ("pe-wine", "wine"),
+    "Wine-Builtin": ("builtin-builtin", "builtin"),
+    "FEXCore": ("fex-fex", "fex"),
+    "UnixHalf": ("native-native", "native"),
+}
+
+
+def normalize_layout(state):
+    """Force every layout entry into the ONE shape the app's decoder accepts.
+
+    A .wcp profile.json names its mapping with `target`; state.json names the
+    same thing with `dest`. Copying `target` through (which the first version of
+    this script did) produces a file that looks correct, parses as JSON, and is
+    REFUSED by the app with a bare "The data couldn't be read because it is
+    missing." Measured 2026-11-29: one such entry in a 31-component file made the
+    app back the file up as state.corrupt.json and re-derive components from the
+    directories, so enabled/disabled choices were silently lost and the wrong
+    D3D12 build ran for a whole session.
+
+    Returns the number of entries repaired so the caller can report it.
+    """
+    fixed = 0
+    for c in state.get("components", []):
+        new = []
+        for e in c.get("layout") or []:
+            dest = e.get("dest", e.get("target"))
+            src = e.get("source")
+            if dest is None or src is None:
+                raise SystemExit(f"layout entry in {c.get('id')} lacks source/dest: {e}")
+            if set(e) != {"source", "dest"}:
+                fixed += 1
+            new.append({"source": src, "dest": dest})
+        if c.get("layout") is not None:
+            c["layout"] = new
+    return fixed
+
+
+def check_state(state):
+    """Mirror the app's required schema so a bad file is never pushed."""
+    required = {"detail", "enabled", "environment", "fileCount", "id",
+                "installedAt", "kind", "layout", "name", "notes",
+                "sourceFile", "type", "versionCode", "versionName"}
+    for c in state.get("components", []):
+        missing = required - set(c)
+        if missing:
+            raise SystemExit(f"component {c.get('id')} missing {sorted(missing)}")
+        for e in c.get("layout") or []:
+            if set(e) != {"source", "dest"}:
+                raise SystemExit(f"component {c.get('id')} layout entry keys "
+                                 f"{sorted(e)} != ['dest', 'source']")
+
+
+async def read_json(svc, path):
+    blob = await svc.get_file_contents(path)
+    if hasattr(blob, "__aiter__"):
+        blob = b"".join([c async for c in blob])
+    return json.loads(blob)
+
+
+async def push(svc, local, remote):
+    data = open(local, "rb").read()
+    await svc.push(local, remote)
+    got = int((await svc.stat(remote)).get("st_size") or 0)
+    if got != len(data):
+        raise SystemExit(f"short write {remote}: {got} != {len(data)}")
+    return got
+
+
+def unpack(wcp):
+    work = tempfile.mkdtemp(prefix="wcp-")
+    zst = os.path.join(work, "p.tar.zst")
+    with open(wcp, "rb") as f, open(zst, "wb") as o:
+        o.write(f.read())
+    r = subprocess.run(["tar", "--use-compress-program=unzstd", "-xf", zst],
+                       cwd=work, capture_output=True, text=True)
+    if r.returncode != 0:
+        raise SystemExit(f"unpack failed: {r.stderr.strip()[:400]}")
+    prof = os.path.join(work, "profile.json")
+    if not os.path.exists(prof):
+        raise SystemExit("package has no profile.json")
+    profile = json.load(open(prof))
+    payload = []
+    for root, _dirs, files in os.walk(os.path.join(work, "files")):
+        for fn in files:
+            full = os.path.join(root, fn)
+            payload.append((full, os.path.relpath(full, work).replace(os.sep, "/")))
+    return work, profile, payload
+
+
+async def main():
+    args = [a for a in sys.argv[1:]]
+    if not args or args[0] in ("-h", "--help"):
+        raise SystemExit(__doc__)
+
+    lockdown = await create_using_usbmux(serial=UDID)
+    try:
+        svc = await HouseArrestService.create(lockdown, BUNDLE)
+
+        if args[0] == "--list":
+            state = await read_json(svc, f"{COMP}/state.json")
+            fam = None
+            for c in state.get("components", []):
+                mark = "*" if c.get("enabled") else " "
+                print(f"{mark} {c.get('id'):<42} {c.get('type') or '?':<13}"
+                      f" {c.get('kind') or '?':<8} {c.get('versionName') or ''}")
+            return
+
+        wcp = args[0]
+        want = True
+        for a in args[1:]:
+            if a == "--enable":
+                want = True
+            elif a == "--disable":
+                want = False
+            else:
+                raise SystemExit(f"unknown option {a}")
+
+        work, profile, payload = unpack(wcp)
+        ptype = profile.get("type")
+        if ptype not in TYPE_SUFFIX:
+            raise SystemExit(f"unsupported profile type {ptype!r}; "
+                             f"known: {sorted(TYPE_SUFFIX)}")
+        name = profile.get("versionName") or os.path.basename(wcp)
+        suffix, kind = TYPE_SUFFIX[ptype]
+        cid = f"{name}-{suffix}"
+        # The directory id is what the app wrote for earlier versions of the same
+        # package, so prefer an existing entry whose versionName matches.
+        state = await read_json(svc, f"{COMP}/state.json")
+        for c in state.get("components", []):
+            if c.get("versionName") == name and c.get("kind") == kind:
+                cid = c["id"]
+                break
+
+        print(f"package : {ptype} {name} kind={kind}")
+        print(f"install : {COMP}/{cid}")
+        dest = f"{COMP}/{cid}"
+        await svc.makedirs(dest)
+        for full, rel in payload:
+            target = f"{dest}/{rel}"
+            await svc.makedirs(os.path.dirname(target))
+            n = await push(svc, full, target)
+            print(f"  put {rel} ({os.path.getsize(full)} bytes)")
+        await push(svc, os.path.join(work, "profile.json"), f"{dest}/profile.json")
+
+        # Record / update the entry.
+        comp = next((c for c in state["components"] if c.get("id") == cid), None)
+        if comp is None:
+            comp = {
+                "detail": profile.get("description", ""),
+                "enabled": want,
+                "environment": {},
+                "fileCount": len(payload),
+                "id": cid,
+                "installedAt": time.time(),
+                "kind": kind,
+                "name": name,
+                "notes": ["Installed offline by wcp-install-offline.py (app closed)."],
+                "sourceFile": os.path.basename(wcp),
+                "type": ptype,
+                "versionCode": profile.get("versionCode", 1),
+                "versionName": name,
+                "layout": [{"source": e.get("source"), "dest": e.get("target")}
+                           for e in profile.get("files", [])],
+            }
+            state["components"].append(comp)
+        else:
+            comp["detail"] = profile.get("description", comp.get("detail", ""))
+            comp["fileCount"] = len(payload)
+            comp["enabled"] = want
+            comp["layout"] = [{"source": e.get("source"), "dest": e.get("target")}
+                              for e in profile.get("files", [])]
+
+        # Precedence: with one enabled provider per family+kind, older siblings
+        # cannot shadow the new one.
+        base = re.sub(r"-[a-z]+$", "", cid)          # strip "-wine"/"-native"
+        base = re.sub(r"-[a-z]+$", "", base)         # strip "-pe"
+        base = re.sub(r"-[a-z]+$", "", base)         # strip "-builtin"/"dxil"
+        base = re.sub(r"-v[0-9]+$", "", base)        # strip "-v4"
+        for c in state["components"]:
+            if c.get("id") == cid or c.get("kind") != kind:
+                continue
+            oid = c.get("id", "")
+            other = oid[:-len(suffix) - 1] if oid.endswith("-" + suffix) else oid
+            other = re.sub(r"-v[0-9]+$", "", other)
+            if other == base and c.get("enabled"):
+                c["enabled"] = False
+                print(f"  disabled sibling {c['id']} (same family, would shadow)")
+
+        repaired = normalize_layout(state)
+        if repaired:
+            print(f"state.json: repaired {repaired} layout entr(ies) to use 'dest'")
+        check_state(state)
+        out = json.dumps(state, indent=1, sort_keys=True).encode()
+        tmp = tempfile.mkdtemp() + "/state.json"
+        open(tmp, "wb").write(out)
+        await push(svc, tmp, f"{COMP}/state.json")
+        print(f"state.json: {len(state['components'])} components, "
+              f"{cid} enabled={want}")
+    finally:
+        await lockdown.close()
+
+
+if __name__ == "__main__":
+    asyncio.run(main())

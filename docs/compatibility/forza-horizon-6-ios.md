@@ -4692,3 +4692,71 @@ not a CPU one, and not the layer. In that frame: an `[mach_exc] UNALIGNED-BACKPA
 cause: §-ml522 above records its per-fault cost as a one-shot dead-port teardown,
 not per-fault work. What is established is that the smoothness work has to start
 from the GPU-bound and guest-bound spikes, and that it is measurable per band.
+
+### 9.54 Naming the command buffer that holds the GPU: `ml1439` (2026-11-29)
+
+§9.53 retired the D3D12 layer as the smoothness limiter and left one measured
+counterexample to explain: the worst frame in the world-reaching run is
+**4188.1 ms with 4181.8 ms attributed to the GPU** and `cpu pso 0.0 tex 0.3
+heap 0.0 ecl 0.1 ms`, i.e. the layer did no CPU work at all.
+
+**It is not a metric artefact.** The window that contains it reads
+`ml1140 frames 4: p50 635.9ms p99 4188.1ms worst 4188.1ms | >20ms 4`, so only
+four presents happened in that window and the median is 636 ms. `gpu done this
+frame` sums `GPUStartTime..GPUEndTime` per command buffer, and those are Apple's
+own GPU timestamps (`winemetal_unix.c`), not submit/complete wall clock. The GPU
+genuinely did not finish for over four seconds while the game presented almost
+nothing.
+
+**But the mean still cannot say what to fix.** "One command buffer held the GPU
+for 4.18 s" (a single pathological submission) and "200 buffers paid 20 ms each"
+(broad GPU slowness, e.g. memory pressure) produce the identical line and need
+opposite fixes. `ml1439` reports the distribution instead:
+
+- every `ml1140 hitch` line now ends `| gpu in <N> cbs, longest <X>ms`;
+- any command buffer whose own GPU span reaches **100 ms** is logged on its own
+  line with what it carried: `[perf] ml1439 slow command buffer: gpu 4181.8ms
+  (GPU held the whole time), 12.0ms waited by the CPU, 3 lists, 412 commands`.
+
+The composition is recorded at commit (the only point that knows both the buffer
+and its contents) in a 64-slot table and taken when that buffer retires. The
+table's failure mode is not a crash but a *plausible report attached to the
+wrong submission*, which would send the investigation at the wrong buffer, so it
+is tested by running it: `tests/host/check-cbmeta-table.py` extracts the table
+verbatim from the source, compiles it, and hammers it from 4 writer and 4 reader
+threads against 64 hot handles, where every record must satisfy
+`lists == cb - 1000` and `cmds == lists * 10 + 1`.
+
+That harness immediately found three real bugs in the first version, all of
+which a source-reading review had passed:
+
+1. `take()` returned a **`static` record**, so two threads retiring at once tore
+   each other's answer — 697 violations in a few hundred thousand takes;
+2. the "consumed" store wrote a slot **outside** the sequence protocol, so a
+   reader could see a cleared handle with the previous buffer's counts;
+3. a per-slot sequence lock is only correct with one writer per slot; two queues
+   committing 64 apart collide, and the second one's opening increment makes the
+   counter *even* mid-store — exactly the state a reader accepts.
+
+It is now one spin guarding both sides (takes only happen for buffers over the
+threshold, so contention is nil), the caller supplies the output storage, and a
+consumed entry cannot be reported twice, so a reused handle cannot inherit the
+previous buffer's composition. The check is sensitive, not decorative: with the
+lock bodies replaced by no-ops and the call sites intact (so every textual
+invariant still passes) the harness reports **464 violations** and the check
+fails.
+
+`fh6-hitch-summary.py` reads the new fields back and prints the split per run
+(`N frames carry the split, M dominated by a single command buffer`), naming
+each buffer over 100 ms with its list and command counts, and states
+`not in this log (ml1439 not in this build)` when the lines are absent — an
+absent measurement must not read as a negative one, which is the error 9.38,
+9.43 and 9.50 each made. Pinned by `tests/host/check-gpu-spike-split.py`
+(10 checks, including that an unknown composition is never given a list count).
+
+**What the next run decides.** If the spike is one buffer, the fix is inside
+that buffer's contents, and the reported lists/commands say which of the frame's
+three submissions it is. If it is spread, the spike is not a submission at all
+and the target moves to GPU-visible memory pressure — the run also logged
+`tex-drop-mip: 1783 sampled textures dropped top mip(s), ~367 MB saved`, a
+256 MB span freed, and `fpMB` growing 3563->3765 MB in one tick.
