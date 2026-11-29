@@ -19,6 +19,12 @@ both produce a wall of red that means nothing, and both happened here:
 Known-acceptable failures are listed with a reason. Anything else is real and the
 exit status is non-zero, so CI and a human both see the difference.
 
+KNOWN_OK below is deliberately NOT shipped as a shared allowlist: it describes
+this checkout's state (which submodules are patched, which Python is installed),
+and an allowlist in a shared repo would silently absorb a real regression later.
+Treat it as local, and add an entry only with a reason that would still be true
+if someone else read it.
+
 Usage: tests/host/run-all.py [-v] [--list-ok]
 """
 import os
