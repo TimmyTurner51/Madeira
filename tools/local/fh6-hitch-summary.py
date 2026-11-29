@@ -1,0 +1,230 @@
+#!/usr/bin/env python3
+"""Summarise Madeira's D3D12 per-frame telemetry from a session log.
+
+    tools/local/fh6-hitch-summary.py <log> [--top N] [--json]
+
+Answers three questions, in this order:
+
+1. **Is this log trustworthy?** The ml1430 window bug (§9.33 of
+   docs/compatibility/forza-horizon-6-ios.md) makes every per-frame figure read
+   0.0 and every ml1140 report say `frames 1`. A log with that signature cannot
+   report a hitch at all, so it is refused here rather than summarised into
+   misleading zeros. Checks: ml1140 windows with frames > 1, and ml1109 lines
+   that are not `ExecuteCommandLists 0.0, Signal 0.0`.
+2. **What did the frames cost?** ml1140 window quantiles (p50/p99/worst, counts
+   over 20/33/50 ms) and the ml1108 per-window fps/GPU utilisation.
+3. **Where did the hitch frames spend their CPU?** Each `ml1140 hitch` line
+   carries ml1420's `cpu pso X tex Y heap Z ecl W ms` for THAT frame, so the
+   named four split out of the frame duration is the actual answer: the
+   remainder is the game's own translated code (FEX), not the D3D12 layer.
+
+Exit status: 0 clean, 3 untrustworthy log (window bug present), 1 usage.
+"""
+import argparse
+import json
+import re
+import sys
+
+HITCH = re.compile(
+    r"ml1140 hitch (\d\d:\d\d:\d\d\.\d+): frame ([\d.]+)ms "
+    r"\(gpu done this frame ([\d.]+)ms, cpu-wait ([\d.]+)ms\)"
+    r"(?: \| cpu pso ([\d.]+) tex ([\d.]+) heap ([\d.]+) ecl ([\d.]+) ms)?")
+WINDOW = re.compile(
+    r"ml1140 frames (\d+): p50 ([\d.]+)ms p99 ([\d.]+)ms worst ([\d.]+)ms "
+    r"\| >20ms (\d+) >33ms (\d+) >50ms (\d+) \| worst frame: gpu ([\d.]+)ms "
+    r"cpu-wait ([\d.]+)ms")
+ML1108 = re.compile(
+    r"ml1108 ([\d.]+)s: presents=(\d+) \(([\d.]+) fps\) cbs=(\d+) "
+    r"gpu_busy=(\d+)ms \(([\d.]+)% of wall")
+ML1109 = re.compile(r"ml1109 sync per frame: ExecuteCommandLists ([\d.]+), Signal ([\d.]+)")
+
+# The D3D12 layer's per-frame CPU cost, from the four lines that partition it.
+# Doc 9.47: reading only the encode lines (as 9.38 did) understates it by ~4x,
+# so all four are parsed together and the total is printed as one number.
+ENCODE = re.compile(
+    r"encode split per frame: Metal encode calls ([\d.]+) ms.*?"
+    r"encoder open\+end ([\d.]+) ms")
+# The replay line gains items over time (clear, barrier, targets, state, list
+# end arrived after draw/dispatch/copy), so its total is summed generically from
+# every "<name> X ms" pair rather than from a fixed list of names.
+REPLAY_ITEM = re.compile(r"([a-z][a-z ]*?) ([\d.]+) ms")
+ASYNC = re.compile(
+    r"ml1120 async per frame: worker busy ([\d.]+) ms \(([\d.]+) jobs\), "
+    r".*?list Reset waits ([\d.]+) ms \(([\d.]+)\)")
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("log")
+    ap.add_argument("--top", type=int, default=12)
+    ap.add_argument("--json", action="store_true")
+    a = ap.parse_args()
+
+    hitches, windows, rate, m109 = [], [], [], []
+    layer = {}
+    with open(a.log, "r", errors="replace") as f:
+        for line in f:
+            if "ml1140 hart" in line or "ml1140 hitch" in line:
+                m = HITCH.search(line)
+                if m:
+                    g = m.groups()
+                    hitches.append({
+                        "t": g[0], "frame_ms": float(g[1]), "gpu_ms": float(g[2]),
+                        "wait_ms": float(g[3]),
+                        "pso_ms": float(g[4]) if g[4] else None,
+                        "tex_ms": float(g[5]) if g[5] else None,
+                        "heap_ms": float(g[6]) if g[6] else None,
+                        "ecl_ms": float(g[7]) if g[7] else None,
+                    })
+            elif "ml1140 frames" in line:
+                m = WINDOW.search(line)
+                if m:
+                    g = m.groups()
+                    windows.append({
+                        "frames": int(g[0]), "p50": float(g[1]), "p99": float(g[2]),
+                        "worst": float(g[3]), "gt20": int(g[4]), "gt33": int(g[5]),
+                        "gt50": int(g[6]), "worst_gpu": float(g[7]),
+                        "worst_wait": float(g[8]),
+                    })
+            elif "ml1108 " in line:
+                m = ML1108.search(line)
+                if m:
+                    rate.append({"window_s": float(m.group(1)),
+                                 "presents": int(m.group(2)),
+                                 "fps": float(m.group(3)),
+                                 "cbs": int(m.group(4)),
+                                 "gpu_pct": float(m.group(6))})
+            elif "ml1109 sync per frame" in line:
+                m = ML1109.search(line)
+                if m:
+                    m109.append((float(m.group(1)), float(m.group(2))))
+            elif "encode split per frame" in line:
+                m = ENCODE.search(line)
+                if m:
+                    layer["encode_ms"] = float(m.group(1))
+                    layer["encoder_end_ms"] = float(m.group(2))
+            elif "replay split per frame" in line:
+                body = line.split("replay split per frame:", 1)[1]
+                items = {k.strip(): float(v) for k, v in REPLAY_ITEM.findall(body)}
+                if items:
+                    layer["replay_ms"] = sum(items.values())
+                    layer["replay_items"] = items
+                m = re.search(r"draw ([\d.]+) ms \((\d+)\)", body)
+                if m:
+                    layer["draws"] = int(m.group(2))
+            elif "ml1120 async per frame" in line:
+                m = ASYNC.search(line)
+                if m:
+                    layer["worker_ms"] = float(m.group(1))
+                    layer["worker_jobs"] = float(m.group(2))
+                    layer["reset_wait_ms"] = float(m.group(3))
+                    layer["reset_waits"] = float(m.group(4))
+
+    multi = [w for w in windows if w["frames"] > 1]
+    nonzero109 = [x for x in m109 if x[0] > 0.0]
+    trustworthy = bool(multi) and (not m109 or len(nonzero109) > len(m109) / 2)
+
+    out = {
+        "log": a.log,
+        "trustworthy": trustworthy,
+        "why": None if trustworthy else (
+            "ml1140 windows present but none has frames > 1, and/or every ml1109 "
+            "reads ExecuteCommandLists 0.0 -- this is the ml1430 window regression "
+            "(docs/compatibility/forza-horizon-6-ios.md 9.33); per-frame metrics "
+            "are one frame divided by the session length and must not be read"),
+        "windows": len(windows),
+        "windows_real": len(multi),
+        "hitches": hitches,
+        "fps_windows": rate,
+    }
+
+    if a.json:
+        print(json.dumps(out, indent=2))
+        return 0 if trustworthy else 3
+
+    print(f"log: {a.log}")
+    print(f"trustworthy: {'YES' if trustworthy else 'NO'}")
+    if not trustworthy:
+        print(f"  {out['why']}")
+        return 3
+
+    if rate:
+        fps = [r["fps"] for r in rate]
+        gpu = [r["gpu_pct"] for r in rate]
+        print(f"\nml1108 windows: {len(rate)}  "
+              f"fps min/median/max {min(fps):.1f}/{sorted(fps)[len(fps)//2]:.1f}/{max(fps):.1f}"
+              f"  gpu busy {min(gpu):.0f}-{max(gpu):.0f}% of wall")
+        bad = [r for r in rate if r["fps"] < 45]
+        if bad:
+            print(f"  windows under 45 fps: {len(bad)}  (worst {min(r['fps'] for r in bad):.1f} fps)")
+
+    if multi:
+        p50 = sorted(w["p50"] for w in multi)
+        print(f"\nml1140 windows: {len(multi)} real  "
+              f"p50 of p50 {p50[len(p50)//2]:.1f}ms  "
+              f"worst frame seen {max(w['worst'] for w in multi):.1f}ms")
+        heavy = [w for w in multi if w["worst"] >= 50]
+        print(f"  windows with a >=50ms frame: {len(heavy)}")
+
+    # Doc 9.47: the layer's cost is the SUM of encode, replay, and the blocking
+    # Reset waits. Reporting only the encode half is how 9.38 concluded 4.2 ms
+    # when the truth was ~22 ms, so the total is what gets printed.
+    if layer:
+        enc = layer.get("encode_ms", 0.0) + layer.get("encoder_end_ms", 0.0)
+        rep = layer.get("replay_ms", 0.0)
+        rst = layer.get("reset_wait_ms", 0.0)
+        total_ms = enc + rep + rst
+        print(f"\nD3D12 layer CPU per frame: {total_ms:.1f} ms")
+        print(f"  encode+open/end {enc:5.1f}   replay {rep:5.1f}"
+              f"   reset waits {rst:5.1f}   (worker busy {layer.get('worker_ms', 0):.1f})")
+        if layer.get("draws"):
+            print(f"  {layer['draws']} draws, {layer['reset_waits']:.1f} reset waits, "
+                  f"{layer['worker_jobs']:.1f} worker jobs")
+        gpu = [r["gpu_pct"] for r in rate]
+        if gpu:
+            gm = sorted(gpu)[len(gpu) // 2]
+            verdict = ("CPU-bound" if gm < 60 else
+                       "GPU-bound" if gm > 85 else "mixed")
+            print(f"  GPU busy median {gm:.0f}% of wall -> {verdict}")
+        # The single largest item is the actionable one; name it.
+        items = [("list Reset waits", rst), ("replay", rep), ("encode+open/end", enc)]
+        worst = max(items, key=lambda x: x[1])
+        if worst[1] > 0:
+            print(f"  largest single item: {worst[0]} at {worst[1]:.1f} ms/frame")
+
+    if not hitches:
+        print("\nno ml1140 hitch lines (nothing crossed the 40ms threshold, "
+              "or ml1420 is not in this build)")
+        return 0
+
+    hitches.sort(key=lambda h: -h["frame_ms"])
+    print(f"\nhitch lines: {len(hitches)}  (worst first)")
+    attributed = 0.0
+    total = 0.0
+    print(f"  {'when':<13} {'frame':>9} {'gpu':>7} {'wait':>6} "
+          f"{'pso':>7} {'tex':>7} {'heap':>7} {'ecl':>7} {'other':>8}")
+    for h in hitches[:a.top]:
+        parts = [h["pso_ms"], h["tex_ms"], h["heap_ms"], h["ecl_ms"]]
+        if all(p is None for p in parts):
+            print(f"  {h['t']:<13} {h['frame_ms']:>8.1f}ms {h['gpu_ms']:>6.1f} "
+                  f"{h['wait_ms']:>5.1f}   (no ml1420 attribution in this build)")
+            continue
+        s = sum(p or 0.0 for p in parts)
+        other = h["frame_ms"] - h["gpu_ms"] - h["wait_ms"] - s
+        attributed += s
+        total += h["frame_ms"]
+        print(f"  {h['t']:<13} {h['frame_ms']:>8.1f}ms {h['gpu_ms']:>6.1f} "
+              f"{h['wait_ms']:>5.1f} "
+              f"{h['pso_ms'] or 0:>6.1f} {h['tex_ms'] or 0:>6.1f} "
+              f"{h['heap_ms'] or 0:>6.1f} {h['ecl_ms'] or 0:>6.1f} {other:>7.1f}")
+
+    if total:
+        print(f"\n  named CPU sites (pso+tex+heap+ecl) = {attributed:.1f}ms of "
+              f"{total:.1f}ms across the worst {min(len(hitches), a.top)} hitches "
+              f"({100.0 * attributed / total:.0f}%)")
+        print("  the 'other' column is the game's own code (FEX-translated), not the D3D12 layer")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
