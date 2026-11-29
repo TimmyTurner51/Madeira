@@ -340,6 +340,30 @@ def judge(d):
             v.note(f"~{rips / gens:.0f} real stubs per code-buffer generation "
                    f"({gens:.1f} generations from {s_['arenas']} arenas / {IOS_MAX_POOL_ARENAS}); "
                    f"raw 'rips' re-counts each stub once per generation")
+        # Doc 9.62: how much of the compile work is REDOING a translation the
+        # process already made? That sizes the prize for retaining translations
+        # across a rollover.
+        #
+        # This must use an INDEPENDENT estimate of the stubs, not the compile total.
+        # An earlier version computed 1 - (total/generations)/total, which reduces
+        # algebraically to 1 - 1/generations: it never looked at the stub count and
+        # printed "89%" for any log with two or more generations, including one with
+        # no churn at all. The stub population per generation (rips/generations,
+        # doc 9.59) is the independent quantity, so the compiles beyond one per stub
+        # per generation are the ones that can only be re-does.
+        if s_["arenas"] >= 2 * IOS_MAX_POOL_ARENAS and s_["real_compiles"]:
+            gens_ = s_["arenas"] / float(IOS_MAX_POOL_ARENAS)
+            stubs_gen = rips / gens_
+            excess = s_["real_compiles"] - stubs_gen
+            share = max(0.0, 100.0 * excess / s_["real_compiles"])
+            v.note(f"{s_['real_compiles']} real compiles against ~{stubs_gen:.0f} stubs per "
+                   f"generation: {share:.0f}% are compiles beyond one per stub, i.e. re-does")
+            if share >= 60.0:
+                v.note("retaining translations across ChangeGuestToHostMapping is worth up "
+                       "to that share of the compile work (9.61/9.62, not shipped)")
+            elif share <= 1.0:
+                v.note("no re-compile excess at this population: retaining translations "
+                       "would recover nothing here")
         v.note(f"{new} new slots + {s_['fb']} fallbacks at ~{s_['avg_sz']} B = "
                f"~{requested_mb:.0f} MB of JIT code requested"
                + (f" against a {d['region_mb']} MB region" if d["region_mb"] else ""))

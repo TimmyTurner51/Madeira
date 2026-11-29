@@ -5147,31 +5147,72 @@ Still open: `RELOC_NAMED_THUNK_MOVE` is assumed stable because the thunk handler
 context-scoped — true in the 2607 source read here, and the single assumption that
 would invalidate the subset if it broke.
 
-### 9.62 The prize: ~90% of the compiles are re-compiles of code that was already translated (2026-11-29, offline, three runs)
+### 9.62 The prize, correctly sized: up to ~45% of the compile work, not 90% (2026-11-29, offline, three runs — corrects an earlier draft of this section)
 
-§9.61 argued that a rollover discards every translation, so a retention scheme is the
-fix worth building. This sizes what it could recover, from the counters already in the
-logs — `real_compiles` against the stub population §9.59 established.
+§9.61 argued that a rollover discards every translation, so retaining them is the fix
+worth building. Sizing what that could recover is harder than it looks, and the first
+attempt at it here was wrong in a way worth recording.
 
-| log | arenas | gens (§9.59 divisor) | `real_compiles` | stubs/generation | re-compile share |
-| --- | --- | --- | --- | --- | --- |
-| `l1off` | 601 | 9.4 | 1,354,088 | ~144k | **89%** |
-| `run11-end` | 596 | 9.3 | 854,081 | ~92k | **89%** |
-| `run8-end` | 729 | 11.4 | 897,101 | ~79k | **91%** |
+**The discarded estimate.** It read `real_compiles / generations` as "one generation's
+worth" and reported `1 - 1/generations` ≈ 89–91%. That is circular: it defines the
+baseline from the total it is measuring, so it reduces algebraically to a function of
+the generation count alone and would print ~89% for *any* log with two or more
+generations, including one with no churn at all. It never consulted the stub count. The
+same defect then appeared in `fh6-run-verdict.py`, where a fixture with ten compiles
+still produced "89%".
 
-If a translation survived its first generation, the total compile count would be one
-generation's worth — roughly 80–145k — instead of 0.85–1.35M. **About 90% of all
-compile work is re-doing translations the process already made**, which is the
-unbounded-growth mechanism of §9.58 restated in the units that matter for frame time.
+**The honest quantity.** The stub population per generation — `rips / generations`,
+§9.59 — is estimated independently of the compile total. Compiles beyond one per stub
+in that set are the ones that can only be re-does:
 
-The table leans on the `arenas / 64` generation divisor from §9.59, so here is a
-divisor-free floor: the stub population peaks at ~847k across the 35 logs, while
-`l1off` reports 1,354,088 compiles. At least **37%** are certainly re-compiles even if
-every stub had been compiled exactly once, and no accounting makes the figure small.
+| log | `real_compiles` | stubs/generation | excess beyond one per stub | share |
+| --- | --- | --- | --- | --- |
+| `l1off` | 1,354,088 | ~741k | ~613k | **45%** |
+| `run11-end` | 854,081 | ~683k | ~171k | **20%** |
+| `run8-end` | 897,101 | ~688k | ~209k | **23%** |
 
-Combined with §9.60 — where the compile count is the strongest independent predictor of
-a slow window (partial correlation −0.85 to −0.89 with draws held fixed) — this is the
-first time the JIT thread has a sized target rather than a mechanism: retaining
-translations across `ChangeGuestToHostMapping` is worth up to ~90% of the compile work,
-on a churn that measurably costs frames. It is still a design conclusion, not a
-shipped fix (§9.61), and the device run that would test it is blocked on the unlock.
+So the defensible ceiling on a retention fix is **20–45% of the compile work**, not 90%.
+For `l1off` that is ~613k compiles that need not happen.
+
+**And one number that points the other way.** If the whole stub set had been recompiled
+once per generation, 9.4 generations × ~741k stubs would demand ~7.0M compiles; only
+1.35M occurred. So roughly **81% of the recompile work that a naive model predicts does
+not happen at all** — most RIPs simply are not revisited before the next rollover, and
+the churn is confined to a hot subset. That makes the mechanism less catastrophic than
+§9.58's "unbounded growth" reads on its own, and it caps the payoff: a retention scheme
+recovers the excess, not the whole of `real_compiles`.
+
+**What still stands from §9.58–§9.61.** The growth is unbounded in *memory* (arena
+count and requested bytes climb for the whole session, fresh-slot fraction pinned at
+1.00), and a rollover does discard every translation. What does not stand is the claim
+that ~90% of the compile work is recoverable. §9.60 is unaffected — it measures the
+correlation between compile activity and frame time, not the recoverable share.
+
+This is still a design conclusion, not a shipped fix, and the device run that would
+test it is blocked on the unlock.
+
+### 9.63 Two instrument defects caught by mutation-testing 9.60–9.62's tooling (2026-11-29, offline)
+
+Both were in code written for §9.60–§9.62 and both were found by mutating the tool and
+watching a check fail — not by reading it.
+
+**The re-do share was a tautology.** `share = 1 - (compiles/generations)/compiles`
+reduces to `1 - 1/generations`: it never read the stub count, so it printed ~89 % for
+any log with two or more generations, including one with no churn. Worse, its doc
+number had already been written from it (§9.62, since corrected to the 20–45 % that the
+independent `rips/generations` estimate supports). The lesson is the one this campaign
+keeps relearning: a statistic whose value is fixed by its own denominator cannot be
+wrong, and therefore cannot be evidence. `fh6-run-verdict.py` now subtracts the
+per-generation stub estimate from `real_compiles`, which moves in both directions — the
+`nothing` fixture (100k compiles against ~741k stubs) prints "would recover nothing
+here", and removing the clamp prints a negative share, which a check now forbids.
+
+**A warning broke `--json`.** The window-clock warning (§9.60) printed to stdout, so any
+`--json` consumer failed to parse the output — on exactly the logs whose numbers must
+not be trusted. Warnings now go to stderr.
+
+Also fixed while mirroring: three host checks hard-coded `tools/local/` and so failed in
+the iOS repo, which keeps the same tools at `tools/`; and a new replay-split branch in
+`fh6-hitch-summary.py` had shadowed the existing one, silently stopping the layer-cost
+totals from populating. `check-run-verdict.py` is now 39 checks and `check-churn-vs-fps.py`
+12, with every mutant above confirmed to die.

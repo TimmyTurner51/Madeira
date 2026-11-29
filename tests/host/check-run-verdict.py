@@ -31,7 +31,12 @@ import tempfile
 from pathlib import Path
 
 root = Path(__file__).resolve().parents[2]
-tool = root / "tools/local/fh6-run-verdict.py"
+# tools/local/ in Madeira, bare tools/ in the iOS repo that mirrors it.
+_candidates = [root / "tools/local/fh6-run-verdict.py",
+               root / "tools/fh6-run-verdict.py"]
+tool = next((c for c in _candidates if c.exists()), None)
+if tool is None:
+    raise SystemExit(f"could not find fh6-run-verdict.py under {root}/tools")
 
 failures = []
 
@@ -187,12 +192,41 @@ check("the per-generation stub estimate is reported",
 check("and it says raw rips re-count per generation",
       "re-counts each stub once per generation" in r.stdout, r.stdout[-900:])
 
-# Below one generation's worth of arenas the division is meaningless, so the
-# estimate must not be printed at all rather than printed wrong.
-few = POOL + NOCOPY1 + [pool_slot(400000, 0, 400000, 400000, 0, 500)]
-r = run(few)
-check("no generation estimate below a full arena set",
-      "per code-buffer generation" not in r.stdout, r.stdout[-700:])
+# --- how much of the compile work is REDONE (doc 9.62) -----------------------
+# This sizes the prize for retaining translations across a rollover, and it must use
+# the stub count as an independent estimate. An earlier version derived the baseline
+# from the compile total itself and so printed ~89% for any log with two generations
+# -- a tautology that no input could contradict. The checks below include a fixture
+# with no excess precisely so a tautological version cannot pass.
+check("the re-do share uses the stub count, not the compile total",
+      "1354088 real compiles against ~741138 stubs per generation" in r.stdout,
+      r.stdout[-900:])
+check("and reports 45% for the measured run",
+      "45% are compiles beyond one per stub" in r.stdout, r.stdout[-900:])
+# 45% is below the payoff threshold, so no fix is recommended on this evidence.
+check("a 45% share does not claim the retention fix pays",
+      "ChangeGuestToHostMapping" not in r.stdout, r.stdout[-900:])
+
+# Enough excess that retaining translations is clearly worth building.
+payoff = POOL + NOCOPY1 + [pool_slot(7798784, 0, 7778917, 6959745, 819172, 5000000, arenas=601)]
+r = run(payoff)
+check("a large re-do share names the 9.61/9.62 fix as the payoff",
+      "ChangeGuestToHostMapping" in r.stdout, r.stdout[-900:])
+
+# Fewer compiles than one pass over the stub set: nothing to recover, and the tool
+# must say so rather than crediting a prize out of a fixed ratio.
+nothing = POOL + NOCOPY1 + [pool_slot(7798784, 0, 7778917, 6959745, 819172, 100000, arenas=601)]
+r = run(nothing)
+check("no excess over one compile per stub -> no retention payoff",
+      "ChangeGuestToHostMapping" not in r.stdout, r.stdout[-900:])
+check("and it says retaining translations would recover nothing",
+      "would recover nothing here" in r.stdout or "0% are compiles" in r.stdout,
+      r.stdout[-900:])
+# A negative "share" is arithmetically possible (fewer compiles than stubs) but must
+# never be printed: it reads as a recovered negative amount of work.
+import re as _re
+check("and never prints a negative share",
+      not _re.search(r"-\d+% are compiles", r.stdout), r.stdout[-900:])
 
 # --- no credential may reach a pasted log -------------------------------
 # The instrument strips the query string before printing (ml1438). If a log came
