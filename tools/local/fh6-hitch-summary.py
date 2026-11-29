@@ -52,6 +52,15 @@ WINDOW = re.compile(
 ML1108 = re.compile(
     r"ml1108 ([\d.]+)s: presents=(\d+) \(([\d.]+) fps\) cbs=(\d+) "
     r"gpu_busy=(\d+)ms \(([\d.]+)% of wall")
+# A fixed report interval stays small; the pre-ml1430 regression climbs without
+# bound, so anything past this is not one interval.
+WINDOW_SANE_MAX = 60.0
+# The JIT compile counter: derived from cumulative slot hits, so it only moves when
+# new code is generated or a stub is rewritten. This is the churn the pool-slot
+# mechanism exists to avoid.
+POOL_SLOT = re.compile(r"\[pool-slot\].*?real_compiles=(\d+)")
+# The per-window draw count, from the replay split.
+REPLAY_DRAW = re.compile(r"replay split per frame:.*?draw [\d.]+ ms \((\d+)\)")
 ML1109 = re.compile(r"ml1109 sync per frame: ExecuteCommandLists ([\d.]+), Signal ([\d.]+)")
 
 # The D3D12 layer's per-frame CPU cost, from the four lines that partition it.
@@ -69,6 +78,44 @@ ASYNC = re.compile(
     r".*?list Reset waits ([\d.]+) ms \(([\d.]+)\)")
 
 
+def _standardise(v):
+    n = len(v)
+    m = sum(v) / n
+    sd = (sum((x - m) ** 2 for x in v) / n) ** 0.5 or 1.0
+    return [(x - m) / sd for x in v]
+
+
+def _pearson(a, b):
+    n = min(len(a), len(b))
+    return sum(x * y for x, y in zip(a[:n], b[:n])) / n
+
+
+def _churn_stats(ws):
+    """Correlation of frame rate with draw count and with compiles.
+
+    The raw correlation with compiles is not enough: heavy scenes both draw more and
+    generate more code, so the two move together. The partial correlation holds the
+    draw count fixed, which is the only way to ask whether compiling costs frame time
+    on its own.
+
+    The sign is the load-bearing part. If compiles merely tracked execution volume,
+    a higher frame rate would mean more frames run and therefore *more* compiles --
+    a positive correlation. It is strongly negative, so compile work is not a
+    by-product of frame count; it is competing with it.
+    """
+    fps = [w[0] for w in ws]
+    draws = [w[1] for w in ws]
+    comp = [w[2] for w in ws]
+    zy, z1, z2 = _standardise(fps), _standardise(draws), _standardise(comp)
+    r_fd = _pearson(zy, z1)
+    r_fc = _pearson(zy, z2)
+    r_dc = _pearson(z1, z2)
+    den = ((1 - r_dc ** 2) ** 0.5) * ((1 - r_dc ** 2) ** 0.5)
+    partial = (r_fc - r_dc * r_fd) / den if den > 1e-9 else 0.0
+    return {"n": len(ws), "r_fps_draws": r_fd, "r_fps_compiles": r_fc,
+            "r_draws_compiles": r_dc, "partial": partial}
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("log")
@@ -78,6 +125,10 @@ def main():
 
     hitches, windows, rate, m109 = [], [], [], []
     slow_cbs = []
+    # Running values of the two counters that need pairing with an fps window:
+    # the cumulative JIT compile count and the window's draw count.
+    last_compiles = None
+    last_draws = None
     layer = {"enc": [], "rep": [], "rst": [], "wrk": [], "draws": [], "waits": [], "jobs": []}
     with open(a.log, "r", errors="replace") as f:
         for line in f:
@@ -126,24 +177,38 @@ def main():
                                  "presents": int(m.group(2)),
                                  "fps": float(m.group(3)),
                                  "cbs": int(m.group(4)),
-                                 "gpu_pct": float(m.group(6))})
+                                 "gpu_pct": float(m.group(6)),
+                                 "compiles": last_compiles,
+                                 "draws": last_draws})
             elif "ml1109 sync per frame" in line:
                 m = ML1109.search(line)
                 if m:
                     m109.append((float(m.group(1)), float(m.group(2))))
-            elif "encode split per frame" in line:
-                m = ENCODE.search(line)
+            elif "[pool-slot]" in line:
+                m = POOL_SLOT.search(line)
                 if m:
-                    layer["enc"].append(float(m.group(1)) + float(m.group(2)))
+                    last_compiles = int(m.group(1))
             elif "replay split per frame" in line:
+                # One pass, two consumers. The churn test only needs the draw count,
+                # but the layer-cost section and the band table need the per-item
+                # times too -- an earlier version split this into two branches, the
+                # second of which was unreachable, and the layer totals silently
+                # went missing.
                 body = line.split("replay split per frame:", 1)[1]
+                m = REPLAY_DRAW.search("replay split per frame:" + body)
+                if m:
+                    last_draws = int(m.group(1))
                 items = {k.strip(): float(v) for k, v in REPLAY_ITEM.findall(body)}
                 if items:
                     layer["rep"].append(sum(items.values()))
                     layer["replay_items"] = items
-                m = re.search(r"draw ([\d.]+) ms \((\d+)\)", body)
+                d = re.search(r"draw ([\d.]+) ms \((\d+)\)", body)
+                if d:
+                    layer["draws"].append(int(d.group(2)))
+            elif "encode split per frame" in line:
+                m = ENCODE.search(line)
                 if m:
-                    layer["draws"].append(int(m.group(2)))
+                    layer["enc"].append(float(m.group(1)) + float(m.group(2)))
             elif "ml1120 async per frame" in line:
                 m = ASYNC.search(line)
                 if m:
@@ -151,6 +216,39 @@ def main():
                     layer["jobs"].append(float(m.group(2)))
                     layer["rst"].append(float(m.group(3)))
                     layer["waits"].append(float(m.group(4)))
+
+    # Doc 9.60: is the report window itself valid? Two shapes exist in the logs.
+    # When the window clock resets each report, the printed number stays small
+    # (5-7 s) and is one real interval. Pre-ml1430, g_perf_win_t0 never reset, so
+    # the printed number climbs with session length and `fps = presents / wall`
+    # shrinks as the run goes on -- every later window then reads falsely slow.
+    # Those logs cannot be used for any fps statistic, so say so and stop.
+    win_max = max((r["window_s"] for r in rate), default=0.0)
+    window_ok = bool(rate) and win_max <= WINDOW_SANE_MAX
+    if rate and not window_ok:
+        # A warning goes to stderr so --json stays parseable: a consumer that
+        # cannot parse this log's output would fail exactly on the logs whose
+        # numbers must not be trusted, which is the worst possible time.
+        print(f"\n!! the report window is not a fixed interval: the largest label is "
+              f"{win_max:.1f}s (limit {WINDOW_SANE_MAX:.0f}s), so this build predates the "
+              f"window-clock fix (ml1430)", file=sys.stderr)
+        print(f"   and 'fps' here is presents / an ever-growing wall. Every fps figure "
+              f"below is UNRELIABLE; only per-frame counts are usable.", file=sys.stderr)
+
+    # Doc 9.60: does JIT code churn drive the frame time, independently of scene
+    # load? Compiling is the work the pool-slot mechanism exists to avoid, so this
+    # is the test that decides whether fixing pool reuse can move the frame rate.
+    churn = None
+    rows = [r for r in rate if r.get("compiles") is not None]
+    if window_ok and len(rows) >= 12:
+        ws = []
+        for i in range(1, len(rows)):
+            dc = rows[i]["compiles"] - rows[i - 1]["compiles"]
+            if dc >= 0:
+                ws.append((rows[i]["fps"], rows[i]["draws"], dc))
+        ws = [w for w in ws if w[1] is not None]
+        if len(ws) >= 12:
+            churn = _churn_stats(ws)
 
     multi = [w for w in windows if w["frames"] > 1]
     nonzero109 = [x for x in m109 if x[0] > 0.0]
@@ -234,6 +332,9 @@ def main():
         "windows_real": len(multi),
         "hitches": hitches,
         "fps_windows": rate,
+        "window_clock_ok": window_ok,
+        "window_clock_max_s": win_max if rate else None,
+        "churn": churn,
     }
 
     if a.json:
@@ -340,6 +441,27 @@ def main():
         if w["verdict"] == "stalls" and w is not h:
             print(f"  -> stalls live in the light bands: {w['bin_lo']}-{w['bin_hi']} draws "
                   f"swings {w['spread']:.0f}x ({w['slow']} of {w['n']} under 45 fps)")
+
+    if churn:
+        print(f"\nJIT code churn vs frame rate ({churn['n']} windows, draws held fixed):")
+        print(f"  corr(fps, draws)                    {churn['r_fps_draws']:+.2f}")
+        print(f"  corr(fps, compiles)                 {churn['r_fps_compiles']:+.2f}")
+        print(f"  corr(draws, compiles)               {churn['r_draws_compiles']:+.2f}  (how confounded they are)")
+        print(f"  corr(fps, compiles | draws held)    {churn['partial']:+.2f}")
+        if churn["partial"] <= -0.4:
+            print("  -> compiling code is a strong independent predictor of a slow window.")
+            print("     A build that reuses stub code instead of regenerating it should move")
+            print("     the frame rate; the sign rules out compiles merely tracking frames.")
+        elif churn["partial"] <= -0.15:
+            print("  -> compiling matters somewhat, independently of the draw load.")
+        else:
+            print("  -> compiling does NOT independently predict a slow window: the churn")
+            print("     is a bystander, and fixing pool reuse will not move the frame rate.")
+    elif rate and window_ok:
+        print("\nno [pool-slot] counter next to the fps windows, so the churn test "
+              "cannot be run (needs both in one log)")
+    elif rate:
+        print("\nchurn test skipped: the report window is unreliable (see above)")
 
     if not hitches:
         print("\nno ml1140 hitch lines (nothing crossed the 40ms threshold, "

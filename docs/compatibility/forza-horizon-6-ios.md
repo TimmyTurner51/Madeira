@@ -5027,3 +5027,64 @@ a much better hypothesis — and still unverified, so still not shipped.
 raw count, and refuses to print it below two full arena sets where the division would
 be trivially wrong. 33 checks; two more mutants die (raw `rips` used as the estimate,
 estimate printed at one generation).
+
+### 9.60 JIT churn predicts a slow frame independently of draw load (2026-11-29, offline, four logs)
+
+§9.57–§9.59 established that the pool never reuses a stub, so the title regenerates
+code without bound. That makes the mechanism real but says nothing about whether it
+*costs frames*. This asks the cost question directly, and it is the test that decides
+whether fixing pool reuse can move the frame rate at all.
+
+**The confound, and how it is removed.** Heavy scenes both submit more draws and
+generate more code, so the raw correlation of frame rate with compile count mixes two
+causes. The partial correlation holds the draw count fixed over the same windows:
+
+| log | windows | corr(fps, draws) | corr(fps, compiles) | corr(draws, compiles) | **partial** |
+| --- | --- | --- | --- | --- | --- |
+| `l1off` (L1=0) | 72 | −0.52 | −0.37 | −0.21 | **−0.50** |
+| `run8-end` | 91 | −0.27 | −0.84 | +0.45 | **−0.89** |
+| `run11-end` | 63 | −0.32 | −0.83 | +0.48 | **−0.87** |
+| `lw` | 87 | −0.03 | −0.80 | +0.26 | **−0.85** |
+
+In three of the four logs the draw count moves the frame rate *less* than compiling
+does. `corr(draws, compiles)` is positive exactly where the confound is real, which is
+why the raw number is not usable on its own.
+
+**The sign is the load-bearing part.** If compiling merely tracked execution volume,
+a higher frame rate would mean more frames run and therefore *more* compiles — a
+positive correlation. It is strongly negative, so compile work is not a by-product of
+frame count; it is competing with it. That rules out the mechanical reverse-causality
+explanation, which no amount of scene matching would otherwise settle.
+
+**What this does and does not prove.** It is a correlation over session windows, not
+an intervention, and `draws` is not the only conceivable common cause. It does not
+prove that preserving `PoolSlots` across `ClearCache` (§9.58's candidate fix) recovers
+the frames — only that the churn is a first-order candidate and that the size of the
+prize justifies the A/B. It also agrees with the direct measurement: over the 704
+hitch frames of the world-reaching run, guest code is 88.2 % and the D3D12 layer is
+0.42 % (§9.50).
+
+**The instrument trap this had to survive.** The first pass over every log on disk gave
+a clean negative correlation in eight of eight logs, including three whose largest
+`ml1108` window label is 1838 s, 288 s and 259 s. Those are pre-`ml1430` builds where
+`g_perf_win_t0` never reset, so `fps = presents / wall` shrinks as the run goes on and
+every late window reads falsely slow — the correlation there is an artifact of the
+broken clock, not a measurement. A valid report interval stays small and *cycles*
+(5.0–7.0 s, because the clock resets each report). `fh6-hitch-summary.py` now refuses
+any log whose window label exceeds 60 s, says the fps figures are unreliable, and
+skips the churn test rather than averaging a number it cannot trust. The warning goes
+to stderr so `--json` stays parseable on exactly those logs.
+
+`tests/host/check-churn-vs-fps.py` pins all of it — 12 checks, and the mutants that
+must die: flipping the partial's sign, dropping the draw control (reporting the raw
+correlation), disabling the window gate, always claiming a strong predictor, and
+sending the warning back to stdout. The draw-control mutant only dies against a
+fixture where draws are a genuine common cause — raw −0.99, partial +0.00 — which is
+why that fixture is built that way rather than with flat draws, where the two
+statistics agree and the mutant survives.
+
+**Also verified while here:** the `ml1108` fps series and the replay-split draw series
+are exactly 1:1 in all four logs (73/73, 92/92, 64/64, 88/88), and the lag-0
+correlation is among the strongest at lags −3…+3, so §9.53's positional pairing was
+sound. The apparent lag peak at +2/+3 is the draw series being autocorrelated across
+windows, not a misalignment.
