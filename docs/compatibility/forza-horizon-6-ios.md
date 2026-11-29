@@ -4323,3 +4323,67 @@ any gameplay result — that single line is the check §9.44 said was missing.
 
 Given §9.45 (the pool is at 99.6% with 3 MiB spare), skipping the 180 MiB main-exe
 copy and the DLL copies is the highest-value single change available.
+
+### 9.47 CORRECTION to §9.38: the D3D12 layer is ~16-22 ms/frame, not 4.2 ms — and the frame is CPU-bound with the GPU idle 75%
+
+§9.38 concluded the D3D12 worker was ~4.2 ms/frame and therefore exonerated. That
+figure measured only the caller's Metal encode calls and encoder open+end. It
+omitted the replay path and the submission worker entirely. The full census, taken
+from the run that actually reached the world (`l1off`, 77 report windows):
+
+```
+[perf] ml1108 5.1s: presents=53 (10.3 fps) cbs=326 gpu_busy=1309ms (25% of wall)
+                    cpu_blocked_in_retire=2ms (0%) per-frame: gpu 24.7ms wait 0.0ms
+[perf] ml1119 caller thread per frame: ExecuteCommandLists 0.39 ms, Present 0.01 ms (frame 97.0 ms)
+[perf] encode split per frame: Metal encode calls 3.07 ms (243 calls, 12.6 us each),
+                    encoder open+end 2.99 ms (235 encoders)
+[perf] replay split per frame: lock wait 0.01 prebuild 0.00 batch open 0.09 draw 4.99 ms (2464)
+                    indirect 0.08 dispatch 0.89 copy 0.58
+[perf] ml1120 async per frame: worker busy 12.29 ms (15.3 jobs), list Reset waits 9.47 ms (3.5)
+[perf] ml1140 frames 53: p50 43.7ms p99 2377.5ms | >20ms 53 >33ms 38 >50ms 19
+```
+
+**Corrected per-frame CPU cost of the D3D12 layer:**
+
+| component | ms/frame | was it in §9.38? |
+| --- | --- | --- |
+| Metal encode calls (243 @ 12.6 us) | 3.07 | yes |
+| encoder open+end (235 encoders) | 2.99 | yes |
+| replay: draw (2464 draws) | 4.99 | **no** |
+| replay: dispatch/copy/indirect/batch | 1.64 | **no** |
+| **list Reset waits (blocking)** | **9.47** | **no** |
+| total | **~22** | §9.38 said 4.2 |
+
+`wait 0.0ms` and `cpu_blocked_in_retire=2ms (0%)` mean the game never blocks on the
+GPU, and `gpu_busy` is **25% of wall** — the GPU is idle three quarters of the
+time. So this is a straight CPU-bound frame, and D3D12 is a substantial part of it
+rather than 4% of it.
+
+**The single most suspicious item is `list Reset waits` at 7-11 ms every frame**,
+stable across the whole run (9.58, 8.82, 8.10, 9.20, 10.86, 10.72, 9.63, 8.92,
+9.42, 7.10 — no trend, so it is structural, not a warm-up or a leak). The cause is
+in the list struct:
+
+```
+volatile LONG inflight;   /* ml1120: submission-worker jobs still holding this list; Reset waits for 0 */
+```
+
+The caller resets a command list, and the reset blocks until the submission worker
+has finished replaying that list's previous contents. Note the worker is **not**
+saturated: 15.3 jobs at 0.8 ms is 12.29 ms of a 43-55 ms frame, so it has idle
+capacity. The stall is therefore a **buffering-depth** problem — the caller is
+forced to reuse a list that is still in flight — not a throughput problem. That
+matters, because it means the fix is more list backing / deeper buffering rather
+than making the worker faster, and `async-present-ahead` (default 1, capped 3) is
+*not* the lever: the constraint is per-list `inflight`, not the present count.
+
+**Secondary, and large for a short-term win:** 2464 draws and 235 Metal encoders
+per frame is pathological. Batching is already working (3223 chains sent in 236
+calls = 13.7 per call, only 7 lost to `arena full`), so the cost is the sheer
+encoders-per-frame — 235 open/end pairs at 12.6 us is 3 ms by itself. Reducing
+encoder count and draw count attacks ~8 ms of the 22 without touching the worker.
+
+**Caveat that matters for every future measurement:** these numbers come from a
+session that reached the world, so they are the reliable ones. §9.38's 4.2 ms was
+measured on a 102 ms mean frame that included load hitches, which is how it
+concluded 4.1%.
