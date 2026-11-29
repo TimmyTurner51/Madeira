@@ -3991,3 +3991,80 @@ Consequences worth keeping in mind:
   the four override links does not resolve. It has not been shown to produce a
   mixed DLL set — the FEX override demonstrably takes effect, since swapping the
   package changes FEX behaviour — but which link fails is not yet known.
+
+### 9.41 The startup stall reproduces on the UNMODIFIED known-good stack — and it is the image window (2026-11-29)
+
+After ~15 launches in an hour, FH6 stopped reaching `Start Game` at all. The
+important part is what was ruled out, because every one of these was a
+plausible cause:
+
+| ruled out | evidence |
+| --- | --- |
+| the new FEX L1-shape instrument | the **unmodified** `ml1341` stack fails identically |
+| `FEX_DYNAMICL1CACHE` | it is `0`, the verified-working value |
+| heat / battery | 26 %, charging, skin 40 °C, `thermal-limited=0s` |
+| a mixed DLL set | all four overrides resolve correctly (below) |
+| stale wineserver sockets | a fresh `server-*` socket is created each boot |
+| the `environment` seed | the config is byte-identical to a run that reached the world (`diff` of the `madeira.cfg:` env dump shows no difference) |
+
+**All four enabled packages do link correctly**, resolved on device:
+
+| target | resolves to |
+| --- | --- |
+| `system32/xtajit64.dll` | `Components/ml1341-smccrc-fex-fex/.../libarm64ecfex.dll` |
+| `sysx64/d3d12.dll`, `sysx64/d3d12core.dll` | `Components/Madeira-D3D12-v6-pe-wine/...` |
+| `ntdll.dll` / `winemetal.dll` | the app bundle's own farms (the builtin package is staged via `WINEDLLPATH`, not linked) |
+
+So `4 links, 1 failed` does **not** leave a mixed FEX/D3D12 set — the count is
+cosmetic as far as the runtime is concerned. (`env.MADEIRA_X64_IMAGE_NOCOPY`,
+`MADEIRA_CS_X64`, `MADEIRA_TLS_X64`, `MADEIRA_MEM_X64`, `MADEIRA_SRW_X64` are all
+set, and the pool does allocate: `Allocating 896MB JIT pool via debugger`,
+`jit-debugger attached=1`.)
+
+**What the failure actually looks like.** FH6 spawns
+(`[phase] spawn:...\forzahorizon6.exe t+9.217s`) and then never presents:
+
+```
+[arena-content] t=329.5s arena=0x14c400000: ... | image.text@0x1000: unreadable
+[promote] link ran 601 ticks in 10.0 s = 60.0 Hz ... | game presents +0 (STALLED 300.1 s)
+[xp-api] x64->EC 0/s ... | cpu=43 (thr 42)
+```
+
+`image.text@0x1000: unreadable`, `x64->EC 0/s`, 42 threads, ~half a core, zero
+presents for 300 s. The present link is healthy; the guest never executes.
+
+**The instruction-level evidence points at the fixed-base exe window.** With
+retire on, the fault lands inside the window that `NtUnmapViewOfSection` just
+released:
+
+```
+[jit-image-retire] unmapped=0x140000000 size=0xb3fd000 translations=1
+[vm-fault-wait] #8 a read fault at 0x142555060 of tid=016c teb=0x7090280000 waits for virtual_mutex
+ml988: NtUnmapViewOfSection(0x140000000) = 0
+[fault_rip] cnt=1 rip=0x142555060 pc=0x135e9db30 kr=1(INVALID_ADDRESS) entryprot=3 nowprot=3
+ml988: gen 1's image retired; 0x140000000+0xb400000 HELD PROT_NONE (no-overwrite) -- HELD_NOT_READY
+[mach_exc] UNHANDLED #1 pc=0x135e9db30 addr=0x142555060 x18=0x0 type=1
+[mach_exc]   [pool-ledger] addr=0x142555060 : OUTSIDE pool (rw=0x701ca50000 rx=0x150000000 size=0x30000000)
+[rsp-trunc] x28=0x7c7ec02180 guest_rip=0x142555060 rsp=0x70934cd330
+[rsp-trunc]   x86 @rip UNREADABLE
+```
+
+The faulting address equals the guest RIP, and `x86 @rip UNREADABLE`: a thread
+tried to translate guest code at `0x142555060` after that page had become
+`PROT_NONE`, waited on `virtual_mutex`, and the handler declined to adopt it
+(`x18=0`, address outside the pool ledger). `ios_exe_win_mark_ready`'s own
+comment concedes this barrier "is NOT a proof that every native thread of that
+process has stopped", so a sibling executing in the old window is expected to
+race it.
+
+`MADEIRA_NO_IMAGE_RETIRE=1` removes that path but does **not** fix the boot: it
+trades it for a different unhandled AV
+(`pc=0x19704830c addr=0xf000348018b4810`, an x86 access to a nonsense pointer)
+and still never presents. So the image-retire race is *a* defect on this path,
+not the whole of it.
+
+**JIT is the other half of the blocker, and it is separate.** On a retry where
+attempt 1 misses the library, attempt 2 reaches the UI and then
+`Madeira reports JIT is unavailable` — the behaviour the operator described as
+"when Madeira opens and after a while of sitting there, it loses JIT". Restarting
+both apps on retry (see the harness fix) is necessary but not sufficient.
