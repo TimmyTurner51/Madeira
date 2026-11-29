@@ -4127,3 +4127,54 @@ So there are two defects, in priority order:
    catastrophic for a shipping title; a missing task dialog should degrade to a
    failure return, not take the process down. Fixing this alone stops the abort
    but does **not** restore gamepad input, so it is defence, not the cure.
+
+### 9.43 The pool is being spent on JIT copies of pure-x64 images — `MADEIRA_X64_IMAGE_NOCOPY` is the lever, and it is off
+
+`build/ntdll-unix/virtual_ios.c:19146` documents the mechanism:
+
+> Every image an x64 pseudo-process loads is copied into the JIT pool, pure x64
+> ones included: GTA V Enhanced build 422 (2026-10-07 07:59) carried 454 MiB of
+> such copies in the 889 MiB span (libcef.dll 239.7, the game exe …)
+
+`MADEIRA_X64_IMAGE_NOCOPY=1` gives a **pure-x64 image no pool copy at all** — its
+code stays host data and the emulator runs it at the PE VA. It defaults **off**,
+and FH6's `madeira.cfg` carries `env.MADEIRA_X64_IMAGE_NOCOPY=0`.
+
+FH6 is x64 (`[Wine child] 64-bit image ... machine=0x8664`), so a 184 MB exe plus
+every DLL it loads is being copied into the pool. That is the 736 MB, and it is
+what starves the later loads. Nothing in this campaign records ever deciding `=0`
+was needed for FH6 — the only two mentions of the key in the doc are this section
+and §9.42 — so it looks like an inherited default, not a finding.
+
+**What the exhaustion costs, in the order it appears** (all with
+`freelist=0`, `tail_resv=0x2000000`, `bump` climbing to `0x2dfd8000`):
+
+| image | want | consequence |
+| --- | --- | --- |
+| `amd_fidelityfx_upscaler_dx12.dll` | 0x1558000 (21.8 MB) | **FH6 loses its FSR upscaler.** A direct performance/quality loss, independent of the boot failure. |
+| `mfreadwrite.dll` | 0xa4000 | media stack missing |
+| `windows.gaming.input.dll` | 0xa4000 | **no gamepad API** → the COMCTL32.345 abort of §9.42 |
+
+There is a tail-reuse path that recovers *later*
+(`[jit-pool] tail REUSE rx=0x13e9b8000 size=0x400000 ... [pool-low] region C`), so
+the ceiling is not absolute — it is reached and then partly worked around, which
+is exactly the kind of intermittent behaviour that makes a boot sometimes reach
+the menu and sometimes not.
+
+**Next experiment (needs the device powered):** set
+`env.MADEIRA_X64_IMAGE_NOCOPY = 1` in `madeira.cfg` — *not* in a package, since
+package `environment` blocks are inert (§9.40) — and change nothing else. Success
+criteria, in order:
+
+1. no `[jit-pool] EXHAUSTED` lines at all;
+2. `windows.gaming.input.dll` and `amd_fidelityfx_upscaler_dx12.dll` both load;
+3. the game passes `Start Game` and reaches the world.
+
+If it boots but misbehaves (self-modifying code faults), the fallback is to keep
+NOCOPY off and raise the pool instead; if it fails to start at all, NOCOPY is
+incompatible with FH6 and that becomes the recorded finding. Either outcome is
+decisive, which is why this is worth the next run.
+
+Note the per-image accounting could not be computed from the captured logs: the
+copy line is `ERR(...)`-level and `WINEDEBUG=-all` filters it. If the next run
+needs the breakdown, log at a level that survives, or read `used 0x…/0x…` from it.
