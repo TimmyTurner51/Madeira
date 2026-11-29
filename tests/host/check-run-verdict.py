@@ -58,6 +58,13 @@ def section(out, needle):
     return None
 
 
+
+def pool_slot(hits, reuse, new, rips, c1, real_compiles=900, avg=297, fb=0):
+    return (f"[pool-slot] hits={hits} templates=1421 slot_reuse={reuse} slot_new={new} "
+            f"slot_fb={fb} arenas=64 rips={rips} c1={c1} avg_sz={avg} "
+            f"miss(cap/off)=0/0 rej(shape/reloc/crc)=400/0/0 smc(q/b/fb)=11/11/0 "
+            f"real_compiles={real_compiles}")
+
 POOL = ["JIT pool: RX=0x150000000, RW=0x7021658000, size=768MB"]
 NOCOPY1 = ["[madeira-env] ml1062 MADEIRA_X64_IMAGE_NOCOPY=1"]
 NOCOPY0 = ["[madeira-env] ml1062 MADEIRA_X64_IMAGE_NOCOPY=0"]
@@ -161,6 +168,43 @@ check("stripping does not lose the request", "200x1" in r.stdout, r.stdout[-500:
 r = run(without_instrument)
 check("an UNKNOWN makes the exit code non-zero", r.returncode != 0, str(r.returncode))
 
+# --- the JIT code pool: the largest measured cost, and its own three ways ----
+r = run(POOL + NOCOPY1)
+check("no pool-slot counters -> UNKNOWN, never PASS",
+      section(r.stdout, "JIT code pool") == "UNKNOWN", r.stdout[-500:])
+
+# The measured world run: 7.8M hits over 7.0M distinct RIPs, 0 reuse.
+stuck = POOL + NOCOPY1 + [
+    "[pool-low] region C 0x12e9a8000+278MB (free runs below the window: 0x12c9a8000+310MB)",
+    pool_slot(7798784, 0, 7778917, 6959745, 819172, 1354088, fb=19867),
+]
+r = run(stuck)
+check("reuse that cannot engage at this stub population is a FAIL",
+      section(r.stdout, "JIT code pool") == "FAIL", r.stdout[-700:])
+check("that FAIL blames the workload, not the lookup",
+      "the set never fills" in r.stdout, r.stdout[-700:])
+check("and it reports the bytes requested against the region",
+      "2209 MB" in r.stdout and "278 MB region" in r.stdout, r.stdout[-700:])
+
+# Reuse working: the same hit count, most of it reusing existing slots.
+working = POOL + NOCOPY1 + [pool_slot(7798784, 7000000, 798784, 500000, 400000, 900)]
+r = run(working)
+check("a working pool-slot mechanism is a PASS", section(r.stdout, "JIT code pool") == "PASS",
+      r.stdout[-700:])
+
+# Set fills but still not reused -> a lookup bug, and the message must say so.
+bug = POOL + NOCOPY1 + [pool_slot(7798784, 100, 7790000, 2000000, 3000000, 5000)]
+r = run(bug)
+check("filled sets that still do not reuse name the lookup, not the workload",
+      section(r.stdout, "JIT code pool") == "FAIL" and "slot lookup" in r.stdout,
+      r.stdout[-700:])
+
+# The counters print every 65536 hits, so a tiny total is not evidence.
+tiny = POOL + NOCOPY1 + [pool_slot(1000, 0, 1000, 1000, 0)]
+r = run(tiny)
+check("too few hits to judge is UNKNOWN, not FAIL",
+      section(r.stdout, "JIT code pool") == "UNKNOWN", r.stdout[-500:])
+
 allgood = (POOL + NOCOPY1 + [
     '[http] #1 POST https://xsts.auth.xboxlive.com/xsts/authorize -> L"200 OK"',
     "[perf] ml1437 reset latency per frame: 2.0 waits, submission age 1.50 ms max 3.00 ms, "
@@ -171,16 +215,19 @@ allgood = (POOL + NOCOPY1 + [
     "| worst frame: gpu 5.0ms cpu-wait 0.1ms | 152 draws/frame (max 411) at 59.6 fps",
     "[perf] ml1140 hitch 07:13:30.781: frame 41.0ms (gpu done this frame 5.0ms, cpu-wait 0.1ms) "
     "| cpu pso 0.0 tex 0.1 heap 0.0 ecl 0.0 ms | gpu in 40 cbs, longest 12.0ms",
+    # a fully instrumented run includes the pool counters, and a healthy one
+    # shows the slot mechanism actually reusing code
+    pool_slot(900000, 800000, 100000, 400000, 60000, 900),
 ])
 r = run(allgood)
 check("a fully instrumented healthy run exits 0", r.returncode == 0, r.stdout[-700:])
-check("and reports every question answered", "all 6 questions answered" in r.stdout, r.stdout[-300:])
+check("and reports every question answered", "all 7 questions answered" in r.stdout, r.stdout[-300:])
 
 # --- json ---------------------------------------------------------------
 r = run(allgood, "--json")
 try:
     out = json.loads(r.stdout)
-    ok = len(out["verdicts"]) == 6 and all("state" in v for v in out["verdicts"])
+    ok = len(out["verdicts"]) == 7 and all("state" in v for v in out["verdicts"])
 except Exception:
     ok = False
 check("--json carries every verdict", ok, r.stdout[:200])

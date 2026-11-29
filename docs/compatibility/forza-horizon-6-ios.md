@@ -4852,3 +4852,67 @@ documentation keeps recording:
 
 It also strips query strings on the way in, so a log from a build without that
 stripping cannot leak a credential into a pasted report.
+
+### 9.57 The pool-slot reuse never engages: 7.8M stub hits, 0 reused, ~2.2 GB of JIT code (2026-11-29, offline from `l1off`)
+
+The `[pool-slot]` line has been in every log for several sessions and no
+conclusion in this document had ever read it. It is the largest measured cost in
+the run — §9.53 exonerated the D3D12 layer, leaving 88.2% of frame time in guest
+code, and this is what that guest code was doing:
+
+```
+[pool-slot] hits=7798784 templates=1421 slot_reuse=0 slot_new=7778917 slot_fb=19867
+            arenas=601 rips=6959745 c1=819172 avg_sz=297 miss(cap/off)=0/0
+            rej(shape/reloc/crc)=40325/0/0 smc(q/b/fb)=11/11/0 real_compiles=1354088
+```
+
+Reading it against the same run's `[pool-low] region C …+278MB`:
+
+| Field | Meaning | Value |
+|---|---|---|
+| `hits` | pool-stub hits | 7,798,784 |
+| `slot_reuse` | hits that **overwrote an existing slot** | **0** |
+| `slot_new` | hits that took **fresh** code memory | 7,778,917 |
+| `rips` | distinct stub addresses | 6,959,745 |
+| `c1` | hits that were a stub's **second** use | 819,172 (10.5%) |
+| `real_compiles` | actual JIT compiles | 1,354,088 |
+| `avg_sz` × `slot_new` | JIT code requested | **~2.2 GB** |
+
+So the reuse mechanism never fired: every one of 7.78M pool hits allocated new
+code, asking for ~2.2 GB against a 278 MB region, and 1.35M real compiles were
+executed in a single run.
+
+**Why it cannot fire, in one line.** Reuse is gated on the per-RIP slot set being
+full (`Set.Count == PoolSlotsPerEntry`, 2 on iOS), so it can only help on a
+stub's **third** use. This workload gives each stub ~1.12 uses: 6.96M first uses,
+0.82M second uses, and therefore only ~18k third-or-later uses in the whole run.
+There is almost nothing for a 2-3-slot design to reuse.
+
+**This is not the bug upstream fixed.** `fh6-wine-fex` §0005 was written against
+"a pool of about half a million small stubs ... rewritten about 2 million times a
+minute" — ~4 rewrites per stub, which is exactly the shape a slot set needs. Ours
+is 6.96M stubs at ~1.1 uses each, so the same fix is correct in principle and
+addresses a workload we do not have. The tree's own comment even sizes the arena
+budget at "~1.6M RIPs (~800 MB of slots)", which the measurement exceeds by 4.4x.
+
+**What follows from it.** The 256 MB arena budget cannot hold a 2.2 GB stub set,
+so slots spill into the 128 MB code buffers, and the code buffer is what region C
+reports at 276/278 MB with 0 free. `real_compiles = 1.35M` is then both the
+symptom and the cost that §9.53 measured as guest code.
+
+**Not yet measured, and needed before any fix is proposed:**
+
+1. whether `slot_new` keeps rising through a session or plateaus (a plateau means
+   the churn is bounded and something else holds the frame), and
+2. why the stub set is 6.96M here against ~0.5M upstream — 14x more *distinct*
+   addresses for the same game suggests our execution path materialises a
+   trampoline per thunk where theirs reuses one.
+
+Both are now first-class answers: `fh6-run-verdict.py` reports this as its own
+verdict (7 of 7), distinguishing **"the mechanism is working"** (≥20% reuse),
+**"cannot engage at this stub population"** (low reuse *and* few repeat hits — a
+workload fact), and **"the set fills and is still not reused"** (a lookup bug).
+`[pool-slot]` prints only every 65,536 hits, so a small total is reported UNKNOWN
+rather than judged. 27 checks in `tests/host/check-run-verdict.py`; five mutants
+die, including the two that survived the first attempt because those checks had
+silently failed to insert.

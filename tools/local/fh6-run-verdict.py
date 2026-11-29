@@ -48,6 +48,15 @@ HTTP = re.compile(r"\[http\] #(\d+) (\S+) https://([^/\s]+)([^\s]*) ->\s*(?:L\")
 # instrument is in the build, which is what separates "no buffer was slow" from
 # "nothing was measuring" -- the two states that look identical otherwise.
 GPU_SPLIT = re.compile(r"\| gpu in (\d+) cbs, longest ([\d.]+)ms")
+# The FEX pool-slot mechanism (upstream 0005). Every field matters: slot_reuse
+# is the whole point of the patch, and slot_new is what it failed to prevent.
+POOL_SLOT = re.compile(
+    r"\[pool-slot\] hits=(\d+) templates=(\d+) slot_reuse=(\d+) slot_new=(\d+) "
+    r"slot_fb=(\d+) arenas=(\d+) rips=(\d+) c1=(\d+) avg_sz=(\d+) "
+    r"miss\(cap/off\)=(\d+)/(\d+) rej\(shape/reloc/crc\)=(\d+)/(\d+)/(\d+) "
+    r"smc\(q/b/fb\)=(\d+)/(\d+)/(\d+) real_compiles=(\d+)")
+# The JIT code region the slots and the 128 MB code buffers are carved from.
+REGION_C = re.compile(r"\[pool-low\] region C 0x[0-9a-f]+\+(\d+)MB")
 ML1108 = re.compile(r"ml1108 ([\d.]+)s: presents=(\d+) \(([\d.]+) fps\)")
 ML1140 = re.compile(r"ml1140 frames (\d+): p50 ([\d.]+)ms p99 ([\d.]+)ms worst ([\d.]+)ms"
                     r"(?:.*?\| ([\d.]+) draws/frame \(max (\d+)\)(?: at ([\d.]+) fps)?)?")
@@ -90,6 +99,8 @@ class Verdict:
 def analyse(text):
     env, exhausted, img_top, reset, slow, http, rate, windows = {}, [], [], [], [], [], [], []
     splits = []
+    pool_slot = []
+    region_mb = None
     pool_mb = None
     for line in text.splitlines():
         if "[madeira-env]" in line:
@@ -129,6 +140,20 @@ def analyse(text):
                 path = m.group(4).split("?", 1)[0]
                 http.append({"n": int(m.group(1)), "verb": m.group(2), "host": m.group(3),
                              "path": path, "status": int(m.group(5)) if m.group(5) else None})
+        elif "[pool-slot]" in line:
+            m = POOL_SLOT.search(line)
+            if m:
+                g = [int(x) for x in m.groups()]
+                pool_slot.append({
+                    "hits": g[0], "templates": g[1], "reuse": g[2], "new": g[3],
+                    "fb": g[4], "arenas": g[5], "rips": g[6], "c1": g[7],
+                    "avg_sz": g[8], "cap_miss": g[9], "off_miss": g[10],
+                    "rej_shape": g[11], "rej_reloc": g[12], "rej_crc": g[13],
+                    "real_compiles": g[17]})
+        elif "[pool-low] region C" in line:
+            m = REGION_C.search(line)
+            if m:
+                region_mb = int(m.group(1))
         elif "gpu in " in line and "longest" in line:
             m = GPU_SPLIT.search(line)
             if m:
@@ -147,7 +172,7 @@ def analyse(text):
                                 "fps": float(m.group(7)) if m.group(7) else None})
     return {"env": env, "pool_mb": pool_mb, "exhausted": exhausted, "img_top": img_top,
             "reset": reset, "slow": slow, "http": http, "rate": rate, "windows": windows,
-            "splits": splits}
+            "splits": splits, "pool_slot": pool_slot, "region_mb": region_mb}
 
 
 def judge(d):
@@ -278,7 +303,47 @@ def judge(d):
         withdraws = [w for w in d["windows"] if w["draws"]]
         if not withdraws and d["windows"]:
             v.note("windows carry no draw count (build lacks ml1440), so the "
-                          "load-vs-fps band table cannot be built from this log")
+                   "load-vs-fps band table cannot be built from this log")
+    out.append(v)
+    # 6. The JIT code pool. This is the largest measured cost in the run and the
+    #    one nobody was reading: 88% of frame time is guest code, and this says
+    #    whether that code is being *reused* or *reallocated*.
+    v = Verdict("JIT code pool: are pool stubs reused, or reallocated")
+    if not d["pool_slot"]:
+        v.set("UNKNOWN", "no '[pool-slot]' line: the pool-slot counters are absent, so "
+                         "nothing here can say whether stub code is being reused")
+    else:
+        s_ = max(d["pool_slot"], key=lambda x: x["hits"])   # cumulative; keep the last
+        hits, reuse, new = s_["hits"], s_["reuse"], s_["new"]
+        rips, c1 = s_["rips"], s_["c1"]
+        reuse_pct = 100.0 * reuse / hits if hits else 0.0
+        # Reuse needs the per-RIP slot set to be FULL, so it can only fire on a
+        # stub's (slots+1)th use. c1 counts the hits that were a stub's *second*
+        # use, so c1/hits bounds how much repeat traffic exists at all.
+        second_pct = 100.0 * c1 / hits if hits else 0.0
+        repeat = hits - rips
+        requested_mb = (new + s_["fb"]) * s_["avg_sz"] / 1048576.0
+        v.note(f"{hits} hits over {rips} distinct RIPs ({repeat} repeats, "
+               f"{second_pct:.1f}% second-use), {s_['real_compiles']} real compiles")
+        v.note(f"{new} new slots + {s_['fb']} fallbacks at ~{s_['avg_sz']} B = "
+               f"~{requested_mb:.0f} MB of JIT code requested"
+               + (f" against a {d['region_mb']} MB region" if d["region_mb"] else ""))
+        if hits < 65536:
+            v.set("UNKNOWN", f"only {hits} pool hits: the counters print every 65536, "
+                             "so this is too little traffic to judge", hits)
+        elif reuse_pct >= 20.0:
+            v.set("PASS", f"the mechanism is working: {reuse_pct:.0f}% of hits reused an "
+                          f"existing slot", hits)
+        elif repeat * 4 < hits:
+            # Reuse cannot engage even in principle: with a 2-3 slot set it needs a
+            # stub's 3rd/4th use, and almost every stub here is used once or twice.
+            v.set("FAIL", f"reuse {reuse_pct:.1f}% and only {second_pct:.1f}% of hits are a "
+                          f"2nd use: the set never fills, so the mechanism cannot engage "
+                          f"at this stub population", hits)
+        else:
+            v.set("FAIL", f"reuse {reuse_pct:.1f}% despite {second_pct:.1f}% second-use hits: "
+                          f"the set fills and is still not reused, which is a bug in the "
+                          f"slot lookup, not the workload", hits)
     out.append(v)
     return out
 
