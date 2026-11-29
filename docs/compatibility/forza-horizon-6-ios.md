@@ -5522,3 +5522,71 @@ Until then `ml1441` stays a diagnostic package and the working device config is
 unmade, and the numbers above cannot make it: arm B never reached the workload, so its
 148,215 compiles are a truncated prefix of arm A's 865,992, not a saving. The retention
 prize (§9.62's 20–45%) remains unmeasured rather than disproven.
+
+### 9.69 The retention fix becomes bounded: a budget, newest-first, and no new free path (2026-11-29, offline — patch verified to compile in both configurations, not yet run)
+
+§9.68 measured the failure and named the mechanism: `AdoptPooledStubsFrom` moved arena
+ownership into the new map, and an owned arena is never returned to region C, so
+retaining the whole live set starved the image loader until the game froze at 10
+presented frames. This is the fix, and the shape of it is the interesting part: it adds
+no free path, no eviction, and no new locking.
+
+**The observation that makes it simple.** `ChangeGuestToHostMapping` passes a map that
+was *just constructed*. So at adoption time `this` holds no arenas, and the adopted set
+is the entire starting set. If adoption is capped at `B` arenas, the map can never hold
+more than `B` retained arenas no matter how many rollovers happen — because each
+generation starts from the last one's capped set, not from its uncapped live set.
+
+**What changed.**
+
+1. `GetRetainArenaBudget()` — `FEX_POOL_RETAIN_ARENAS`, clamped to `MaxPoolArenas`,
+   default **16 arenas = 64 MB**. Deliberately far below the ~150 MB the unbounded
+   version retained.
+2. Adoption takes a **suffix**, `First = Candidates - Adopt`: newest arenas, because
+   those hold the stubs the guest ran most recently and are the ones a rollover would
+   otherwise charge a recompile for. A prefix would keep cold code and discard the hot
+   window.
+3. When the budget is spent, `Adopt == 0` and the function **returns 0**. Declining is
+   what bounds the set; adopting anyway is what 9.68 measured.
+4. The source gives up **only the adopted prefix**:
+   `Src.OwnedPoolArenas.erase(begin(), begin() + First)`. Everything not adopted stays
+   owned by the source and `~GuestToHostMap` frees it exactly as it did before the
+   patch. This is the whole trick — the space comes back through the path that already
+   existed.
+5. The carving cursor is resumed **only if it lands inside an adopted arena**
+   (`InPoolArena(reinterpret_cast<uintptr_t>(Src.PoolArenaCursor))`). With a suffix it
+   normally does; if it does not, resuming would carve into an arena the source is about
+   to free.
+6. Telemetry gained `arenas=` and `budget=`, because §9.68's first arm looked like a pass
+   while the game was starving: `adopted>0` alone cannot distinguish a working run from
+   a starved one.
+
+**Verification, and what it is worth.** 0002 applies cleanly on a fresh `f199ce479`
+clone after 0001. `LookupCache.cpp` and `Core.cpp` compile with `-fsyntax-only` and
+**zero errors in both configurations** (`FEX_IOS_HOST=1` and the non-iOS default), so
+upstream builds remain untouched — a control run of the same matrix without the
+injected defect does report errors, so the check is live rather than vacuous.
+
+`check-retention-patch.py` is now 27 checks over two modes. Three mutants were run and
+each dies on exactly the intended check:
+
+| mutant | check that fails |
+|---|---|
+| `begin() + First` → `begin() + 0` (adopt the whole set) | "the non-adopted arenas stay with the source" |
+| `Budget - OwnedPoolArenas.size()` → `Budget` | "adoption is capped by the remaining budget" |
+| `First = Candidates - Adopt` → `First = 0` | "the NEWEST arenas are adopted, not the oldest" |
+
+The first two are precisely §9.68, so the regression is now unwriteable without failing
+the suite. The applied-source mode was also broken before this turn — it concatenated
+whole files, so `BlockLinks`, `Stash` and `GetGlobalLivePoolArenas().fetch_` from
+code that predates the patch tripped three checks and the mode could never pass. It now
+slices only the regions 0002 introduces, and a `clear()` mutation is caught there too.
+
+**Not claimed.** No run has executed the bounded version. The prediction to falsify it
+is now sharper than before, and all of it is readable from one log: `[pool-retain]
+enabled=1 adopted=N arenas=A budget=B` with `A <= B` throughout, **no** `[jit-pool]
+EXHAUSTED` lines, `presents` climbing the way §9.67's control arm did, and `per-window
+real_compiles` below the same run at `FEX_POOL_RETAIN=0`. If `A` exceeds `B`, the bound
+is not being enforced. If the pool exhausts anyway, 64 MB is still too much for this
+image set and the budget must come down — the setting exists so that is a config change,
+not a rebuild.

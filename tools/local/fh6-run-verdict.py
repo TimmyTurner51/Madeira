@@ -50,7 +50,8 @@ HTTP = re.compile(r"\[http\] #(\d+) (\S+) https://([^/\s]+)([^\s]*) ->\s*(?:L\")
 GPU_SPLIT = re.compile(r"\| gpu in (\d+) cbs, longest ([\d.]+)ms")
 # The FEX pool-slot mechanism (upstream 0005). Every field matters: slot_reuse
 # is the whole point of the patch, and slot_new is what it failed to prevent.
-POOL_RETAIN = re.compile(r"\[pool-retain\] enabled=1 adopted=(\d+)")
+POOL_RETAIN = re.compile(
+    r"\[pool-retain\] enabled=1 adopted=(\d+)(?: arenas=(\d+) budget=(\d+))?")
 POOL_SLOT = re.compile(
     r"\[pool-slot\] hits=(\d+) templates=(\d+) slot_reuse=(\d+) slot_new=(\d+) "
     r"slot_fb=(\d+) arenas=(\d+) rips=(\d+) c1=(\d+) avg_sz=(\d+) "
@@ -159,6 +160,9 @@ def analyse(text):
             m = POOL_RETAIN.search(line)
             if m:
                 pool_retain = {"adopted": int(m.group(1))}
+                if m.group(2) is not None and m.group(3) is not None:
+                    pool_retain["arenas"] = int(m.group(2))
+                    pool_retain["budget"] = int(m.group(3))
         elif "[pool-low] region C" in line:
             m = REGION_C.search(line)
             if m:
@@ -446,11 +450,28 @@ def judge(d):
             v.set("FAIL", "the switch was on but NOTHING was adopted: the migration "
                           "never fired, so the run does not test the hypothesis even "
                           "though it looks like it does", adopted)
+        elif d["pool_retain"].get("arenas") is not None and \
+                d["pool_retain"]["arenas"] > d["pool_retain"].get("budget", 0):
+            v.set("FAIL", "the retained arena count EXCEEDED its budget, so the bound "
+                          "is not being enforced; this is the unbounded shape that "
+                          "starved the image loader (9.68)", d["pool_retain"]["arenas"])
+        elif d["exhausted"]:
+            # 9.68, first arm: adopted>0 looked like a pass while the pool was full and
+            # the game had stopped presenting. Retention is only demonstrated by a run
+            # that could still load its images, so refuse to score it here.
+            v.set("UNKNOWN", f"{adopted} stubs were adopted, but this run could not "
+                             f"load its images ({len(d['exhausted'])} EXHAUSTED "
+                             f"refusals), so it says nothing about the win -- compare "
+                             f"only against a run with no refusals", adopted)
         else:
             v.set("PASS", f"the mechanism engaged: {adopted} stubs carried across a "
                           f"rollover. This proves the path ran, NOT that it is faster "
                           f"-- the win is the per-window compile count against a "
                           f"FEX_POOL_RETAIN=0 baseline", adopted)
+        if d["pool_retain"].get("arenas") is not None:
+            v.note(f"bound: arenas={d['pool_retain']['arenas']} "
+                   f"budget={d['pool_retain'].get('budget')} "
+                   f"(FEX_POOL_RETAIN_ARENAS; a run is healthy only with arenas <= budget)")
         out.append(v)
     return out
 
