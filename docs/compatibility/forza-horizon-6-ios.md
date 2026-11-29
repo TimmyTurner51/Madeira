@@ -5874,3 +5874,81 @@ the two runs are not yet a controlled comparison (different content path, and
 this one spent time being driven through menus). Arm A — `FEX_POOL_RETAIN=0` on
 the same package and the same script — is the measurement that decides it, and
 the retention hypothesis stays unproven until it exists.
+
+## 10. Patch audit (2026-11-29): all five DroidDeck patches are in the tree — and what each one actually does here
+
+The question was whether the DroidDeck / fh6-wine-fex series was implemented in
+full. It is, with one honest exception: **0001's trigger is Windows-only**, so on
+iOS only 0002's self-validating half runs. Everything below is from the source
+tree plus this morning's chain-on run, not from memory.
+
+| Patch | State in tree | Evidence |
+|---|---|---|
+| 0001 per-block invalidation | mechanism **in**, trigger **absent on iOS** | `InvalidateCodeBuffersBlock` exists, but its only caller is `Source/Windows/Common/InvalidationTracker.cpp`. No file under `build/ntdll-unix/` calls `InvalidateCodeBuffers*` at all |
+| 0002 block-level SMC (`FEX_SMC_BLOCK`) | in and active | `Core.cpp:356` reads the env; `Frontend.cpp` tracks `ContainsWritableCode` |
+| 0003 L1 recommit on grow | in (ml1401) | `LookupCache.h` grow path passes `Recommit=true` and names the DroidDeck patch in its comment |
+| 0004 chained growth, live buffers, SMC batching | in and **engaged** | `[code-buffer] rollover chain=16MB +32MB / chain=48MB / chain=80MB` in one run; `LiveCodeBuffers` registry in `CPUBackend.cpp` |
+| 0005 pool stub slots | in, active, and **provably inert** | `[pool-slot] hits=720896 slot_reuse=0 slot_new=720896 rips=494692` |
+
+### 10.1 0005 cannot help this workload, whatever the rollover does
+
+`slot_reuse=0` survives the thing that was supposed to break it: with chained
+growth the code buffer now *shares* one `GuestToHostMap`
+(`LookupCache(Prev ? Prev->LookupCache : make_shared<GuestToHostMap>())`), so
+`PoolSlots` is no longer recreated per generation. Reuse is still zero.
+
+The reason is arithmetic, not a bug. A slot is only reused on an entry's
+**fourth** use (`PoolSlotsPerEntry = 3`). This run asked for 720,896 slots over
+494,692 distinct RIPs — **1.46 uses per stub**. Nothing reaches four, so nothing
+is ever reused, and the fresh-slot fraction stays 1.00 by construction. The
+retention patch (ml1441/0002) attacked the same metric from the other side and
+measured 1.7x *more* compiles, which is now unsurprising.
+
+The stub population itself (~0.5M distinct RIPs at ~241 B) is upstream's own
+number, not churn. 0005 is not the FPS lever on this content path.
+
+### 10.2 The crash is not any of the five patches
+
+Both chain-on runs die at the **same instruction**, and it is Apple's code:
+
+```
+[task-exc] BREAKPOINT #1 pc=0x1aa03646c insn=0xd4360020 imm=0xb001
+[task-exc]   TRAP-SYM pc=...libsystem_platform.dylib`<redacted>+0x34  lr=...+0x13c
+```
+
+Resolved against the device's own symbols
+(`iOS DeviceSupport/iPhone18,1 27.0.1/arm64e/Symbols/usr/lib/system/libsystem_platform.dylib`,
+slide `0x1dcb8000`):
+
+- `pc` = `__os_unfair_lock_corruption_abort + 0x34`, and `0xd4360020` is the
+  `brk #0xb001` that sits at exactly `+0x34` of that function.
+- `lr` = `__os_unfair_lock_lock_slow + 0x13c`.
+
+So a host thread called `os_unfair_lock_lock()` on a **corrupt lock word**, and
+libplatform aborted. The thread has no guest TEB (`x18=0`), the guest RIP is 0,
+and the pc is not in either JIT pool, so this is *host* state — no translation,
+no guest instruction, and no DroidDeck patch is involved. Our handler correctly
+declines to adopt a TEB-less fault; SIG_DFL then kills the process.
+
+`__os_unfair_lock_lock_slow` is only reached from `os_unfair_lock_lock`, and
+this tree never calls it directly, so the lock belongs to libc: malloc, dyld,
+libdispatch or libobjc. Nothing in the log forks (`fork`/`posix_spawn` count: 0),
+so the classic "child inherits a held libc lock" story is out.
+
+Next datum needed: the **lock address and its owner word**. The abort only
+receives the reason code in `w0`, so the pointer is in a callee-saved register at
+trap time; logging the full register set at the decline path identifies the lock,
+and the value of an `os_unfair_lock` names its owner. That is a decline-path
+diagnostic change plus one run, not a guess.
+
+### 10.3 Also fixed today: the JIT alert tap
+
+Not a patch, but the reason launches failed by hand-vs-script. The launch path
+tapped `(605,2401)`; the button's OCR box is `603,2402 [521x57]`, so that point
+is the box's top-left corner one pixel *above* it — outside the button — and the
+loop broke immediately after tapping without checking. A miss left the alert up
+and the caller waited 45 s for a library that could not be drawn. Both scripts
+now share `tools/local/jit-alert.sh`: measured centre, verified, retried, driven
+by `iosdev ps` (0.85 s) rather than `iosdev see` (1.5 s).
+`tests/host/check-jit-alert-tap.py` runs the real loop against a fake device
+(23 checks, 4 mutants die) and caught two bugs in the helper before it shipped.
