@@ -5088,3 +5088,61 @@ are exactly 1:1 in all four logs (73/73, 92/92, 64/64, 88/88), and the lag-0
 correlation is among the strongest at lags −3…+3, so §9.53's positional pairing was
 sound. The apparent lag peak at +2/+3 is the draw series being autocorrelated across
 windows, not a misalignment.
+
+### 9.61 What actually forces the 1.35M recompiles: the rollover drops every translation, not just the slot map (2026-11-29, offline from the patch source)
+
+§9.58 named `PoolSlots.clear()` as the reason slots are never reused. Reading the
+whole path to the end changes which fix is worth building, so this corrects the target
+without retracting the measurement.
+
+**The call chain, from source.** Each code-buffer growth runs
+`ContextImpl::ClearCodeCache(Thread, NewCodeBuffer=true)` → `CPUBackend::ClearCache()`
+→ `ChangeGuestToHostMapping(Old, New->LookupCache, lk)`, and the old map's
+`GuestToHostMap::ClearCache` then does `BlockLinks = new`, `BlockList.clear()`,
+`Stash.clear()`, `PoolSlots.clear()` and nulls the arena cursor. Growth is chained
+16 → 32 → 64 → 128 MB with a **32 MB per-generation ceiling**, so this repeats forever.
+
+So a rollover does not merely forget which slot a RIP used — it discards **every guest
+→ host translation the process ever made**. The next visit to any hot RIP is a cold
+miss and a full recompile. That, not the slot copy, is what produces ~1.35M
+`real_compiles` and keeps the fresh-slot fraction pinned at 1.00 across a session
+(§9.57/§9.58).
+
+**Why this demotes the §9.58 candidate fix.** Preserving `PoolSlots` across
+`ClearCache` would convert `slot_new` into `slot_reuse` and stop the arena creep, but
+`LoadIntoPoolSlot` is only reached *after* the block has been generated — so the copy
+is saved and the **compile is not**. `real_compiles` would not move, and §9.60 shows
+the compile count is the thing that predicts frame time. The memory win is real; the
+frame-rate win is not.
+
+**The safe subset, and why it is safe.** The template builder's relocation whitelist is
+the load-bearing evidence: a block is only pooled if *every* relocation is a named
+symbol literal, a named thunk move, a guest-RIP literal/move constrained to the block,
+or a CRC-constant move — anything else increments `PoolStatRejReloc` and the block is
+refused. Each of those is generation-independent:
+
+- named symbol literals resolve to host runtime addresses that outlive any buffer;
+- named thunk moves resolve through `CTX.ThunkHandler->LookupThunk(Symbol)`, a
+  context-lifetime thunk, not code-buffer memory;
+- guest-RIP literals/moves carry *guest* addresses, and the check confines them to the
+  block anyway;
+- CRC constants are guest data.
+
+The arenas holding them are never freed before `~GuestToHostMap()` — the patch retains
+`PoolArenaCount/Base/OwnedPoolArenas` on purpose because other threads may still be
+executing inside them, and states plainly that "a replaced slot is abandoned with its
+code intact, so pointers into it stay valid". So a pooled stub's host bytes stay
+executable and correct across a rollover, and carrying their `BlockList` entries into
+the new generation would let a lookup hit them instead of recompiling.
+
+That is the fix worth A/B-ing: **retain the pooled-stub mappings (the provably
+self-contained, CRC-tagged subset) across `ChangeGuestToHostMapping`**, not the slot
+map. It targets `real_compiles` directly, and it is falsifiable in one run — the arena
+count should stop climbing and the fresh-slot fraction should fall below 1.00, while
+`real_compiles` per window drops. Nothing here is shipped: this was derived by reading
+a patch, not by running a build, and this repo has scar tissue from acting on exactly
+that kind of plausible JIT reasoning (§9.27).
+
+Still open: `RELOC_NAMED_THUNK_MOVE` is assumed stable because the thunk handler is
+context-scoped — true in the 2607 source read here, and the single assumption that
+would invalidate the subset if it broke.
