@@ -4760,3 +4760,13 @@ three submissions it is. If it is spread, the spike is not a submission at all
 and the target moves to GPU-visible memory pressure — the run also logged
 `tex-drop-mip: 1783 sampled textures dropped top mip(s), ~367 MB saved`, a
 256 MB span freed, and `fpMB` growing 3563->3765 MB in one tick.
+
+**The upstream half.** Everything above needs the local per-frame census, so it
+cannot be upstreamed as it stands. The part that does not is the buffer naming
+itself: `mad_perf_cb` already receives the GPU interval upstream, so a buffer
+over 100 ms can be reported there with no per-frame state at all. That is
+[willfaust/Madeira#642](https://github.com/willfaust/Madeira/pull/642) — the same
+table and the same harness, with the line untagged
+(`[perf] slow command buffer: ... the GPU held it the whole time ...`).
+`fh6-hitch-summary.py` accepts both forms, so a log parses whether or not the
+tree carries the census; `tests/host/check-gpu-spike-split.py` pins that too.

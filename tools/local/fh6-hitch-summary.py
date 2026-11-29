@@ -33,11 +33,14 @@ HITCH = re.compile(
 # A frame reading "gpu 4181.8ms" is either one submission that hung or hundreds
 # that each paid 20 ms -- opposite bugs, same mean. Doc 9.54.
 GPU_SPLIT = re.compile(r"\| gpu in (\d+) cbs, longest ([\d.]+)ms")
+# The upstream form of this line has no ml1439 tag (it is a plain runtime
+# report), so both are accepted: the same log must parse whether the tree
+# carries the local census or just the upstream fix.
 SLOW_CB = re.compile(
-    r"ml1439 slow command buffer: gpu ([\d.]+)ms \(GPU held the whole time\), "
+    r"(?:ml1439 )?slow command buffer: gpu ([\d.]+)ms \((?:GPU held the whole time|the GPU held it the whole time)\), "
     r"([\d.]+)ms waited by the CPU, (\d+) lists, (\d+) commands")
 SLOW_CB_UNKNOWN = re.compile(
-    r"ml1439 slow command buffer: gpu ([\d.]+)ms \(GPU held the whole time\), "
+    r"(?:ml1439 )?slow command buffer: gpu ([\d.]+)ms \((?:GPU held the whole time|the GPU held it the whole time)\), "
     r"([\d.]+)ms waited by the CPU, composition unknown")
 WINDOW = re.compile(
     r"ml1140 frames (\d+): p50 ([\d.]+)ms p99 ([\d.]+)ms worst ([\d.]+)ms "
@@ -91,7 +94,7 @@ def main():
                     if s:
                         hitches[-1]["gpu_cbs"] = int(s.group(1))
                         hitches[-1]["gpu_max_ms"] = float(s.group(2))
-            elif "ml1439 slow command buffer" in line:
+            elif "slow command buffer" in line:
                 m = SLOW_CB.search(line)
                 if m:
                     slow_cbs.append({"gpu_ms": float(m.group(1)), "wait_ms": float(m.group(2)),
@@ -275,8 +278,9 @@ def main():
 
     # ml1439 / doc 9.54: a frame's GPU total says nothing on its own. One buffer
     # holding the GPU for 4.18 s and 200 buffers paying 20 ms each are opposite
-    # bugs with the same mean, so the split is reported whenever the log carries
-    # it and its absence is stated rather than papered over.
+    # bugs with the same mean. The two sources are independent -- the per-frame
+    # split needs the local census, while the named slow buffers are a plain
+    # runtime report -- so neither is allowed to hide the other.
     gs = [h for h in hitches if h.get("gpu_cbs")]
     if gs:
         one = [h for h in gs if h["gpu_max_ms"] >= 0.5 * max(h["gpu_ms"], 1e-6)]
@@ -284,18 +288,18 @@ def main():
               f"{len(one)} of them dominated by a single command buffer")
         print(f"  longest single buffer seen {max(h['gpu_max_ms'] for h in gs):.1f} ms"
               f"  ({max(h['gpu_cbs'] for h in gs)} buffers in the busiest frame)")
-        if slow_cbs:
-            named = [c for c in slow_cbs if c["lists"] is not None]
-            print(f"  buffers over 100 ms of GPU: {len(slow_cbs)}"
-                  f" ({len(named)} named, {len(slow_cbs) - len(named)} composition unknown)")
-            for c in sorted(slow_cbs, key=lambda x: -x["gpu_ms"])[:5]:
-                if c["lists"] is None:
-                    print(f"    {c['gpu_ms']:8.1f} ms  cpu-waited {c['wait_ms']:6.1f} ms  composition unknown")
-                else:
-                    print(f"    {c['gpu_ms']:8.1f} ms  cpu-waited {c['wait_ms']:6.1f} ms  "
-                          f"{c['lists']} lists, {c['cmds']} commands")
-        else:
-            print("  no buffer exceeded 100 ms of GPU: this run's GPU time is spread, not one submission")
+    if slow_cbs:
+        named = [c for c in slow_cbs if c["lists"] is not None]
+        print(f"\nbuffers that held the GPU over 100 ms: {len(slow_cbs)}"
+              f" ({len(named)} named, {len(slow_cbs) - len(named)} composition unknown)")
+        for c in sorted(slow_cbs, key=lambda x: -x["gpu_ms"])[:5]:
+            if c["lists"] is None:
+                print(f"    {c['gpu_ms']:8.1f} ms  cpu-waited {c['wait_ms']:6.1f} ms  composition unknown")
+            else:
+                print(f"    {c['gpu_ms']:8.1f} ms  cpu-waited {c['wait_ms']:6.1f} ms  "
+                      f"{c['lists']} lists, {c['cmds']} commands")
+    elif gs:
+        print("  no buffer exceeded 100 ms of GPU: this run's GPU time is spread, not one submission")
     elif hitches:
         print("\nGPU split per frame: not in this log (ml1439 not in this build)")
 

@@ -101,6 +101,17 @@ check("an unknown composition is reported as unknown", "1 composition unknown" i
 check("an unknown composition is never given a list count",
       "lists," not in r.stdout.replace("3 lists", ""), r.stdout[-600:])
 
+# 3b. The upstream form of the line (no ml1439 tag, "the GPU held it") must parse
+#     too, or the tool breaks the moment the upstream PR lands.
+up = base(200, 19.0) + [
+    "[perf] ml1140 hitch 07:13:30.781: frame 4188.1ms (gpu done this frame 4181.8ms, cpu-wait 19.8ms) "
+    "| cpu pso 0.0 tex 0.3 heap 0.0 ecl 0.1 ms",
+    "[perf] slow command buffer: gpu 4181.8ms (the GPU held it the whole time), 12.0ms waited by the CPU, "
+    "3 lists, 412 commands",
+]
+r = run(up)
+check("the upstream (untagged) slow-buffer line parses", "3 lists, 412 commands" in r.stdout, r.stdout[-500:])
+
 # 4. No ml1439 in the build: say so, do not silently omit.
 old = base(40, 60.0) + [
     "[perf] ml1140 hitch 07:13:30.781: frame 900.0ms (gpu done this frame 880.0ms, cpu-wait 1.0ms) "
