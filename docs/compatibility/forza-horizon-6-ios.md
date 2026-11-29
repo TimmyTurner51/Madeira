@@ -3626,3 +3626,278 @@ Shipped as `dist/ml1342-d3d12hitch-pe.wcp` + `-dxil-native.wcp` (component
 that splits GPU work from CPU wait and can be aligned against `[xp]`, `[l1-miss]`
 and `[ml1342]` heap timings in the same stream -- which is the measurement needed
 before touching the heap allocator.
+
+### 9.33 `ml1430` — the per-frame telemetry was dividing itself away: a regression that deleted the report-window reset (2026-11-29, offline from a 1.26M-line log)
+
+§9.32 fixed the census so it would compile, and then the next run produced 1.26 M
+lines that all agreed on one thing: nothing ever happened. `[perf] ml1109` read
+`ExecuteCommandLists 0.0, Signal 0.0, fence waits 0.0` on **1 037 092 of
+1 037 093 lines**, while the cumulative counter on that same line showed
+`cbs=296 306`. Both numbers come from the same process in the same second. The
+per-frame figures were wrong, and wrong in the direction that hides exactly the
+spikes this telemetry exists to find.
+
+**This is a regression introduced by `ea22407a`** -- the unclosed-brace fix that
+made §9.32's census compile. That commit deleted this line, which ended every
+report:
+
+```c
+g_perf_t0 = now.QuadPart; g_perf_presents = 0; g_perf_cbs = 0;
+g_perf_gpu_sum = g_perf_gpu_union = g_perf_wait_s = 0; g_perf_first_start = 0;
+```
+
+and put the census block in its place. Without the reset:
+
+- `g_perf_t0` is assigned only in `if (!g_perf_t0) { ... }`, so
+  `wall = (now - g_perf_t0)` is the **age of the session**, not of the report.
+- `g_perf_presents` is incremented and **never reset**, so the per-frame
+  denominator is the lifetime present count.
+- The numerators are still reset at the end of each report.
+
+So `wall >= 5.0` became true at the first five-second report and **stayed true**.
+Every subsequent `Present()` re-entered the entire report block: fifteen
+formatted `d3d12_log` calls per frame, on the present thread, **while holding
+`g_perf_lock`** (the lock spans the whole block). At ~37 fps that is ~560 lines a
+second, 225 KB/s, and a **248 MB log in a nineteen-minute session** -- an I/O and
+formatting cost that is itself a source of frame-time variance, which is the
+thing being measured.
+
+Each report covered exactly one frame while dividing by up to 68 000 lifetime
+presents. Every per-frame metric was therefore `x / 68 000`, which prints as
+`0.0`. `g_fh_n` was reset at the end of each report too, so the census collected
+**one sample per window**: every line read `frames 1`, and `p50 = p99 = worst`
+were the same frame -- `worst` was whatever the last frame happened to be, not
+the worst.
+
+The tell is that exactly **one** line in the whole log looked sane: the first
+report, whose window genuinely was five seconds (`over 491` fence advances, the
+only non-zero `ExecuteCommandLists` reading, `2.3`). Everything after it is the
+same measurement divided by a denominator that kept growing.
+
+`ml1430` restores the reset, with two deliberate differences:
+
+```c
+g_perf_t0 = now.QuadPart;
+g_perf_presents = 0;
+g_perf_cbs_win = 0;                 /* new: windowed command-list count */
+g_perf_gpu_sum = g_perf_gpu_union = g_perf_wait_s = 0;
+```
+
+- `g_perf_cbs` stays a **lifetime total**, because the `ml1406` autopsy takes a
+  delta of it (`g_perf_cbs - g_apo_prev.cbs`) and would go negative if it reset
+  here. `ml1108` reports the new windowed `g_perf_cbs_win`, so `cbs=` and
+  `presents=` describe the same five seconds.
+- `g_perf_last_end` is deliberately **not** reset: cb start/end times are
+  absolute, and keeping the previous window's last end is what stops the GPU-busy
+  union double counting a list that spans the boundary.
+
+Consequences, in order of importance:
+
+1. **The hitch census is now real.** `ml1140` aggregates ~185 frames per window
+   at 60 fps, so `p99` and `worst` mean what they say and `>20/33/50 ms` can be
+   non-zero. Every "no hitches in the log" conclusion drawn from `frames 1` is
+   void -- the census could not have reported one.
+2. **Log volume drops by roughly 70x**, from ~225 KB/s to one report every 5 s.
+   The present thread stops doing ~560 formatted writes a second under
+   `g_perf_lock`.
+3. The cumulative `ml1108` average (`37.2 fps`, `gpu_busy 30 % of wall` over
+   1 849 s) was never wrong -- it was a lifetime average honestly reported. It is
+   now a 5 s window, which is the number that can be correlated with `[xp]`.
+
+Shipped as `dist/Madeira-D3D12-v5-pe.wcp` (component `Madeira-D3D12-v5`), installed
+offline with `tools/local/wcp-install-offline.py`, which replaces the manual
+tap-through-component-UI import (and exists because the device has to be left
+alone to cool; see the thermal note below).
+
+**Scope of the damage -- and what it does NOT invalidate.** The regression is
+`ea22407a` (2026-11-27 16:26). Every `[perf] ml11xx ... per frame` line from a
+build *at or after* that commit is "one frame divided by the session length" and
+must not be read as a rate. That includes the `encode split 0.00 ms`,
+`replay split 0.00 ms`, `gpu-traffic 0.0 MB` and `ml1137 barrier census 0.0`
+lines: those zeroes meant nothing at all.
+
+Figures from **before** `ea22407a` are unaffected, because the reset was still
+there -- so §9.24's `ml1120 worker busy 13.96 ms (9.0 jobs)`, `ml1116 43
+encoders/frame`, `ml1137 49.5 barrier entries/frame`, `encode split 0.3 ms` and
+`ml1109 32 polls/frame` remain valid readings, and the buckets §9.26 was chosen
+from still stand. Only the post-`ea22407a` runs (the ones that produced `gar.log`
+and its siblings) are void. The distinguishing test in any log: if `ml1140` says
+`frames 1` every time, the window reset is missing and the whole file's
+per-frame metrics are unusable.
+
+**Thermal context for the next run:** the device was hot enough that iOS paused
+charging (`IsCharging 0` on a connected 5 V brick, `TimeChargingThermallyLimited`
+1862 s, battery skin 40 degC) at 24 % charge, so the run has to wait for cooling
+regardless. `ml1108`'s lifetime average of 37.2 fps against 30 % GPU busy is
+consistent with §9.18's E-core pinning rather than with a GPU wall.
+
+### 9.34 The one trustworthy per-frame budget, and the 200-500 ms frames that are all CPU (`run7-win256.log`, 2026-11-28 21:12)
+
+`run7-win256.log` predates the regression in §9.33 and is the only log in the set
+whose per-frame telemetry is valid: 71 `ml1140` reports, 43 of them with a real
+frame count, 43/43 `ml1109` lines non-zero. Its shape is also the acceptance test
+for `ml1430` -- a correct window reads
+
+```
+[perf] ml1108 5.0s: presents=300 (60.0 fps) cbs=1200 ...
+```
+
+`presents` near 300 and `cbs=1200` (4 command lists a frame, matching `ml1109
+ExecuteCommandLists 4.0, Signal 4.0`). Any build that prints `presents=0`, or one
+report per frame, still has the §9.33 bug.
+
+**The per-frame budget at a clean 60 fps** (16.7 ms frames, from the same log):
+
+| site | per frame |
+| --- | --- |
+| caller thread, `ExecuteCommandLists` + `Present` (`ml1119`) | 0.02 ms |
+| D3D12 worker, replay (`ml1120` worker busy, 9 jobs) | 5.2-8.2 ms |
+| Metal encode calls (`encode split`, 63 calls) | 0.20 ms |
+| encoder open+end (62 encoders) | 0.56 ms |
+| replay split total, incl. 1221 state sets | ~0.90 ms |
+| GPU busy (`ml1108` per-frame gpu) | 2.7-4.9 ms |
+| fence/barrier syncs (`ml1116`) | 58.5 waits, 58.0 updates, 72.5 barriers |
+| barrier-caused syncs (`ml1137`) | 45.5, of which **40 "all"** |
+| attachment traffic (`gpu-traffic`) | **load 35.8 MB, store 44.6 MB**, 32.5 passes |
+
+So on a normal frame the CPU side (worker ~8 ms) dominates a 16.7 ms budget while
+the GPU uses under 5 ms. That is the §9.18 heat problem in numbers: the emulator's
+CPU replay, not the GPU, is what the frame is made of.
+
+**The hitches are not GPU and not our fences.** Across the 43 valid windows, 16
+had a worst frame >= 100 ms, and thirteen of those were 213-514 ms:
+
+```
+worst   306.8ms  gpu   0.3ms  wait 0.0ms  ->  306.5ms unattributed
+worst   406.6ms  gpu   0.8ms  wait 0.0ms  ->  405.8ms unattributed
+worst   514.5ms  gpu   9.5ms  wait 0.0ms  ->  505.0ms unattributed
+worst   471.3ms  gpu   5.0ms  wait 0.0ms  ->  466.3ms unattributed
+worst   485.5ms  gpu   8.9ms  wait 0.1ms  ->  476.5ms unattributed
+...   total across just these 16 worst frames: 6 637 ms
+```
+
+The GPU is idle (0.3-11 ms) and the game is not blocked in a fence wait
+(0.0-0.1 ms) for essentially the whole gap. So these are **CPU stalls**, and
+`ml1140`'s split was only ever able to say "not GPU, not waiting on us" -- it could
+not say which CPU site. That is exactly the hole `ml1420` was built to fill, and
+why it matters that §9.33 is fixed before reading it.
+
+**The decisive test for the next run.** `ml1420` resets `pso`/`tex`/`heap`/`ecl`
+on every present and reads them in the `dt >= 40 ms` hitch line, so the line for a
+300 ms frame carries *that frame's* CPU split:
+
+```
+[perf] ml1140 hitch HH:MM:SS.mmm: frame 406.6ms (gpu done this frame 0.8ms,
+       cpu-wait 0.0ms) | cpu pso X tex Y heap Z ecl W ms
+```
+
+- If `pso + tex + heap + ecl` is most of the frame, the stall is ours and named:
+  PSO realisation, resource creation, placement-heap growth, or ExecuteCommandLists
+  replay. Heap growth already has a suspect (§9.32: 64 MB `newPlacementHeap` +
+  `mad_resident` under `heap_lock` in the allocating thread, 557 ms measured) and
+  `ml1415` prefetches spare heaps off-thread.
+- If all four are small, the time is in the game's own translated code and the
+  remaining candidates are the FEX translation storm (§9.30) and guest-side work,
+  not the D3D12 layer -- a different investigation, with the `[CB_COMPILE]` and
+  `[l1-miss]` counters as the instruments.
+
+Either way the answer is one run, which is why the device being left to cool
+(`IsCharging 0`, skin 40 degC, 24 % charge at 00:25) was the right call rather
+than a fourth blind launch.
+
+### 9.35 `ml1430` verified on device, and the verdict: **88 % of hitch time is guest code, 0.4 % is the D3D12 layer** (2026-11-29 on-device)
+
+With §9.33's window fix in `Madeira-D3D12-v6` the census reports real windows for
+the first time. Device creation logs the contract explicitly:
+
+```
+[perf] ml1430 report window active: ml1108/ml1140 cover a real 5 s window (window clock decoupled from g_perf_t0)
+[perf] ml1108 5.0s: presents=69 (13.7 fps) cbs=416 gpu_busy=1620ms (32% of wall ...
+[perf] ml1140 frames 69: p50 59.3ms p99 261.1ms worst 261.1ms | >20ms 69 >33ms 69 >50ms 54
+[perf] ml1140 frames 93: p50 51.8ms p99 124.6ms worst 124.6ms | >20ms 93 >33ms 93 >50ms 59
+```
+
+`frames 69/93`, and p50/p99/worst are three different numbers. Compare the broken
+form (§9.33) where every line read `frames 1` with all three identical.
+
+This run also carried `ml1420`, so every hitch line names that frame's CPU split.
+Across **704 hitch lines / 147.4 s of hitch frame time**:
+
+| where the frame went | time | share |
+| --- | --- | --- |
+| guest code (FEX-translated), by subtraction | **129.9 s** | **88.2 %** |
+| GPU (`gpu done this frame`) | 16.77 s | 11.4 % |
+| D3D12 layer (`pso`+`tex`+`heap`+`ecl`) | **0.63 s** | **0.42 %** |
+| blocked on Madeira fences (`cpu-wait`) | 0.09 s | 0.06 % |
+
+Individual witnesses, worst first:
+
+```
+frame 2377.5ms (gpu 17.2ms, cpu-wait 0.0ms) | cpu pso 0.0 tex 0.0 heap 0.0 ecl 0.2 ms
+frame 196.4ms  (gpu 17.9ms, cpu-wait 0.0ms) | cpu pso 0.0 tex 0.0 heap 0.0 ecl 0.2 ms
+frame  59.2ms  (gpu 17.1ms, cpu-wait 0.0ms) | cpu pso 0.0 tex 0.0 heap 0.0 ecl 0.6 ms
+```
+
+**Conclusions, in order of consequence:**
+
+1. **The D3D12 runtime is exonerated.** `pso`, `tex`, `heap` and `ecl` are
+   together 0.42 % of hitch time, and on the 2.4 s frame all four are 0.0-0.2 ms.
+   No amount of D3D12 work will move this number. In particular the §9.32
+   texture-heap suspect (64 MB `newPlacementHeap` + `mad_resident` under
+   `heap_lock`) measured **0.0 ms** on every one of the 704 hitch frames in this
+   run, so that theory is retired for this configuration.
+2. **It is not GPU either** on almost any frame: ~17 ms of GPU against a 50-60 ms
+   p50 frame means the GPU idles while the CPU works, which is also why
+   `gpu_busy` reads only 18-35 % of wall.
+3. **The cost is the game's own translated code.** That is FEX, so the actionable
+   instruments are `[CB_COMPILE]`/`[l1-miss]`/`[rip-profile]`, not this layer.
+   This reframes §9.30's translation-storm finding as the main line of work
+   rather than a side explanation.
+4. One genuine GPU-side outlier exists: a single frame reported
+   `frame 4188.1ms (gpu done this frame 4181.8ms)`, i.e. a 4.19 s *GPU* stall.
+   That is a different failure (pipeline/shader work on the GPU) and is the only
+   frame in the run where the GPU, not the CPU, owned the frame.
+
+**Also measured, and worth recording because it contradicts an assumption:** the
+`1 / p50` relationship. p50 frames are 38.7-64.3 ms while fps windows read
+10.5-17.9. The frame budget during world streaming is ~50 ms, of which ~17 ms is
+GPU and ~33 ms guest CPU. Reaching 60 fps therefore needs the *guest CPU* side to
+fall below ~4 ms, which is a FEX problem, not a graphics one.
+
+### 9.36 Startup deadlock, and `env.FEX_DYNAMICL1CACHE` is the trigger (2026-11-29 on-device)
+
+Two configurations were tried back to back, identical except for one line:
+
+| `FEX_DYNAMICL1CACHE` | result |
+| --- | --- |
+| `1` | wedged during startup. `detach-wait: presents=3 running=1 elapsed=150s` / `presents=228 ... elapsed=180s`; ~12 threads parked 97-161 s on infinite waits (`[waiters] ... INF w0=0x3e/0x43`), `[cpu-split] ml1123 running samples=0`, `ml1111 RUNNING samples=0 (0% of all)`. |
+| `0` | reached Start Game, the save chooser, the Main Menu and streamed the world with P-cores active (`cores=P=630 E=935`). |
+
+The stalled threads sampled into x86 `lock cmpxchg [rcx+8], r8d`
+(`f0 44 0f b1 41 08`) at 11 % of samples, i.e. the SRW lock path. A stale dynamic
+L1 translation entry would execute exactly stale lock code, and the project
+already records that `FEX_DYNAMICL1CACHE=1` requires a matching LookupCache
+recommit fix and must not be carried onto a module that lacks it. This is a
+strong single-variable pointer, not a proof: it was not yet confirmed by swapping
+only the FEX module with the flag held constant.
+
+The device currently runs with `env.FEX_DYNAMICL1CACHE = 0`.
+
+### 9.37 An offline component install can be rejected by the app's state decoder (2026-11-29)
+
+`tools/local/wcp-install-offline.py` installs a `.wcp` with the app closed (no heat,
+no taps). It has one hard requirement that is easy to get wrong: a wcp
+`profile.json` names each mapping with **`target`**, while `state.json` names the
+same thing with **`dest`**. Copying `target` through produces a file that is
+valid JSON, looks right, and is refused wholesale:
+
+```
+[wcp] state.json decode failed (backed up to state.corrupt.json): The data couldn't be read because it is missing.
+```
+
+One such entry in a 31-component file is enough. Consequences observed: the app
+backs the file up and re-derives components from the directories, so explicit
+enabled/disabled choices are lost and a **different build than intended can run
+for a whole session** -- measured, a session ran `Madeira-D3D12-v4` while the
+tool reported v5 active. The installer now normalizes every layout entry to
+`{source, dest}` and validates the full component schema before pushing.

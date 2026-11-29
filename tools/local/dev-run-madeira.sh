@@ -148,23 +148,49 @@ fi
 
 echo "tapping Run at 1006,$run_y"
 iosdev tap 1006 "$run_y" >/dev/null 2>&1
-sleep 10
-
-screen=$(iosdev see 2>/dev/null)
-
-err=$(launch_error "$screen")
-if [ -n "$err" ]; then
-    echo "ABORT: Madeira failed to launch:" >&2
-    echo "  $err" >&2
+# Poll immediately instead of waiting ten seconds before checking the prompt.
+# Never tap the fixed confirmation position unless the prompt is visible.
+for attempt in $(seq 1 20); do
+    screen=$(iosdev see 2>/dev/null || true)
+    err=$(launch_error "$screen")
+    if [ -n "$err" ]; then
+        echo "ABORT: Madeira failed to launch:" >&2
+        echo "  $err" >&2
+        exit 2
+    fi
+    if printf '%s\n' "$screen" | grep -qi "Enable and Run Script"; then
+        echo "approving StikDebug JIT prompt"
+        iosdev tap 605 2401 >/dev/null 2>&1
+        break
+    fi
+    if printf '%s\n' "$screen" | grep -qi 'Search your library'; then
+        echo "ABORT: Madeira opened without a visible StikDebug confirmation; JIT not verified." >&2
+        exit 2
+    fi
+    sleep 0.5
+done
+if [ "$attempt" -eq 20 ] && ! printf '%s\n' "$screen" | grep -qi 'Enable and Run Script'; then
+    echo "ABORT: StikDebug confirmation was not observed; JIT not verified." >&2
     exit 2
 fi
 
-if printf '%s\n' "$screen" | grep -qi "Enable and Run Script"; then
-    echo "approving StikDebug JIT prompt"
-    iosdev tap 605 2401 >/dev/null 2>&1
-    sleep 22
-elif printf '%s\n' "$screen" | grep -qi "Enable JIT"; then
-    echo "note: StikDebug picker opened without an inline prompt"
+# Wait for the library instead of imposing a fixed post-confirmation delay.
+ready=0
+for attempt in $(seq 1 30); do
+    screen=$(iosdev see 2>/dev/null || true)
+    if printf '%s\n' "$screen" | grep -qi 'This run started without a debugger|JIT could not be set up'; then
+        echo "ABORT: Madeira reports JIT is unavailable." >&2
+        exit 2
+    fi
+    if printf '%s\n' "$screen" | grep -qi 'Search your library'; then
+        ready=1
+        break
+    fi
+    sleep 1
+done
+if [ "$ready" -ne 1 ]; then
+    echo "ABORT: Madeira library did not appear after StikDebug confirmation." >&2
+    exit 2
 fi
 
 echo "=== matching procs ==="

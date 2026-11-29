@@ -395,7 +395,7 @@ struct mad_device {
     /* ml880: one residency set on the queue holds every buffer and texture
      * ever created; committed before the next submission whenever it grew.
      * The 256-per-draw useResource lists stay as a belt for older systems. */
-    obj_handle_t resset; LONG resset_dirty;
+    obj_handle_t resset; LONG resset_dirty; LONG res_pending;   /* ml1411: res_pending = adds since the last commit */
     /* Unset root descriptors used to hand the shader address 0 (+ offset),
      * which was a GPU page fault that killed the whole queue. They now point
      * at 64 KB of zeros instead. */
@@ -472,6 +472,18 @@ struct mad_device {
     obj_handle_t clr_vs, clr_fs[4], clr_dss[4]; int clr_state; SRWLOCK clr_lock;
     struct { UINT64 key; obj_handle_t pso; } clr_pso[32]; unsigned nclr_pso;
     LONG64 hp_live_bytes, hp_total_bytes; LONG hp_textures, hp_fallbacks;
+    /* ml1415: SPARE HEAP PREFETCH. mad_hp_alloc used to call
+     * MTLDevice_newPlacementHeap on whatever thread asked for the placement,
+     * which on device is the thread gating the frame: a 557 ms frame gap landed
+     * exactly on 'texture heap #6 created' followed by '#7 created'
+     * (docs/forza-horizon-6-ios.md 9.32), and the world-load burst created nine
+     * 64 MB heaps inside one second (9.48). The kernel allocation is the part
+     * that blocks, so it moves to this thread and mad_hp_alloc takes one. */
+#define MAD_HP_SPARE_MAX  4   /* ml1415 */
+    CRITICAL_SECTION spare_lock;   /* guards spare[] and nspare only; never held across a Metal call */
+    obj_handle_t spare[MAD_HP_SPARE_MAX]; LONG nspare, spare_quit;
+    HANDLE spare_thread, spare_wake;
+    LONG spare_used, spare_made, spare_sync_new, spare_said;   /* ml1415 counters */
 };
 static LONG g_tview_live, g_tview_made, g_xview_live;   /* ml1126 */
 static LONG g_resolve_locked, g_resolve_miss;   /* ml1132: address lookups that took live_lock */
@@ -482,6 +494,17 @@ static LONG g_vis_begun, g_vis_resolved, g_vis_nonzero, g_vis_restarts;   /* ml1
 static LONG g_srv_clamped; static float g_srv_clamp_max;   /* ml1089 */
 static LONG g_zero_inst;   /* ml1094 */
 static LONG g_fence_waits, g_fence_updates, g_barriers;   /* ml1091 */
+
+/* ml1406: FRAME AUTOPSY. The 5 s averages name a window and the ml1140 hitch line
+ * names a frame, but neither says what that frame DID. These keep the per-frame
+ * deltas of the counters a stall is made of (commands, draws, command buffers,
+ * barriers, fence traffic, residency churn, typed-view copies) and print them once,
+ * on the line next to the frame that tripped the threshold -- bounded to 8 lines a
+ * run and 10 s apart, so the log stays small enough to read. madeira.cfg
+ * autopsy-ms sets the trip point (default 60 ms); 0 turns it off. */
+static volatile LONG g_apo_cmds, g_apo_draws;   /* filled by the per-list accounting */
+static int g_apo_n;
+static struct { LONG cbs, bar, fw, fu, ra, rr, tv; } g_apo_prev;
 static LONG g_f6_begins, g_f6_synced, g_f6_att_sync, g_f6_kept_open, g_f6_joins, g_f6_rclose;   /* ml1134 */
 static LONG g_f6_rar_passed; static int g_f6_rar = -1;   /* madeira-bcd f6-rar */
 /* ml1137: GPU census, counts only. Barrier entries by the states they move
@@ -522,11 +545,36 @@ static int g_lzlib = -1;   /* madeira-bcd pso-lazy-libs, see mad_lzlib_on */
 static volatile LONG g_lzlib_dropped, g_lzlib_kept, g_lzlib_restored, g_lzlib_failed;
 static void mad_acct(struct mad_resource *r, unsigned cat, UINT64 bytes, int sign);
 static void mad_acct_report(void);
+static volatile LONG64 g_res_pending_bytes;   /* ml1412: bytes added since the last commit */
+static volatile LONG g_res_members;            /* ml1412: allocations currently in the set */
+static struct mad_device *g_resset_dev;        /* ml1412: the device whose set is being filled */
+static LONG g_res_commit_lock;                 /* ml1412: one commit at a time, whichever thread */
+/* ml1412: BYTE-SCALED COMMIT. The ml1410 numbers say a commit pays to wire the new
+ * pages, not to bookkeep: 556 MB -> 72 ms, 271 MB -> 14.7 ms, 88 MB -> 10.8 ms,
+ * 35 MB -> 39 ms. A count threshold cannot see a burst that spends 556 MB in 54
+ * allocations, so the trigger is megabytes. The commit can now be reached from an
+ * allocating thread as well as the queue thread, so it is serialised here: Metal
+ * applies a commit to command buffers committed after it, and no two callers may
+ * touch the set concurrently. */
+static void mad_res_commit(struct mad_device *d) {
+    if (!d || !d->resset) return;
+    while (InterlockedCompareExchange(&g_res_commit_lock, 1, 0)) YieldProcessor();
+    InterlockedExchange64(&g_res_pending_bytes, 0);
+    InterlockedExchange(&d->res_pending, 0);
+    InterlockedExchange(&d->resset_dirty, 0);
+    MTLResidencySet_commit(d->resset);
+    InterlockedExchange(&g_res_commit_lock, 0);
+}
 static void mad_resident(struct mad_device *d, obj_handle_t h) {
     if (!d || !h || !d->resset) return;
     MTLResidencySet_addAllocation(d->resset, h);
     InterlockedIncrement(&g_res_added);
+    InterlockedIncrement(&g_res_members);
     InterlockedExchange(&d->resset_dirty, 1);
+    if (!g_resset_dev) g_resset_dev = d;
+    /* ml1411 kept a count trigger; ml1412 adds the byte trigger (see mad_acct). */
+    if (InterlockedIncrement(&d->res_pending) >= 96)
+        mad_res_commit(d);
 }
 /* ml1050: the set retains its members and nothing ever left it, so every
  * resource and view the application destroyed stayed allocated: GPU memory
@@ -537,6 +585,7 @@ static void mad_unresident(struct mad_device *d, obj_handle_t h) {
     if (!d || !h || !d->resset) return;
     MTLResidencySet_removeAllocation(d->resset, h);
     InterlockedIncrement(&g_res_removed);
+    InterlockedDecrement(&g_res_members);
     InterlockedExchange(&d->resset_dirty, 1);
 }
 
@@ -673,6 +722,39 @@ static void mad_xp_role(char role) {   /* tell the probe which thread this is (u
     memset(&a, 0, sizeof a); a.op = 4; a.len = (UINT64)(unsigned char)role; a.ptr = me; MadeiraCtl(&a);
 }
 static LONG64 mad_qpc(void) { LARGE_INTEGER t; QueryPerformanceCounter(&t); return t.QuadPart; }
+
+/* ml1420: FRAME CPU ATTRIBUTION -- the missing half of ml1140.
+ *
+ * ml1140 could report a frame as e.g. "225.6ms (gpu done this frame 27.5ms,
+ * cpu-wait 0.1ms)", which accounts for 28 of 226 ms and leaves ~198 ms owned by
+ * NOBODY. That is the reported "lag spike that never shows up in the logs": it
+ * was always on the CPU side of the frame, and a GPU-vs-wait split cannot name
+ * it. The spikes cluster on things that make the game do first-time work -- the
+ * title video looping, and each menu navigation -- which is exactly what these
+ * synchronous calls do:
+ *
+ *   pso  - mad_pso_realize: a Metal pipeline compiled on the caller
+ *   tex  - mad_create_resource_ex: texture allocation / heap placement
+ *   heap - a placement heap built on the caller instead of taken from ml1415
+ *   ecl  - ExecuteCommandLists
+ *
+ * Each site adds its elapsed microseconds here; present() reads and clears them
+ * every frame, so a hitch line reports where THAT frame's CPU time went.
+ * Declared up here because the sites are spread across the file. */
+static volatile LONG64 g_fa_pso_us, g_fa_tex_us, g_fa_heap_us, g_fa_ecl_us;
+static LONGLONG mad_fa_t0(void) { LARGE_INTEGER q; QueryPerformanceCounter(&q); return q.QuadPart; }
+static LONG64 mad_fa_dus(LONGLONG t0) {
+    LARGE_INTEGER q, f;
+    QueryPerformanceCounter(&q); QueryPerformanceFrequency(&f);
+    if (!f.QuadPart) return 0;
+    return (LONG64)((q.QuadPart - t0) * 1000000 / f.QuadPart);
+}
+#define MAD_FA_ADD(ctr, t0) InterlockedExchangeAdd64(&(ctr), mad_fa_dus(t0))
+/* Same, for a delta already measured in QPC ticks by the existing timers. */
+#define MAD_FA_ADD_TICKS(ctr, ticks) do { \
+    LARGE_INTEGER fa_f; QueryPerformanceFrequency(&fa_f); \
+    if (fa_f.QuadPart) InterlockedExchangeAdd64(&(ctr), (LONG64)((ticks) * 1000000 / fa_f.QuadPart)); \
+} while (0)
 /* eco-prio (opt-in, env.MADEIRA_ECO_PRIO; build/ntdll-unix/thread_ios.c
  * ios_eco_prio_note): the runtime's own latency-critical threads -- the fence
  * worker, which advances a fence once the GPU is done, and async-submit's
@@ -6251,7 +6333,11 @@ static obj_handle_t mad_pso_realize(struct mad_pso *p) {
                               : MTLDevice_newRenderPipelineState(p->device_handle, &p->rp, &err);
         if (built) { MemoryBarrier(); p->rps = built; }   /* pso-async: draws on other threads read rps without the lock */
         if (err) mad_log_nserror(p->vs_name, err);
-        InterlockedExchangeAdd64(&g_pt_realize, mad_qpc() - t0); InterlockedIncrement(&g_pn_realize);
+        {
+            LONG64 d = mad_qpc() - t0;
+            InterlockedExchangeAdd64(&g_pt_realize, d); InterlockedIncrement(&g_pn_realize);
+            MAD_FA_ADD_TICKS(g_fa_pso_us, d);   /* ml1420: this frame's compile cost */
+        }
         if (p->rps) {
             LONG n = InterlockedIncrement(&g_pso_lazy_built);
             if (n == 1 || (n % 500) == 0)
@@ -10498,6 +10584,8 @@ static void mad_exec_list(struct mad_queue *q, struct mad_list *l, obj_handle_t 
         LONG n = InterlockedIncrement(&acc_lists);
         InterlockedExchangeAdd(&acc_cmds, (LONG)l->ncmds);
         InterlockedExchangeAdd(&acc_draws, (LONG)e.draws);
+        InterlockedExchangeAdd(&g_apo_cmds, (LONG)l->ncmds);   /* ml1406 frame autopsy */
+        InterlockedExchangeAdd(&g_apo_draws, (LONG)e.draws);
         InterlockedExchangeAdd(&acc_skipped, (LONG)e.skipped);
         InterlockedExchangeAdd(&acc_tc_hit, (LONG)e.tc_hit);      /* madeira-bcd table-cache */
         InterlockedExchangeAdd(&acc_tc_miss, (LONG)e.tc_miss);
@@ -10601,8 +10689,34 @@ static void mad_ecl_run(ID3D12CommandQueue *This, UINT count, ID3D12CommandList 
             continue;
         }
         if (!q->open_cb) {
-            if (q->device->resset && InterlockedExchange(&q->device->resset_dirty, 0))
-                MTLResidencySet_commit(q->device->resset);
+            if (q->device->resset && InterlockedCompareExchange(&q->device->resset_dirty, 0, 1)) {
+                /* ml1414: COMMIT RATE. ml1413 proved the cost is the resident set, not
+                 * the payload: a commit carrying 2 MB cost 57.9 ms at 748 members,
+                 * while 7 MB cost 5.0 ms at 677. Every command buffer that follows a
+                 * change therefore paid O(resident). The set is a residency HINT --
+                 * resources are still paged in on use and the per-draw useResource
+                 * lists remain as the belt -- so commits are now rate-limited instead
+                 * of unconditional. residency-commit-ms sets the gap (default 120);
+                 * 0 restores the old every-command-buffer behaviour. */
+                static LONGLONG s_last_commit;
+                LARGE_INTEGER now, fq2; LONG64 gap_ms = mad_cfg_int_pe("residency-commit-ms", 120);
+                QueryPerformanceCounter(&now); QueryPerformanceFrequency(&fq2);
+                if (gap_ms <= 0 || !s_last_commit ||
+                    (double)(now.QuadPart - s_last_commit) * 1000.0 / (double)fq2.QuadPart >= (double)gap_ms) {
+                    LONGLONG pend = g_res_pending_bytes;   /* ml1413: the TRUE payload of this commit */
+                    LARGE_INTEGER t0, t1, fq; double ms;
+                    QueryPerformanceCounter(&t0);
+                    mad_res_commit(q->device);
+                    QueryPerformanceCounter(&t1); QueryPerformanceFrequency(&fq);
+                    s_last_commit = t1.QuadPart;
+                    ms = fq.QuadPart ? 1000.0 * (double)(t1.QuadPart - t0.QuadPart) / (double)fq.QuadPart : 0.0;
+                    if (ms >= 5.0)
+                        d3d12_log("[perf] ml1410 residency commit %.1fms carrying %lld MB (%ld members in the set, %ld added total)\n",
+                                  ms, (long long)(pend >> 20), g_res_members, g_res_added);
+                } else {
+                    InterlockedExchange(&q->device->resset_dirty, 1);   /* try again next time */
+                }
+            }
             mad_queue_revive(q->device);   /* ml1067 */
             q->open_cb = mad_batch_cb(q->device->mtl_queue);   /* madeira-bcd: encoder execution status */
             if (!q->open_cb) { d3d12_log("[madeira-d3d12] no command buffer\n"); q->rejected++; continue; }
@@ -10707,6 +10821,7 @@ done:
     QueryPerformanceCounter(&t1);
     InterlockedExchangeAdd64(&g_perf_ecl_ticks, t1.QuadPart - t0.QuadPart);
     InterlockedExchangeAdd64(&g_xp.t_ecl_caller, t1.QuadPart - t0.QuadPart);   /* ml1128 */
+    MAD_FA_ADD_TICKS(g_fa_ecl_us, t1.QuadPart - t0.QuadPart);   /* ml1420 */
 }
 /* Cross-queue synchronisation. Every queue here submits to the one Metal
  * queue in CPU order, and Signal only advances a fence once the GPU has
@@ -10754,12 +10869,26 @@ static void mad_vis_retire(struct mad_device *d, obj_handle_t cb);
 static LONG g_perf_lock; static int g_perf_enabled = -1;
 static double g_perf_gpu_sum, g_perf_gpu_union, g_perf_last_end, g_perf_first_start, g_perf_wait_s;
 static LONG g_perf_cbs, g_perf_presents; static LONGLONG g_perf_t0;
+/* ml1430: the report window has its own clock. g_perf_t0 means "when this
+ * process started" and is guarded by two `if (!g_perf_t0) return;` early exits
+ * above; reusing it as the window start made the window depend on those guards,
+ * which is exactly the coupling that let the original reset be dropped without
+ * anyone noticing. g_perf_win_t0 is touched only here: set on the first present,
+ * read to compute `wall`, and moved forward at the end of every report. */
+static LONGLONG g_perf_win_t0;
+/* ml1430: command lists in the CURRENT report window. g_perf_cbs stays a
+ * lifetime total because the ml1406 autopsy takes a delta of it; this one is
+ * what the windowed ml1108 line reports, so cbs= and presents= agree. */
+static LONG g_perf_cbs_win;
 /* ml1140: per-frame census - the 5 s averages hide the hitch spikes. Raw
  * intervals for the window's quantiles, the worst frame with its GPU/wait
  * split, and immediate (rate-limited) hitch lines timestamped like [xp-api]
  * so a hitch can be correlated with the samplers in the same log stream. */
 static double g_fh_ms[1024]; static int g_fh_n;
 static double g_fh_max, g_fh_max_gpu, g_fh_max_wait, g_frame_gpu, g_frame_wait;
+
+/* ml1420: the per-frame CPU attribution counters live next to mad_qpc (they are
+ * written from hot paths all over the file). present() reads and clears them. */
 
 static int fh_cmp(const void *a, const void *b) { double x = *(const double *)a, y = *(const double *)b; return x < y ? -1 : x > y; }
 
@@ -10773,7 +10902,7 @@ static void mad_perf_cb(obj_handle_t cb, double wait_s) {
     memset(&a, 0, sizeof a); a.op = 3; a.ptr = (UINT64)(ULONG_PTR)&t; a.len = sizeof t;
     MadeiraCtl(&a);
     mad_perf_lock();
-    g_perf_wait_s += wait_s; g_perf_cbs++;
+    g_perf_wait_s += wait_s; g_perf_cbs++; g_perf_cbs_win++;
     g_frame_wait += wait_s;   /* ml1140: CPU side of the frame that is currently open */
     if (a.ret && t.end > t.start) {
         double s0 = t.start, e0 = t.end;
@@ -10793,30 +10922,66 @@ static void mad_perf_present(void) {
     mad_perf_lock();
     g_perf_presents++;
     if (!g_perf_t0) { g_perf_t0 = now.QuadPart; mad_perf_unlock(); return; }
-    wall = (double)(now.QuadPart - g_perf_t0) / (double)fq.QuadPart;
+    if (!g_perf_win_t0) g_perf_win_t0 = now.QuadPart;
+    wall = (double)(now.QuadPart - g_perf_win_t0) / (double)fq.QuadPart;
     {   /* ml1140: per-frame interval and rate-limited hitch lines */
         static LONGLONG s_last_qpc, s_last_log;
         double dt = 0;
+        /* ml1420: this frame's CPU-side cost by site, read and cleared once per
+         * frame so a hitch line attributes THAT frame, not a running total. */
+        LONG64 fa_pso, fa_tex, fa_heap, fa_ecl;
         if (s_last_qpc) dt = 1000.0 * (double)(now.QuadPart - s_last_qpc) / (double)fq.QuadPart;
         s_last_qpc = now.QuadPart;
+        fa_pso  = InterlockedExchange64(&g_fa_pso_us, 0);
+        fa_tex  = InterlockedExchange64(&g_fa_tex_us, 0);
+        fa_heap = InterlockedExchange64(&g_fa_heap_us, 0);
+        fa_ecl  = InterlockedExchange64(&g_fa_ecl_us, 0);
         if (dt > 0) {
             if (g_fh_n < 1024) g_fh_ms[g_fh_n++] = dt;
             if (dt > g_fh_max) { g_fh_max = dt; g_fh_max_gpu = g_frame_gpu * 1000; g_fh_max_wait = g_frame_wait * 1000; }
             if (dt >= 40.0 && (!s_last_log || now.QuadPart - s_last_log > fq.QuadPart / 4)) {
                 SYSTEMTIME st; GetLocalTime( &st );
-                d3d12_log("[perf] ml1140 hitch %02d:%02d:%02d.%03d: frame %.1fms (gpu done this frame %.1fms, cpu-wait %.1fms)\n",
+                d3d12_log("[perf] ml1140 hitch %02d:%02d:%02d.%03d: frame %.1fms (gpu done this frame %.1fms, cpu-wait %.1fms)"
+                          " | cpu pso %.1f tex %.1f heap %.1f ecl %.1f ms\n",
                           st.wHour, st.wMinute, st.wSecond, st.wMilliseconds,
-                          dt, g_frame_gpu * 1000, g_frame_wait * 1000);
+                          dt, g_frame_gpu * 1000, g_frame_wait * 1000,
+                          fa_pso / 1000.0, fa_tex / 1000.0, fa_heap / 1000.0, fa_ecl / 1000.0);
                 s_last_log = now.QuadPart;
+            }
+            {   /* ml1406: the frame that tripped the threshold, and what it did */
+                static LONGLONG s_last_apo;
+                LONG trip = (LONG)mad_cfg_int_pe("autopsy-ms", 60);
+                if (trip > 0 && dt >= (double)trip && g_apo_n < 8 &&
+                    (!s_last_apo || now.QuadPart - s_last_apo > fq.QuadPart * 10)) {
+                    SYSTEMTIME st; LONG cmd = InterlockedExchange(&g_apo_cmds, 0),
+                         dr = InterlockedExchange(&g_apo_draws, 0);
+                    LONG cbs = g_perf_cbs - g_apo_prev.cbs, bar = g_barrier_seen - g_apo_prev.bar,
+                         fw = g_fence_waits - g_apo_prev.fw, fu = g_fence_updates - g_apo_prev.fu,
+                         ra = g_res_added - g_apo_prev.ra, rr = g_res_removed - g_apo_prev.rr,
+                         tv = g_tview_made - g_apo_prev.tv;
+                    g_apo_prev.cbs = g_perf_cbs; g_apo_prev.bar = g_barrier_seen;
+                    g_apo_prev.fw = g_fence_waits; g_apo_prev.fu = g_fence_updates;
+                    g_apo_prev.ra = g_res_added; g_apo_prev.rr = g_res_removed;
+                    g_apo_prev.tv = g_tview_made;
+                    g_apo_n++;
+                    GetLocalTime( &st );
+                    d3d12_log("[perf] ml1406 autopsy #%d %02d:%02d:%02d.%03d: frame %.1fms gpu %.1fms cpu-wait %.1fms"
+                              " | cmd %ld draws %ld cbs %ld | barriers %ld fence w/u %ld/%ld | residency +%ld/-%ld tview %ld\n",
+                              g_apo_n, st.wHour, st.wMinute, st.wSecond, st.wMilliseconds,
+                              dt, g_frame_gpu * 1000, g_frame_wait * 1000,
+                              cmd, dr, cbs, bar, fw, fu, ra, rr, tv);
+                    s_last_apo = now.QuadPart;
+                }
             }
         }
         g_frame_gpu = g_frame_wait = 0;
     }
     if (!g_perf_t0) { g_perf_t0 = now.QuadPart; mad_perf_unlock(); return; }
-    wall = (double)(now.QuadPart - g_perf_t0) / (double)fq.QuadPart;
+    if (!g_perf_win_t0) g_perf_win_t0 = now.QuadPart;
+    wall = (double)(now.QuadPart - g_perf_win_t0) / (double)fq.QuadPart;
     if (wall >= 5.0) {
         d3d12_log("[perf] ml1108 %.1fs: presents=%ld (%.1f fps) cbs=%ld gpu_busy=%.0fms (%.0f%% of wall, sum %.0fms) cpu_blocked_in_retire=%.0fms (%.0f%%) per-frame: gpu %.1fms wait %.1fms\n",
-                  wall, g_perf_presents, g_perf_presents / wall, g_perf_cbs, g_perf_gpu_union * 1000, 100.0 * g_perf_gpu_union / wall,
+                  wall, g_perf_presents, g_perf_presents / wall, g_perf_cbs_win, g_perf_gpu_union * 1000, 100.0 * g_perf_gpu_union / wall,
                   g_perf_gpu_sum * 1000, g_perf_wait_s * 1000, 100.0 * g_perf_wait_s / wall,
                   g_perf_presents ? g_perf_gpu_union * 1000 / g_perf_presents : 0.0, g_perf_presents ? g_perf_wait_s * 1000 / g_perf_presents : 0.0);
         {   /* ml1116: encoder fence traffic per frame (mode 2 should cut waits well below updates) */
@@ -10922,6 +11087,41 @@ static void mad_perf_present(void) {
             g_fh_n = 0; g_fh_max = g_fh_max_gpu = g_fh_max_wait = 0;
         }
         g_perf_ecl = g_perf_signals = g_perf_waits = g_perf_polls = g_perf_qwait_sleeps = 0; g_perf_wait_ticks = g_perf_sig_lat_ticks = 0; g_perf_sig_lat_n = 0;
+        /* ml1430: CLOSE THE REPORT WINDOW -- restoring what ea22407a deleted.
+         *
+         * This line used to read
+         *     g_perf_t0 = now.QuadPart; g_perf_presents = 0; g_perf_cbs = 0;
+         *     g_perf_gpu_sum = g_perf_gpu_union = g_perf_wait_s = 0;
+         *     g_perf_first_start = 0;
+         * and ea22407a (the commit that closed the unclosed brace so the ml1140
+         * census would compile) replaced it with the census block above, dropping
+         * the window reset. Without it `wall` grows monotonically, so
+         * `wall >= 5.0` becomes true at the first report and STAYS true: every
+         * Present() then re-enters this whole block, printing ~15 lines on the
+         * present thread while holding g_perf_lock (~560 formatted d3d12_log
+         * calls a second, 225 KB/s, a 248 MB log in a 19-minute session).
+         *
+         * The numerators are reset at the end of each report but the denominator
+         * was not, so every "per frame" figure was one frame's work divided by
+         * the lifetime present count (up to 68,000) and printed as 0.0. Measured
+         * in gar.log: 1,037,092 of 1,037,093 ml1109 lines read
+         * "ExecuteCommandLists 0.0" while the cumulative counter printed on the
+         * same line showed 296,306 command lists. The ml1140 census likewise
+         * collected one sample per report ("frames 1"), so p50=p99=worst was
+         * always the last frame and `>20ms` could not be non-zero.
+         *
+         * g_perf_cbs stays cumulative on purpose: the ml1406 autopsy takes a
+         * delta of it (g_perf_cbs - g_apo_prev.cbs) and would go negative if it
+         * reset here. ml1108 reports the windowed g_perf_cbs_win instead, so
+         * cbs= and presents= cover the same five seconds. g_perf_last_end is
+         * deliberately NOT reset: the cb start/end times are absolute, and
+         * keeping the previous window's last end is what stops the union from
+         * double counting a list that spans the boundary.
+         */
+        g_perf_win_t0 = now.QuadPart;
+        g_perf_presents = 0;
+        g_perf_cbs_win = 0;
+        g_perf_gpu_sum = g_perf_gpu_union = g_perf_wait_s = 0;
     }
     mad_perf_unlock();
 }
@@ -12179,6 +12379,19 @@ static ULONG STDMETHODCALLTYPE device_Release(ID3D12Device *This) {
             CloseHandle(d->retire_thread); CloseHandle(d->retire_wake);
             d->retire_thread = NULL;
         }
+        if (d->spare_thread) {   /* ml1415: stop the prefetcher before its heaps' device goes */
+            InterlockedExchange(&d->spare_quit, 1);
+            if (d->spare_wake) SetEvent(d->spare_wake);
+            WaitForSingleObject(d->spare_thread, 10000);
+            CloseHandle(d->spare_thread); CloseHandle(d->spare_wake);
+            d->spare_thread = NULL; d->spare_wake = NULL;
+            EnterCriticalSection(&d->spare_lock);
+            while (d->nspare > 0) { obj_handle_t h = d->spare[--d->nspare]; if (h) NSObject_release(h); }
+            LeaveCriticalSection(&d->spare_lock);
+            DeleteCriticalSection(&d->spare_lock);
+            d3d12_log("[madeira-d3d12] ml1415 heap-spare: %ld installed, %ld pre-created, %ld caller-blocking creates\n",
+                      (long)d->spare_used, (long)d->spare_made, (long)d->spare_sync_new);
+        }
         {   /* ml1072: the runtime's texture heaps die with the device */
             unsigned k;
             if (g_hp_dev == d) g_hp_dev = NULL;
@@ -12581,9 +12794,35 @@ static void mad_acct(struct mad_resource *r, unsigned cat, UINT64 bytes, int sig
     else InterlockedDecrement(&g_cat_count[cat]);
     now = InterlockedExchangeAdd64(&g_cat_bytes[cat], sign > 0 ? (LONG64)bytes : -(LONG64)bytes) + (sign > 0 ? (LONG64)bytes : -(LONG64)bytes);
     if (now > g_cat_peak[cat]) g_cat_peak[cat] = now;
+    /* ml1412: the byte trigger. A burst that spends 64 MB or more since the last
+     * commit pays it off in pieces instead of one 556 MB wiring pass at the next
+     * command buffer. */
+    if (sign > 0 && g_resset_dev &&
+        InterlockedExchangeAdd64(&g_res_pending_bytes, (LONG64)bytes) + (LONG64)bytes >= (64ll << 20))
+        mad_res_commit(g_resset_dev);
 }
 #define MAD_HP_HEAP_BYTES (64ull << 20)
 #define MAD_HP_MAX_TEX    (2ull << 20)
+/* ml1415: spare placement heaps. `heap-spare` (default 2) is how many of them
+ * mad_hp_spare_worker keeps pre-created; 0 turns the prefetch off and restores
+ * the old always-create-on-the-caller behaviour (which the sync counter below
+ * still reports). `heap-tex-max-mb` (default 2) is MAD_HP_MAX_TEX: the largest
+ * Metal texture that is placed inside a runtime heap instead of being an
+ * individual driver allocation. Kept equal to the old constant by default so
+ * the prefetch is the only change until it has been measured on its own. */
+static int g_hp_spare = -1, g_hp_tex_max_mb = -1;
+static int mad_hp_spare_cfg(int *target, UINT64 *max_tex) {
+    if (g_hp_spare < 0) {
+        int v = mad_cfg_int_pe("heap-spare", 2), m = mad_cfg_int_pe("heap-tex-max-mb", 2);
+        if (v < 0) v = 0; else if (v > MAD_HP_SPARE_MAX) v = MAD_HP_SPARE_MAX;
+        if (m < 1) m = 1; else if (m > 32) m = 32;
+        g_hp_spare = v; g_hp_tex_max_mb = m;
+        d3d12_log("[madeira-d3d12] ml1415 heap-spare = %d, heap-tex-max-mb = %d\n", v, m);
+    }
+    if (target) *target = g_hp_spare;
+    if (max_tex) *max_tex = (UINT64)g_hp_tex_max_mb << 20;
+    return g_hp_spare;
+}
 static UINT64 mad_gpu_completed(struct mad_device *d);
 /* lock held: put a block back, keeping the list sorted and coalesced */
 static void mad_hp_free_locked(struct mad_texheap *h, UINT64 off, UINT64 size) {
@@ -12647,9 +12886,74 @@ static LONG64 mad_qpc_delta_us(LONG64 Delta) {
     return Delta * 1000000 / Freq;
 }
 /* Returns the heap index or -1; *off is the placed offset. */
+static DWORD WINAPI mad_hp_spare_worker(void *arg) {
+    struct mad_device *d = arg;
+    int target = 0;
+    LONG nfail = 0;
+    /* ml1415 FIX: a Wine thread has no autorelease pool (see ml1049 above), and
+     * this worker creates Metal heaps. Without a pool every heap it made was
+     * autoreleased outside any pool, and on device the result was `made 0` for
+     * an entire session while every heap was still built caller-blocking -- the
+     * prefetch was a no-op that nobody could see. The sibling workers at
+     * mad_pso_warm/mad_sub all begin with this pool for the same reason. */
+    obj_handle_t pool = NSAutoreleasePool_alloc_init();
+    mad_hp_spare_cfg(&target, NULL);
+    if (target <= 0) { if (pool) NSObject_release(pool); return 0; }
+    for (;;) {
+        obj_handle_t heap;
+        int want;
+        if (InterlockedCompareExchange(&d->spare_quit, 0, 0)) break;
+        EnterCriticalSection(&d->spare_lock);
+        want = d->nspare < target;
+        LeaveCriticalSection(&d->spare_lock);
+        if (!want) {   /* nothing to do: park on the event mad_hp_alloc pulses */
+            if (WaitForSingleObject(d->spare_wake, 250) == WAIT_FAILED) Sleep(50);
+            continue;
+        }
+        heap = MTLDevice_newPlacementHeap(d->mtl_device, MAD_HP_HEAP_BYTES, WMTResourceStorageModePrivate);
+        if (!heap) {
+            /* Say it out loud. A silent retry loop is how this stayed invisible:
+             * the counters reported `made 0` but nothing explained why. */
+            if (InterlockedIncrement(&nfail) <= 3)
+                d3d12_log("[madeira-d3d12] ml1415 spare heap create FAILED (try %ld); "
+                          "frames will keep paying for placement heaps on the caller\n", (long)nfail);
+            if (WaitForSingleObject(d->spare_wake, 200) == WAIT_FAILED) Sleep(50);
+            continue;
+        }
+        EnterCriticalSection(&d->spare_lock);
+        if (d->nspare < MAD_HP_SPARE_MAX) { d->spare[d->nspare++] = heap; heap = 0; InterlockedIncrement(&d->spare_made); }
+        LeaveCriticalSection(&d->spare_lock);
+        if (heap) NSObject_release(heap);   /* raced with a teardown */
+    }
+    if (pool) NSObject_release(pool);
+    return 0;
+}
+/* ml1415: hand a pre-created heap to the caller. Returns 1 and *heap if one was
+ * available. Never blocks on the worker. */
+static int mad_hp_take_spare(struct mad_device *d, obj_handle_t *heap) {
+    int got = 0;
+    EnterCriticalSection(&d->spare_lock);
+    if (d->nspare > 0) { *heap = d->spare[--d->nspare]; got = 1; }
+    LeaveCriticalSection(&d->spare_lock);
+    if (got) {
+        InterlockedIncrement(&d->spare_used);
+        if (d->spare_wake) SetEvent(d->spare_wake);   /* ask for a refill */
+    }
+    return got;
+}
+static void mad_hp_spare_start(struct mad_device *d) {
+    int target = 0;
+    if (!mad_hp_spare_cfg(&target, NULL) || target <= 0 || d->spare_thread) return;
+    InitializeCriticalSection(&d->spare_lock);
+    d->spare_wake = CreateEventW(NULL, FALSE, FALSE, NULL);
+    if (!d->spare_wake) { DeleteCriticalSection(&d->spare_lock); return; }
+    d->spare_thread = CreateThread(NULL, 0, mad_hp_spare_worker, d, 0, NULL);
+    if (!d->spare_thread) { CloseHandle(d->spare_wake); d->spare_wake = NULL; DeleteCriticalSection(&d->spare_lock); }
+}
 static int mad_hp_alloc(struct mad_device *d, UINT64 size, UINT64 align, UINT64 *off) {
     unsigned hi, bi; int found = -1;
     if (!align) align = 1;
+    if (!d->spare_thread) mad_hp_spare_start(d);   /* ml1415: must be running before the first placement */
     EnterCriticalSection(&d->heap_lock);
     mad_hp_reclaim_locked(d);
     for (hi = 0; hi < d->ntheaps && found < 0; hi++) {
@@ -12678,10 +12982,19 @@ static int mad_hp_alloc(struct mad_device *d, UINT64 size, UINT64 align, UINT64 
          * 'resident' is mad_resident over the whole heap, and 'total' is the cost
          * the frame actually paid, all in microseconds. */
         LONG64 t_create_us = 0, t_resident_us = 0, t0 = mad_qpc();
-        obj_handle_t heap = MTLDevice_newPlacementHeap(d->mtl_device, hs, WMTResourceStorageModePrivate);
+        obj_handle_t heap = 0;
+        int from_spare = 0;
+        /* ml1415: a prefetched heap costs nothing here; the kernel allocation is
+         * what blocked the frame, and this is the thread that gates it. */
+        if (hs == MAD_HP_HEAP_BYTES && d->spare_thread && mad_hp_take_spare(d, &heap)) from_spare = 1;
+        if (!heap) heap = MTLDevice_newPlacementHeap(d->mtl_device, hs, WMTResourceStorageModePrivate);
         if (heap) {
             LONG64 t1 = mad_qpc();
-            t_create_us = mad_qpc_delta_us(t1 - t0);
+            t_create_us = from_spare ? 0 : mad_qpc_delta_us(t1 - t0);
+            /* ml1420: charge the frame for the kernel allocation it actually paid
+             * for. When ml1415 works this is 0 and the hitch disappears here. */
+            if (!from_spare) MAD_FA_ADD_TICKS(g_fa_heap_us, t1 - t0);
+            if (!from_spare) InterlockedIncrement(&d->spare_sync_new);   /* this one did block the caller */
             if (mad_grow((void **)&d->theaps, &d->theaps_cap, d->ntheaps + 1, sizeof *d->theaps)) {
                 struct mad_texheap *h = &d->theaps[d->ntheaps];
                 memset(h, 0, sizeof *h);
@@ -12695,6 +13008,10 @@ static int mad_hp_alloc(struct mad_device *d, UINT64 size, UINT64 align, UINT64 
                 memmove(&h->fl[0], &h->fl[1], (h->nfl - 1) * sizeof *h->fl); h->nfl--;
                 if (hs > size) mad_hp_free_locked(h, size, hs - size);
                 *off = 0;
+                if (InterlockedIncrement(&d->spare_said) <= 12)
+                    d3d12_log("[madeira-d3d12] ml1415 heap #%u from %s (spares left %ld, used %ld, made %ld, caller-blocking creates %ld)\n",
+                              d->ntheaps, from_spare ? "prefetch (no kernel allocation on this thread)" : "the caller",
+                              (long)d->nspare, (long)d->spare_used, (long)d->spare_made, (long)d->spare_sync_new);
                 d3d12_log("[madeira-d3d12] ml1072 texture heap #%u created (%llu MB; %lld MB in heaps, %ld small textures placed so far) "
                           "[ml1342 create=%lldus resident=%lldus total=%lldus]\n",
                           d->ntheaps, (unsigned long long)(hs >> 20), (long long)(d->hp_total_bytes >> 20), d->hp_textures,
@@ -15235,12 +15552,20 @@ static HRESULT mad_create_resource_ex(struct mad_device *d, D3D12_HEAP_TYPE heap
                                       struct mad_memheap *ph, UINT64 poff, int is_reserved);
 static HRESULT mad_create_resource(struct mad_device *d, D3D12_HEAP_TYPE heap_type,
                                    const D3D12_RESOURCE_DESC *desc, REFIID riid, void **out) {
-    return mad_create_resource_ex(d, heap_type, desc, riid, out, NULL, 0, 0);
+    /* ml1420: texture creation is the other invisible per-frame cost -- texture
+     * streaming on a menu change or a new view allocates and can grow a heap. */
+    LONGLONG fa0 = mad_fa_t0();
+    HRESULT fa_hr = mad_create_resource_ex(d, heap_type, desc, riid, out, NULL, 0, 0);
+    MAD_FA_ADD(g_fa_tex_us, fa0);
+    return fa_hr;
 }
 static HRESULT mad_create_resource_at(struct mad_device *d, D3D12_HEAP_TYPE heap_type,
                                       const D3D12_RESOURCE_DESC *desc, REFIID riid, void **out,
                                       struct mad_memheap *ph, UINT64 poff) {
-    return mad_create_resource_ex(d, heap_type, desc, riid, out, ph, poff, 0);
+    LONGLONG fa0 = mad_fa_t0();
+    HRESULT fa_hr = mad_create_resource_ex(d, heap_type, desc, riid, out, ph, poff, 0);
+    MAD_FA_ADD(g_fa_tex_us, fa0);
+    return fa_hr;
 }
 static HRESULT mad_create_resource_ex(struct mad_device *d, D3D12_HEAP_TYPE heap_type,
                                       const D3D12_RESOURCE_DESC *desc, REFIID riid, void **out,
@@ -15313,7 +15638,9 @@ static HRESULT mad_create_resource_ex(struct mad_device *d, D3D12_HEAP_TYPE heap
             && ti.sample_count <= 1) {   /* ml1072 */
             UINT64 hsz = 0, hal = 0, hoff = 0; int hidx;
             MTLDevice_heapTextureSizeAndAlign(d->mtl_device, &ti, &hsz, &hal);
-            if (hsz && hsz <= MAD_HP_MAX_TEX && (hidx = mad_hp_alloc(d, hsz, hal, &hoff)) >= 0) {
+            UINT64 max_tex = MAD_HP_MAX_TEX;
+            mad_hp_spare_cfg(NULL, &max_tex);   /* ml1415: heap-tex-max-mb, default 2 MB */
+            if (hsz && hsz <= max_tex && (hidx = mad_hp_alloc(d, hsz, hal, &hoff)) >= 0) {
                 r->texture = MTLHeap_newTextureAtOffset(d->theaps[hidx].heap, &ti, hoff);
                 if (r->texture) { r->hp_used = 1; r->hp_heap = (unsigned)hidx; r->hp_off = hoff; r->hp_size = hsz; InterlockedIncrement(&d->hp_textures); }
                 else { r->hp_used = 1; r->hp_heap = (unsigned)hidx; r->hp_off = hoff; r->hp_size = hsz; mad_hp_release(d, r); r->hp_used = 0; InterlockedIncrement(&d->hp_fallbacks); }
@@ -22106,7 +22433,15 @@ __declspec(dllexport) HRESULT WINAPI MadeiraD3D12CreateDevice(IUnknown *adapter,
     mad_quiet_log_init();   /* madeira-bcd quiet-log */
     HRESULT hr = device_QI((ID3D12Device *)d, riid, device);
     device_Release((ID3D12Device *)d);
-    if (SUCCEEDED(hr)) d3d12_log("[madeira-d3d12] device created: %s\n", MadeiraD3D12GetBuildMarker());
+    if (SUCCEEDED(hr)) {
+        d3d12_log("[madeira-d3d12] device created: %s\n", MadeiraD3D12GetBuildMarker());
+        /* ml1430: say which telemetry contract this build implements, so a log
+         * can be judged without disassembling the DLL. A build WITHOUT this line
+         * has the ml1430 window bug and its per-frame numbers are unusable
+         * (ml1140 will read "frames 1" and every ml11xx "per frame" value 0.0). */
+        d3d12_log("[perf] ml1430 report window active: ml1108/ml1140 cover a real "
+                  "5 s window (window clock decoupled from g_perf_t0)\n");
+    }
     return hr;
 }
 
