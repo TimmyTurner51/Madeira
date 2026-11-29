@@ -3686,8 +3686,35 @@ static void *ios_mach_exception_thread( void *arg )
                         ok = 1;
 
                     dprintf(STDERR_FILENO,
-                            "[int3-guest] guest_rip=0x%llx x28=0x%llx read=%d rev=ml554\n",
+                            "[int3-guest] guest_rip=0x%llx x28=0x%llx read=%d rev=ml554+ml2140\n",
                             (unsigned long long)grip, (unsigned long long)x28v, ok);
+                    /* Host x0..x30, printed whether or not the guest state is
+                     * readable. This used to live inside `if (ok)`, so the one
+                     * crash that most needed it -- a HOST abort whose x28 is
+                     * garbage, e.g. libsystem_platform's os_unfair_lock abort on a
+                     * TEB-less thread -- printed no registers at all. Nothing here
+                     * reads guest memory: bs is the host thread state, and FEX's
+                     * SRA mapping is not assumed anywhere in this file. */
+                    for (gi = 0; gi < 31; gi += 4)
+                        dprintf(STDERR_FILENO,
+                                "[int3-guest]   HOST x%-2d=0x%016llx x%-2d=0x%016llx "
+                                "x%-2d=0x%016llx x%-2d=0x%016llx\n",
+                                gi, (unsigned long long)bs.__x[gi],
+                                gi + 1, (unsigned long long)(gi + 1 < 31 ? bs.__x[gi + 1] : 0),
+                                gi + 2, (unsigned long long)(gi + 2 < 31 ? bs.__x[gi + 2] : 0),
+                                gi + 3, (unsigned long long)(gi + 3 < 31 ? bs.__x[gi + 3] : 0));
+                    for (gi = 0; gi < 31; gi++)
+                    {
+                        unsigned long long v = bs.__x[gi];
+                        char a[9]; int k;
+                        for (k = 0; k < 8; k++)
+                        { unsigned char c = (unsigned char)(v >> (8 * k)); a[k] = (c >= 32 && c < 127) ? c : '.'; }
+                        a[8] = 0;
+                        if (a[0] != '.' && a[1] != '.' && a[2] != '.')
+                            dprintf(STDERR_FILENO,
+                                    "[int3-guest]   ASCII x%d = \"%s\"  <== text in a register\n", gi, a);
+                    }
+
                     if (ok)
                     {
                         /* ml578: the GUEST register file — 16 entries, FEX order.
@@ -3705,28 +3732,6 @@ static void *ios_mach_exception_thread( void *arg )
                                     gn[gi + 1], (unsigned long long)gregs[gi + 1],
                                     gn[gi + 2], (unsigned long long)gregs[gi + 2],
                                     gn[gi + 3], (unsigned long long)gregs[gi + 3]);
-                        /* Host x0..x30 too: FEX's SRA mapping is not assumed anywhere
-                         * here, so print both and identify the value offline. */
-                        for (gi = 0; gi < 31; gi += 4)
-                            dprintf(STDERR_FILENO,
-                                    "[int3-guest]   HOST x%-2d=0x%016llx x%-2d=0x%016llx "
-                                    "x%-2d=0x%016llx x%-2d=0x%016llx\n",
-                                    gi, (unsigned long long)bs.__x[gi],
-                                    gi + 1, (unsigned long long)(gi + 1 < 31 ? bs.__x[gi + 1] : 0),
-                                    gi + 2, (unsigned long long)(gi + 2 < 31 ? bs.__x[gi + 2] : 0),
-                                    gi + 3, (unsigned long long)(gi + 3 < 31 ? bs.__x[gi + 3] : 0));
-                        for (gi = 0; gi < 31; gi++)
-                        {
-                            unsigned long long v = bs.__x[gi];
-                            char a[9]; int k;
-                            for (k = 0; k < 8; k++)
-                            { unsigned char c = (unsigned char)(v >> (8 * k)); a[k] = (c >= 32 && c < 127) ? c : '.'; }
-                            a[8] = 0;
-                            if (a[0] != '.' && a[1] != '.' && a[2] != '.')
-                                dprintf(STDERR_FILENO,
-                                        "[int3-guest]   ASCII x%d = \"%s\"  <== text in a register\n", gi, a);
-                        }
-
                         /* iOS-Madeira ml616 [brp-contain]: WHICH PartitionAlloc callsite
                          * asserted, and on WHAT value.
                          *

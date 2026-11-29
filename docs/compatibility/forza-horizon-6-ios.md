@@ -5935,11 +5935,32 @@ this tree never calls it directly, so the lock belongs to libc: malloc, dyld,
 libdispatch or libobjc. Nothing in the log forks (`fork`/`posix_spawn` count: 0),
 so the classic "child inherits a held libc lock" story is out.
 
-Next datum needed: the **lock address and its owner word**. The abort only
-receives the reason code in `w0`, so the pointer is in a callee-saved register at
-trap time; logging the full register set at the decline path identifies the lock,
-and the value of an `os_unfair_lock` names its owner. That is a decline-path
-diagnostic change plus one run, not a guess.
+**Decoded, 2026-11-29.** The reason code reaches `__crash_info` as `w0`, and the
+function stores a message pointer for it. Reading that pointer out of the device
+symbol file gives Apple's own words:
+
+```
+BUG IN CLIENT OF LIBPLATFORM: os_unfair_lock is corrupt, or owner thread exited without unlocking
+```
+
+The observed code is `w0=0x1e2f2`, which selects that branch (the other string,
+for codes above `0x40000`, is the shorter "is corrupt"). So this is **a thread
+that went away while holding an `os_unfair_lock`**, and the next thread to take
+that lock aborts. `[thread-stacks]` in the same run lists two ports with
+`pc=0x0 sp=0x0` — ports whose thread has no runnable state.
+
+Why the registers were missing: the host `x0..x30` dump at `[int3-guest]` lived
+inside `if (ok)`, where `ok` requires reading *guest* state through `x28`. Every
+host abort has `x28` garbage, so the dump was skipped exactly when it mattered.
+It now prints unconditionally (`rev=ml554+ml2140`), which is how the values above
+were obtained.
+
+The class of bug is now specific: a pthread in this runtime exits while owning a
+libc lock (`malloc`, `dyld`, `libdispatch`, `libobjc`). This tree has several
+`pthread_exit` paths (`server_ios.c`, `loader_ios.c:157`, `env_ios.c:2124`), any
+of which can leave a lock owned by a dead thread. Next: interpose
+`os_unfair_lock_lock`/`_unlock` to record (lock, owner) and print the last owner
+of the lock at the abort, which names the thread and therefore the exit path.
 
 ### 10.3 Also fixed today: the JIT alert tap
 
