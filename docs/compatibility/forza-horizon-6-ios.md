@@ -3430,7 +3430,9 @@ a FEX code buffer and each logged `Failed to mprotect last page of code
 buffer.` — 1,088 times in one session. Those guard pages exist to turn a
 code-buffer overrun into a fault; on iOS they never arm, so an overrun
 silently corrupts whatever follows the buffer instead. Not proven causal for
-this AV, but it removes the tripwire that would have caught it. Also, the
+this AV, but it removes the tripwire that would have caught it. **Retracted in
+§9.66: that line is an inverted success test, so those 1,088 are successes and
+the guard pages do arm. The tripwire was live, and it did not fire.** Also, the
 frame rate collapsed long before the crash: 60 -> 20 -> 9 -> 5.6 fps from
 15:16 to 15:21 with GPU only ~20 ms/frame (frames 50-80 ms => CPU-side), a
 lock convoy measured at 16 waiters (`[lock-orphan] ... 0x7c33d00108`) and 809
@@ -5374,3 +5376,55 @@ So the device run on unlock is: import `ml1441`, add `env.FEX_POOL_RETAIN=1` to 
 guest-container `madeira.cfg`, run, then `tools/fh6-run-verdict.py`. Its `adopted` count
 is the first thing to read: `0` means the migration never fired and the run proves
 nothing, which is exactly the verdict §9.64 added.
+
+### 9.66 The "failed to mprotect" line is inverted: on iOS the guard page is armed, not broken (2026-11-29, offline)
+
+§9.29 recorded that FEX's code-buffer guard pages "never arm" on iOS, on the evidence of
+`Failed to mprotect last page of code buffer.` appearing on every code-buffer creation.
+That inference is wrong, and the error is in a single return expression. The guard pages
+**do** arm, and the log line is a false alarm that fires precisely *because* the
+protection change succeeded.
+
+**The evidence chain, in order.**
+
+1. The arm64ec module is built by mingw, so `_WIN32` is defined and the
+   `AllocatorHooks.h:58` branch is the one compiled — not the POSIX `mprotect` branch.
+   Proven from the artifact, not the source: the module imports
+   `NtProtectVirtualMemory` and does **not** import `VirtualProtect`, which is exactly
+   mingw's shape of an inline `VirtualProtect` implemented over the ntdll call.
+2. The Windows implementation is `return ::VirtualProtect(Ptr, Size, prot, nullptr) == 0;`
+   (`AllocatorHooks.h:246`) while the POSIX one is `return ::mprotect(...) == 0;`
+   (`:287`). Win32 `VirtualProtect` returns **nonzero on success**; `mprotect` returns
+   0. So the POSIX line is right and the Windows line returns `true` on *failure*.
+3. Wine agrees on the convention: `VirtualProtectEx` is
+   `return set_ntstatus(NtProtectVirtualMemory(...))` (`wine/dlls/kernelbase/memory.c:569`),
+   i.e. FALSE only on failure.
+4. Both callers read `true` as success and log on `false` (`CPUBackend.cpp:549`,
+   `ThreadPoolAllocator.h:423`). So the message is printed when the call returned TRUE —
+   when the page *was* made `PAGE_NOACCESS`.
+5. Therefore every occurrence is a **success**: the 1,088 §9.29 counted in the
+   15:13–15:27 session, the 454 §9.30 counted in the later one, and the 32–36 in each
+   of the stored runs under `Madeira/.device-runs`.
+
+**Provenance: this is upstream's bug, not Madeira's.** The line arrives with
+`d19b57a52` (Ryan Houdek, 2024-05-10, "Get rid of DeferredSignalFaultAddress and use the
+InterruptFaultPage"). It has been in every Windows build since, which is why nobody on
+Linux ever saw it: the POSIX branch has the right operator.
+
+**What it does and does not change.** The protection change itself still happens — the
+API is called either way, and `Core.cpp:858` ignores the result entirely — so no memory
+protection behaviour is wrong. The entire effect is on *diagnostics*, and it is
+backwards in both directions: a genuine failure is silent, and a success is reported as
+a failure. That matters for this campaign in two ways. The tripwire that §9.29 wrote off
+was live, so it did not fire during the Settings access violation, which narrows that
+crash away from a code-buffer overrun instead of leaving the question open. And §9.29's
+"never arm" conclusion is inverted, though §9.30's separate ruling-out of the tripwire
+as a *hitch* cause survives untouched: it argued from the count not correlating with
+which windows hitched, and that argument does not depend on the sign.
+
+**Not fixed in this turn, deliberately.** A one-character correction (`== 0` → `!= 0`)
+would make the line trustworthy, but shipping it inside `ml1441` would put a second
+variable in the retention A/B, and this campaign has already been burned by exactly that
+(the upscaler confound, the L1 config confound). It belongs in its own patch and its own
+package, and it should go upstream, because on a native Windows host the tripwire is
+currently missing without any diagnostic — the opposite of what a guard page is for.
