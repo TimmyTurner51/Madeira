@@ -943,11 +943,27 @@ static void madeira_apply_wcp_components(NSFileManager *fm, NSString *prefix, BO
         NSArray *layout = component[@"layout"];
         if (![layout isKindOfClass:[NSArray class]]) continue;
         for (NSDictionary *item in layout) {
-            if (![item isKindOfClass:[NSDictionary class]]) { failed++; continue; }
+            if (![item isKindOfClass:[NSDictionary class]]) {
+                /* ml1432: a bare `failed` count cannot be acted on -- "4 links, 1
+                 * failed" was reported for weeks with no way to tell which of the
+                 * four overrides was missing. Name the entry and the reason. */
+                dprintf(STDERR_FILENO, "[wcp] link failed in %s: layout entry is not a dictionary\n", identifier.UTF8String);
+                failed++; continue;
+            }
             NSString *source = item[@"source"], *dest = item[@"dest"];
-            if (![source isKindOfClass:[NSString class]] || ![dest isKindOfClass:[NSString class]]) { failed++; continue; }
+            if (![source isKindOfClass:[NSString class]] || ![dest isKindOfClass:[NSString class]]) {
+                dprintf(STDERR_FILENO, "[wcp] link failed in %s: source/dest not strings (source=%s dest=%s)\n",
+                        identifier.UTF8String,
+                        [source isKindOfClass:[NSString class]] ? source.UTF8String : "(missing)",
+                        [dest isKindOfClass:[NSString class]] ? dest.UTF8String : "(missing)");
+                failed++; continue;
+            }
             if (!source.length || [source hasPrefix:@"/"] || [source containsString:@".."] ||
-                !dest.length || [dest containsString:@".."]) { failed++; continue; }
+                !dest.length || [dest containsString:@".."]) {
+                dprintf(STDERR_FILENO, "[wcp] link failed in %s: unsafe path source=%s dest=%s\n",
+                        identifier.UTF8String, source.UTF8String, dest.UTF8String);
+                failed++; continue;
+            }
             NSString *file = [directory stringByAppendingPathComponent:source];
             // Packages installed before the layout recorded a bare path wrote
             // "payload/..." here, but the staging payload directory is what
@@ -956,7 +972,11 @@ static void madeira_apply_wcp_components(NSFileManager *fm, NSString *prefix, BO
             if (![fm fileExistsAtPath:file] && [source hasPrefix:@"payload/"]) {
                 file = [directory stringByAppendingPathComponent:[source substringFromIndex:8]];
             }
-            if (![fm fileExistsAtPath:file]) { failed++; continue; }
+            if (![fm fileExistsAtPath:file]) {
+                dprintf(STDERR_FILENO, "[wcp] link failed in %s: source missing on disk (%s -> %s)\n",
+                        identifier.UTF8String, source.UTF8String, file.UTF8String);
+                failed++; continue;
+            }
 
             BOOL is_sysarm64ec = [dest hasPrefix:@"${sysarm64ec}/"];
             NSString *resolved = [dest stringByReplacingOccurrencesOfString:@"${aarch64}"
@@ -982,9 +1002,17 @@ static void madeira_apply_wcp_components(NSFileManager *fm, NSString *prefix, BO
                     break;
                 }
             }
-            if (!folder || ![resolved hasPrefix:@"/"]) { failed++; continue; }
+            if (!folder || ![resolved hasPrefix:@"/"]) {
+                dprintf(STDERR_FILENO, "[wcp] link failed in %s: unresolvable dest token (dest=%s resolved=%s)\n",
+                        identifier.UTF8String, dest.UTF8String, resolved.UTF8String);
+                failed++; continue;
+            }
             NSString *name = [resolved substringFromIndex:1];
-            if (!name.length || [name containsString:@"/"]) { failed++; continue; }
+            if (!name.length || [name containsString:@"/"]) {
+                dprintf(STDERR_FILENO, "[wcp] link failed in %s: dest must be a flat filename (dest=%s)\n",
+                        identifier.UTF8String, dest.UTF8String);
+                failed++; continue;
+            }
 
             NSString *farm = [windows stringByAppendingPathComponent:folder];
             [fm createDirectoryAtPath:farm withIntermediateDirectories:YES attributes:nil error:nil];
@@ -1011,7 +1039,11 @@ static void madeira_apply_wcp_components(NSFileManager *fm, NSString *prefix, BO
                     }
                 }
             }
-            else failed++;
+            else {
+                dprintf(STDERR_FILENO, "[wcp] link failed in %s: symlink refused (%s -> %s)\n",
+                        identifier.UTF8String, target.UTF8String, file.UTF8String);
+                failed++;
+            }
         }
         active++;
     }
