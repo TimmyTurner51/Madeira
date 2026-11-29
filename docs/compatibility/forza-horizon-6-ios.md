@@ -4068,3 +4068,62 @@ attempt 1 misses the library, attempt 2 reaches the UI and then
 `Madeira reports JIT is unavailable` — the behaviour the operator described as
 "when Madeira opens and after a while of sitting there, it loses JIT". Restarting
 both apps on retry (see the harness fix) is necessary but not sufficient.
+
+### 9.42 CORRECTION: the "startup stall" is a `COMCTL32.345` abort reached after JIT-pool exhaustion (§9.41's image race is downstream, not the cause)
+
+§9.41 concluded the fixed-base image window was the cause. That was wrong, and
+this supersedes it. The window retire is real, but it happens *after* the process
+has already decided to exit — it is teardown noise, not the trigger. The evidence
+in the same logs, in order:
+
+```
+[CB_SUMMARY] ... Present #1, Present #2, Present #3      <- exactly the 3 presents
+[jit-pool] EXHAUSTED (image 0x71dcba0000+0xa0000): want=0xa4000
+           bump=0x2dfd8000/0x30000000 tail_resv=0x2000000 freelist=0 — FAILING the load
+[jit-pool] L"...\sysx64\windows.gaming.input.dll": no JIT-pool copy for executable
+           section .text -- the load fails with STATUS_NO_MEMORY
+wine: Call from 000000017748A724 to unimplemented function COMCTL32.dll.345, aborting
+[std-handles] ml662 at-terminate peb=0x104af0000
+[srv-kill] kill_thread tid=00f0 pid=00ec violent=1      <- 316 threads, 250 ms
+```
+
+**Causal chain:**
+
+1. The JIT pool fills to **736 MB of 768 MB** (`bump=0x2dfd8000/0x30000000`,
+   `freelist=0`) within ~24 s.
+2. `windows.gaming.input.dll` — the gamepad API — cannot get a pool copy and its
+   load fails with `STATUS_NO_MEMORY`.
+3. FH6 takes an error path that calls **`COMCTL32.dll.345`**, which is
+   `TaskDialogIndirect`. The base `dlls/comctl32/comctl32.spec` has 71 entries and
+   no ordinal 345; only `dlls/comctl32_v6/comctl32_v6.spec:65` defines it
+   (`345 stdcall -ordinal TaskDialogIndirect(ptr ptr ptr ptr)`). The process loaded
+   the base comctl32, so the call is unimplemented.
+4. Wine's unimplemented-function path **aborts the process**. Exit code 1.
+5. ~316 threads are torn down in 250 ms (`cpu=472 (thr 348)` at +24.20 s →
+   `cpu=33 (thr 32)` at +24.45 s). The main image is unmapped as part of that
+   teardown, which is where §9.41's `HELD NOT_READY` fault appears.
+
+**How this was separated from coincidence.** Two candidate causes were tested and
+rejected:
+
+- `GraphicsCommandList QueryInterface refused: {5b2662fb-...}` is the last D3D12
+  line before the abort, and looks causal. It is not: it appears **21 times in
+  the run that reached the world** (77 report windows) and 16 times here. It is
+  routine noise from the vendor-extension query.
+- The abort itself appears **exactly once** in the failing run and **never** in
+  the working run.
+
+**JIT-pool exhaustion is the differentiator**, not the pool's size: every run
+allocates the same `Allocating 896MB JIT pool`, and the working run never prints
+`bump=`. The failing run consumes 736 MB by t+24 s. Note `env.MADEIRA_X64_IMAGE_NOCOPY=0`
+is in both configs, so x64 images are taking pool copies.
+
+So there are two defects, in priority order:
+
+1. **Pool consumption** — the primary. Until a 184 MB guest plus its DLLs fits,
+   `windows.gaming.input.dll` fails and the game has no gamepad, which is
+   unplayable even if it survived.
+2. **`COMCTL32.345` aborts the process** — a UI-only API. Wine's abort is
+   catastrophic for a shipping title; a missing task dialog should degrade to a
+   failure return, not take the process down. Fixing this alone stops the abort
+   but does **not** restore gamepad input, so it is defence, not the cure.
