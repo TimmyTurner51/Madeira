@@ -5980,3 +5980,111 @@ now share `tools/local/jit-alert.sh`: measured centre, verified, retried, driven
 by `iosdev ps` (0.85 s) rather than `iosdev see` (1.5 s).
 `tests/host/check-jit-alert-tap.py` runs the real loop against a fake device
 (23 checks, 4 mutants die) and caught two bugs in the helper before it shipped.
+
+## 11. The 2026-11-29 stall: a destroyed `madeira.cfg`, found by reconstructing it from the log
+
+Between 09:14 and 11:36 the game went from presenting 9,731 frames in 301 s to
+**never presenting a single frame**, dying at ~38 s. Every run in that window
+died the same way, and none of the things blamed for it were responsible.
+
+### 11.1 What was actually wrong
+
+The `madeira.cfg` in the guest container was not the working file. Every launch
+prints its *effective* settings on one line (`[madeira.cfg] k=v …`), which is
+what makes this recoverable — the working run's own log still contains the
+configuration it used. Diffing the 09:14 run's line against the 11:36 one:
+
+| key | working (09:14) | broken (11:36) |
+|---|---|---|
+| `default-buffer-swap` | `1` | `0` |
+| `swap-images` | `1` | `0` |
+| `f6-rar` | `1` | `0` |
+| `fence-chain` | `6` | `1` |
+| `barrier-render` | `0` | `1` |
+| `env.FEX_DYNAMICL1CACHE` | `1` | `0` |
+| `env.MADEIRA_SWAP_MIN_KB` | `64` | `512` |
+| `env.MADEIRA_BLOCK_RING` / `CS_X64` / `MEM_X64` / `SRW_X64` / `SYNC_LEAN` / `TLS_X64` | all `1` | **all absent** |
+| `env.FEX_CODE_BUDGET_MB` | absent | `128` |
+
+The broken file had 84 keys; the working one had 87 plus the `*_X64` fast paths.
+The restore was mechanical and evidence-based: parse the working run's
+`[madeira.cfg]` line back into `key = value` lines and push that file. No value
+was invented.
+
+### 11.2 The 2×2 that isolates it
+
+Each row is one device run, everything else identical (`ml1449` chaining FEX,
+ml1438, D3D12-v7, FH6-iOS-1.9):
+
+| config | retention | presents | session | lock aborts | wild-ptr faults |
+|---|---|---|---|---|---|
+| broken | off | **0** | 38 s (died) | 5 | 10 |
+| broken | — | 0 | 38 s (died) | 5 | 0 |
+| restored | **on** | **0** | 38 s (died) | 5 | 10 |
+| restored | off | **600** | **294 s** | **0** | **0** |
+
+Two independent ways back into the same failure: the destroyed config, and
+`FEX_POOL_RETAIN=1` on top of a good config. Both produce the identical
+signature — no presents, a wild-pointer fault storm inside libobjc, then the
+`os_unfair_lock` abort. With the restored config *and* retention off, the run
+presents at 36-40 fps (+356 to +403 per 10 s) for five minutes with none of it.
+
+### 11.3 Why retention re-broke it
+
+`fh6-run-verdict.py` refused the run on its own, before any of this was
+understood:
+
+```
+the LIVE retained arena count EXCEEDED its budget, so the bound is not being
+enforced; this is the unbounded shape that starved the image loader (9.68)
+bound: live=45 arenas(cumulative)=16 budget=16
+```
+
+So `ml1449` carries the **unbounded** retention shape. §9.68 already showed
+that shape starving the image pool; the consequence recorded here is worse than
+starvation — it also tears libobjc's data structures apart. Retention stays off.
+
+### 11.4 The crash, attributed
+
+`[host-fault]` used to print a pc and nothing else. It now prints the thread and
+an 8-frame `dladdr` fp walk (`rev=ml2141`), which required moving the host
+register dump out of the guest-state guard — it had been nested inside
+`if (ok)`, and `ok` needs guest state through `x28`, so every host abort (whose
+`x28` is garbage) printed no registers at all.
+
+That turned "a non-guest thread died" into a named subsystem:
+
+```
+[host-fault]   thread "<unnamed>" tid=128003
+[host-fault]   bt[0] libobjc.A.dylib`objc_lookUpImpOrForward+0x98
+[host-fault]   bt[1] libobjcMsgSend.dylib`<redacted>+0x44
+[host-fault]   bt[2..5] RenderBox.framework`<redacted>
+[host-fault]   bt[6..7] libdispatch.dylib`<redacted>
+```
+
+and the accompanying faults are `UNMAPPED AT ENTRY (wild pointer)` at
+`pc=0x19e0c030c`, also libobjc. So the failure is **libobjc's own data being
+corrupt in this process**, reached from SwiftUI's RenderBox on a dispatch queue.
+It is a *symptom*: with the config restored and retention off, both the faults
+and the abort vanish completely (0 and 0).
+
+### 11.5 Exonerated by A/B, with evidence
+
+- **`0004` chained growth is not the cause.** `FEX_CHAIN_GROWTH=0` on the same
+  binary, same config: still 2 lock aborts, still 0 presents.
+- **`0002` / `ml1442` (no `0004` at all) is not the cause.** 5 aborts, 0
+  presents, 0 rollovers.
+- **Memory footprint is not the cause.** The stalled run reached 4.4 GB and the
+  restored run 2.4 GB, but the same restored config with retention on failed
+  again at the same 38 s.
+- **The lock abort is not the cause of the stall.** It happens after it: the
+  `[stall] ml1304 … presented nothing for 10.0 s` line is ~1,100 lines earlier,
+  and the process then dies 11 lines after the last abort.
+
+### 11.6 What is left
+
+The working baseline still hitches hard: worst frames in the 294 s session were
+**2976.6 ms, 1376.8 ms, 926.4 ms, 763.9 ms**, and every one reports
+`gpu done this frame 1.6-5.4 ms, cpu-wait 0.0-0.1 ms`. The GPU finishes in single
+digits; the time is spent before submission. That is the §9.70 conclusion again
+(guest CPU, dominated by translation), and it is where the FPS work continues.

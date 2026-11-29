@@ -11896,14 +11896,53 @@ static int ios_fault_is_foreign( const void *pc, const void *addr )
  * interrupted thread may hold the malloc lock, so NOTHING here may allocate or
  * hit an unbound lazy stub), then restore the default disposition so the OS
  * reports honestly instead of us spinning forever inside our own handler. */
-static void ios_decline_foreign_fault( int sig, const void *pc, const void *addr )
+static void ios_decline_foreign_fault( int sig, const void *pc, const void *addr, void *fp )
 {
     static int declined_n;
     if (declined_n < 8)
     {
         declined_n++;
         dprintf( 2, "[host-fault] sig=%d pc=%p addr=%p on a NON-guest thread — declining to adopt "
-                    "(would have deadlocked in our own handler) rev=ml481\n", sig, pc, addr );
+                    "(would have deadlocked in our own handler) rev=ml2141\n", sig, pc, addr );
+
+        /* ml2141: WHO is this. A foreign fault used to print its pc and nothing
+         * else, so an abort inside Apple's own code could not be attributed to a
+         * subsystem -- and the libsystem_platform os_unfair_lock abort
+         * ("corrupt, or owner thread exited without unlocking") needs exactly
+         * that attribution. Rows 0-1 of the fp walk are this handler, so start
+         * at the caller's own fp and print frames 2..7 with dladdr names.
+         * dladdr does not allocate; pthread_getname_np neither. */
+        {
+            char nm[64] = {0};
+            if (pthread_getname_np( pthread_self(), nm, sizeof nm ) != 0 || !nm[0])
+                snprintf( nm, sizeof nm, "<unnamed>" );
+            dprintf( 2, "[host-fault]   thread \"%s\" tid=%llu\n", nm,
+                     (unsigned long long)pthread_mach_thread_np( pthread_self() ));
+        }
+        {
+            uintptr_t f = (uintptr_t)fp;
+            int i;
+            for (i = 0; i < 8 && f > 0x1000; i++)
+            {
+                uintptr_t rec[2] = {0, 0};
+                vm_size_t got = 0;
+                if (vm_read_overwrite( mach_task_self(), (vm_address_t)f, sizeof(rec),
+                                       (vm_address_t)rec, &got ) != KERN_SUCCESS ||
+                    got != sizeof(rec) || rec[1] <= 0x1000)
+                    break;
+                {
+                    Dl_info di;
+                    if (dladdr( (void *)(rec[1] - 1), &di ) && di.dli_sname)
+                        dprintf( 2, "[host-fault]   bt[%d] %p %s`%s+0x%llx\n", i,
+                                 (void *)rec[1], di.dli_fname ? di.dli_fname : "?",
+                                 di.dli_sname,
+                                 (unsigned long long)((uintptr_t)rec[1] - (uintptr_t)di.dli_saddr));
+                    else
+                        dprintf( 2, "[host-fault]   bt[%d] %p ?`?\n", i, (void *)rec[1] );
+                }
+                f = rec[0];
+            }
+        }
     }
     signal( sig, SIG_DFL );
 }
@@ -12324,7 +12363,7 @@ static void segv_handler( int signal, siginfo_t *siginfo, void *sigcontext )
      * ios_make_wine_logging_safe() itself is the call that deadlocked in ml480. */
     if (ios_fault_is_foreign( (void *)PC_sig( context ), siginfo->si_addr ))
     {
-        ios_decline_foreign_fault( signal, (void *)PC_sig( context ), siginfo->si_addr );
+        ios_decline_foreign_fault( signal, (void *)PC_sig( context ), siginfo->si_addr, (void *)FP_sig( context ) );
         return;
     }
     dbg_ok = ios_make_wine_logging_safe();
@@ -15404,7 +15443,7 @@ static void bus_handler( int signal, siginfo_t *siginfo, void *sigcontext )
      * ios_fault_is_foreign(). Must precede ios_make_wine_logging_safe(). */
     if (ios_fault_is_foreign( (void *)PC_sig( (ucontext_t *)sigcontext ), siginfo->si_addr ))
     {
-        ios_decline_foreign_fault( signal, (void *)PC_sig( (ucontext_t *)sigcontext ), siginfo->si_addr );
+        ios_decline_foreign_fault( signal, (void *)PC_sig( (ucontext_t *)sigcontext ), siginfo->si_addr, (void *)FP_sig( (ucontext_t *)sigcontext ) );
         return;
     }
     ios_make_wine_logging_safe();   /* ml375: before any ERR/WARN — see helper */
@@ -16626,7 +16665,7 @@ static void trap_handler( int signal, siginfo_t *siginfo, void *sigcontext )
      * adopting it wedged the app. Check before any logging or save_context. */
     if (ios_fault_is_foreign( (void *)PC_sig( context ), siginfo->si_addr ))
     {
-        ios_decline_foreign_fault( signal, (void *)PC_sig( context ), siginfo->si_addr );
+        ios_decline_foreign_fault( signal, (void *)PC_sig( context ), siginfo->si_addr, (void *)FP_sig( context ) );
         return;
     }
     ios_track_signal( signal, context );
@@ -16802,7 +16841,7 @@ static void abrt_handler( int signal, siginfo_t *siginfo, void *sigcontext )
      * alone; a guest abort still comes from the pool or a guest band. */
     if (ios_fault_is_foreign( (void *)PC_sig( (ucontext_t *)sigcontext ), NULL ))
     {
-        ios_decline_foreign_fault( signal, (void *)PC_sig( (ucontext_t *)sigcontext ), NULL );
+        ios_decline_foreign_fault( signal, (void *)PC_sig( (ucontext_t *)sigcontext ), NULL, (void *)FP_sig( (ucontext_t *)sigcontext ) );
         return;
     }
     ios_track_signal( signal, sigcontext );
