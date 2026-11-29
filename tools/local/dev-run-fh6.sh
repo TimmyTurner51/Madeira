@@ -112,66 +112,67 @@ PY
     fi
 fi
 
-echo "== locating Forza Horizon 6 in the library"
-# DO NOT SCROLL FIRST. Measured: on a fresh Madeira start FH6 is the FIRST game in
-# the list and the list is already at the top, so the row is on the very first
-# screen. An earlier version of this script swiped up to six times while looking
-# for it, which walked the grid straight past the F's and then reported "no FH6 row
-# on screen" -- a locator that destroys the thing it is looking for.
+# ---------------------------------------------------------------------------
+# Locating FH6 in the library: PINNED TAPS. No scrolling, no OCR rotation.
 #
-# So: look, wait, look again. If it is genuinely absent, scroll UP (back toward the
-# top) and look again, which is the only direction that can recover from a list left
-# scrolled by a previous run.
-found=""
-try_find() {
-    local s="$1" line
-    line=$(printf '%s\n' "$s" | grep -iE '  Forza Horizon 6$' | head -1)
-    [ -z "$line" ] && return 1
-    local y ay ax art
-    y=$(printf '%s\n' "$line" | awk '{print $2}' | tr -d ',')
-    art=$(printf '%s\n' "$s" | grep -iE '  (FORZA|HORIZON 6)$' | head -1)
-    if [ -n "$art" ]; then
-        ay=$(printf '%s\n' "$art" | awk '{print $2}' | tr -d ',')
-        ax=$(printf '%s\n' "$art" | awk '{print $1}' | tr -d ',')
-        if [ "$ay" -gt $((y - ROW)) ] && [ "$ay" -lt $((y + ROW)) ]; then
-            found="$ax $ay"; echo "verified row: $line (y=$y) cover at $found"; return 0
-        fi
-    fi
-    # Title is there but the wordmark was not OCR'd as a separate box: tap the title.
-    found=$(printf '%s' "$line" | awk '{print $1" "$2}' | tr -d ',')
-    echo "verified row by title only: $line -> tap $found"
-    return 0
-}
+# These are the two coordinates verified end-to-end on this device with physical
+# iosdev taps, and they are the same pair pinned in fh6-worldload.sh. The rule
+# stated there applies here unchanged: DO NOT MODIFY THEM while landscape
+# orientation is set, and do not substitute OCR-derived or rotated coordinates.
+#
+# This section used to locate the row by OCR and, whenever the exact string
+# "Forza Horizon 6" was not on screen, swipe down before swiping back up. That is
+# a locator that destroys the thing it is looking for: the library starts at the
+# top, so the FH6 cell is on the FIRST screen. Measured 2026-11-29 -- the OCR of a
+# perfectly good library reported the "FORZA" wordmark but not the title line, so
+# the loop scrolled twice into the store and then aborted with "no FH6 row on
+# screen" while the cell was sitting right there.
+#
+# The guards below are the contract: never send the cell tap unless the screen is
+# provably the library with a visible FORZA tile, and never send Play unless the
+# sheet is provably FH6's and really has a Play control.
+# ---------------------------------------------------------------------------
+FH6_CELL_X=221 FH6_CELL_Y=500
+FH6_PLAY_X=280 FH6_PLAY_Y=610
 
-# Convert screenshot OCR coordinates to device-portrait tap coordinates (1206x2622).
-# When Madeira opens in landscape-right (2622x1206), iosdev see returns landscape
-# pixels scaled to 1206x554 or full 2622x1206; detect actual orientation via a probe shot.
-_is_landscape() {
-    local tmp=/tmp/_fh6_orient.png w h
-    iosdev shot "$tmp" >/dev/null 2>&1 || return 1
-    w=$(sips -g pixelWidth "$tmp" 2>/dev/null | awk '/pixelWidth/{print $2}')
-    h=$(sips -g pixelHeight "$tmp" 2>/dev/null | awk '/pixelHeight/{print $2}')
-    [ "${w:-0}" -gt "${h:-0}" ]
-}
+echo "== locating Forza Horizon 6 in the library (pinned cell, no scrolling)"
+s=$(see)
+if printf '%s\n' "$s" | grep -qiE 'This run started without a debugger|JIT could not be set up'; then
+    echo "ABORT: Madeira reports JIT is unavailable; a tap would only start a JIT-less run." >&2
+    exit 3
+fi
 
-tap_ocr() {
-    local ox="$1" oy="$2"
-    if _is_landscape; then
-        # Landscape-right (2622x1206): OCR coords are in landscape space (scale 2622/1206 if needed)
-        local tmp=/tmp/_fh6_orient.png w h px py
-        w=$(sips -g pixelWidth "$tmp" 2>/dev/null | awk '/pixelWidth/{print $2}')
-        h=$(sips -g pixelHeight "$tmp" 2>/dev/null | awk '/pixelHeight/{print $2}')
-        # iosdev see normalizes width to 1206 (so landscape 2622x1206 -> 1206x555)
-        local lx ly
-        lx=$(( ox * w / 1206 ))
-        ly=$(( oy * w / 1206 ))
-        px=$(( h - ly ))
-        py=$lx
-        iosdev tap "$px" "$py" >/dev/null 2>&1
-    else
-        iosdev tap "$ox" "$oy" >/dev/null 2>&1
+if printf '%s\n' "$s" | grep -qi 'Game details'; then
+    echo "   already on the details sheet"
+else
+    # 'Search your library' is the library's own header; '  FORZA$' is the tile's
+    # wordmark, which is what the OCR actually reports. Both are required because a
+    # store page can carry "FORZA" as well, and tapping artwork on a store page
+    # goes nowhere.
+    if ! printf '%s\n' "$s" | grep -qi 'Search your library' || ! printf '%s\n' "$s" | grep -qE '  FORZA$'; then
+        echo "ABORT: Madeira library with a visible FORZA tile not confirmed; no tap sent." >&2
+        printf '%s\n' "$s" | head -12 >&2
+        exit 2
     fi
-}
+    echo "   tapping the verified FH6 cell at ($FH6_CELL_X,$FH6_CELL_Y)"
+    iosdev tap "$FH6_CELL_X" "$FH6_CELL_Y" || exit 2
+    sleep 3
+    s=$(see)
+fi
+
+# `  play$` is matched case-INSENSITIVELY on purpose: the OCR renders this control
+# as "play", and a case-sensitive guard once aborted a perfectly good details sheet
+# without ever sending the Play tap.
+if ! printf '%s\n' "$s" | grep -qi 'Game details' \
+   || ! printf '%s\n' "$s" | grep -qi 'Forza Horizon 6' \
+   || ! printf '%s\n' "$s" | grep -qiE '  play$'; then
+    echo "ABORT: FH6 details sheet and its Play control were not both confirmed; no Play tap sent." >&2
+    printf '%s\n' "$s" | head -14 >&2
+    exit 2
+fi
+echo "   tapping the verified FH6 Play control at ($FH6_PLAY_X,$FH6_PLAY_Y)"
+iosdev tap "$FH6_PLAY_X" "$FH6_PLAY_Y" || exit 2
+sleep 3
 
 # Tap the A button of Madeira's built-in "Xbox controller" touch layout.
 #
@@ -302,70 +303,6 @@ drive_into_game() {
     echo "== menus never settled after ${1:-10} looks; continuing anyway"
     return 0
 }
-
-scroll_down() {
-    if _is_landscape; then
-        iosdev swipe 200 1300 900 1300 >/dev/null 2>&1
-    else
-        iosdev swipe 600 2000 600 900 >/dev/null 2>&1
-    fi
-}
-
-scroll_up() {
-    if _is_landscape; then
-        iosdev swipe 900 1300 200 1300 >/dev/null 2>&1
-    else
-        iosdev swipe 600 1100 600 2100 >/dev/null 2>&1
-    fi
-}
-
-for attempt in 1 2 3 4 5 6; do
-    cur=$(see)
-    try_find "$cur" && break
-    if [ $attempt -eq 1 ]; then
-        # Ensure Steam filter pill is selected if visible
-        steam=$(printf '%s\n' "$cur" | grep -E '  Steam$' | head -1)
-        if [ -n "$steam" ]; then
-            tap_ocr $(printf '%s' "$steam" | awk '{print $1" "$2}' | tr -d ',')
-            sleep 1
-            cur=$(see)
-            try_find "$cur" && break
-        fi
-        scroll_down
-    elif [ $attempt -eq 2 ] || [ $attempt -eq 3 ]; then
-        scroll_down
-    else
-        scroll_up
-    fi
-    sleep 2
-done
-
-if [ -z "$found" ]; then echo "ABORT: no FH6 row on screen; nothing was tapped." >&2; exit 2; fi
-tap_ocr $found
-sleep 3
-
-echo "== opening the game details sheet"
-s=$(see)
-if ! printf '%s\n' "$s" | grep -qi 'Game details'; then
-    # A single tap on the cover sometimes just focuses it; the title row opens it.
-    tap_ocr $(printf '%s\n' "$s" | grep -iE '  Forza Horizon 6$' | head -1 | awk '{print $1" "$2}' | tr -d ',')
-    sleep 3
-    s=$(see)
-fi
-if ! printf '%s\n' "$s" | grep -qi 'Forza Horizon 6'; then
-    echo "ABORT: details sheet does not name Forza Horizon 6:" >&2
-    printf '%s\n' "$s" | head -12 >&2
-    exit 2
-fi
-
-play=$(printf '%s\n' "$s" | grep -iE '  Play$' | head -1)
-if [ -z "$play" ]; then
-    echo "ABORT: details sheet is up but has no Play button" >&2
-    printf '%s\n' "$s" | head -14 >&2
-    exit 2
-fi
-echo "tapping Play at $(printf '%s' "$play" | awk '{print $1", "$2}' | tr -d ',')"
-tap_ocr $(printf '%s' "$play" | awk '{print $1" "$2}' | tr -d ',')
 
 echo "== waiting ${WAIT}s for the run to develop"
 sleep "$WAIT"
