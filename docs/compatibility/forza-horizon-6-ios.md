@@ -4471,3 +4471,76 @@ and a run with nothing over the threshold prints no spike line at all.
 Packages: `dist/ml1436-spread-pe.wcp` (332K) and `dist/ml1436-spread-dxil-native.wcp`
 (52K). Requires `replay-split = 1` in `madeira.cfg` (env blocks in a `.wcp` are
 inert, §9.40). Read it with `tools/local/fh6-hitch-summary.py`.
+
+### 9.50 The barrier cost is NOT render-pass churn — the counters say 1 per frame (2026-11-29, offline)
+
+§9.48 guessed that the 4.87 µs barrier was encoder turnover: a barrier in
+`fence-chain=6` ends an open compute/blit encoder or closes an unsynced render
+pass. The per-frame counters that would have shown this were already in the log
+and contradict it:
+
+```
+[perf] ml1134 fence-chain 6 per frame: 229.3 encoders, 214.3 synced
+  (5.1 for a shared attachment), 15.1 overlapped; 0.0 compute encoders kept
+  open at a barrier; 1.0 overlapped render passes closed at a barrier; 5.0 joins
+```
+
+**One** render pass closing per frame, and **zero** compute encoders kept open,
+cannot cost 1.32 ms across 271 barrier batches. The census line gives the real
+shape:
+
+```
+[perf] ml1137 barrier census per frame: entries read->read 212.5, rt/depth->read
+  75.6, copy->read 40.4, uav 384.8, ->write/common/alias 514.4; barrier-caused
+  syncs 158.5, of which a state-aware rule needs none 0.0, a subset 17.5, all 141.1
+```
+
+So there are **1228 barrier entries per frame in 271 batches** (4.5 each), and
+141 of 158 barrier-caused syncs wait on *every* pending encoder. That is where the
+barrier time goes: the sync, not the pass close. Two consequences:
+
+* `uav 384.8` entries are the largest class by count, and `f7_need` ORs a bit into
+  the pending mask for **every** pending encoder for each of them — so this is the
+  hot loop inside the barrier handler.
+* `read->read 212.5` entries can never be a sync point in D3D12, but `f6-rar`
+  (the opt-in that skips them) is **off by default**, so they set `f6_sync_needed`
+  like any other barrier. That is the one barrier change with a spec-clean argument
+  behind it, and it is already implemented — it has simply never been run.
+
+I am retiring the §9.48 "encoder turnover" explanation. The number that decides
+between the remaining candidates is whether the sync or the census loop dominates,
+which needs the split (`draw max … barrier max …`) that `ml1436` prints.
+
+### 9.51 `ml1437`: the Reset wait is Madeira's own queue latency, and its AGE decides the fix (2026-11-29, built, not yet run)
+
+`list_Reset` blocks until the submission worker has replayed the list: 5.5 ms
+median per frame. The ml1120 line reports the wait, which proves the replay is
+late but not why, and two causes need opposite fixes:
+
+* the game resets a list microseconds after submitting it, so the worker never had
+  a chance → **drain the queue on the waiting thread**;
+* the list is a whole frame old, so the worker is behind the submit rate → **add
+  throughput or buffering depth**.
+
+The worker is only 27 % busy (10.4 ms of a 38.7 ms frame) and each job is 0.68 ms,
+so 1.6 ms per wait is about **2.4 jobs of queue depth** — consistent with the
+second cause, but that is inference, not measurement. `ml1437` stamps the list
+when the worker is handed it and reports the age at the wait:
+
+```
+[perf] ml1437 reset latency per frame: 3.4 waits, submission age 31.20 ms
+  max 88.00 ms, blocked 5.50 ms 18% of age
+```
+
+18 % of the age, on a frame-sized age, means the worker is behind → depth or
+throughput. A high share on a microsecond age would mean drain-inline instead. The
+measurement is gated on `replay-split`, so the default path is unchanged.
+
+One bug worth recording: the first version read the blocked total **after** the
+line that clears it, and would have printed a confident `0.00 ms` — the same class
+of failure as the ml1430 report-window regression, and invisible in a log that
+otherwise looks correct. `tests/host/check-reset-latency.py` pins the ordering and
+is mutation-tested by moving the clear above the read.
+
+Packages: `dist/ml1437-resetlat-pe.wcp` + `dist/ml1437-resetlat-dxil-native.wcp`
+(also carries `ml1436`). Requires `replay-split = 1` in `madeira.cfg`.
