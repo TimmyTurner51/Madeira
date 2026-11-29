@@ -228,6 +228,35 @@ import re as _re
 check("and never prints a negative share",
       not _re.search(r"-\d+% are compiles", r.stdout), r.stdout[-900:])
 
+# --- the retention A/B: did it actually run? (doc 9.61/9.62) ----------------
+# The failure this guards is the campaign's recurring one: a switch that never took
+# effect reading as "no change". Absent telemetry must be UNKNOWN, not a pass.
+# A normal run must not gain a verdict: the A/B is opt-in, and an UNKNOWN would
+# make every unmodified run exit non-zero. This is the specific trap the
+# "healthy run exits 0" check caught when the verdict was first unconditional.
+r = run(POOL + NOCOPY1 + [pool_slot(7798784, 0, 7778917, 6959745, 819172, 1354088, arenas=601)])
+check("no [pool-retain] line -> no A/B verdict at all",
+      section(r.stdout, "retention A/B") is None, r.stdout[-700:])
+
+engaged = POOL + NOCOPY1 + [
+    pool_slot(7798784, 0, 7778917, 6959745, 819172, 1354088, arenas=601),
+    "[pool-retain] enabled=1 adopted=741000",
+]
+r = run(engaged)
+check("stubs adopted -> the mechanism engaged", section(r.stdout, "retention A/B") == "PASS",
+      r.stdout[-700:])
+check("but it never claims a speedup from one log",
+      "NOT that it is faster" in r.stdout, r.stdout[-900:])
+
+silent = POOL + NOCOPY1 + [
+    pool_slot(7798784, 0, 7778917, 6959745, 819172, 1354088, arenas=601),
+    "[pool-retain] enabled=1 adopted=0",
+]
+r = run(silent)
+check("switch on but nothing adopted -> FAIL, not a silent pass",
+      section(r.stdout, "retention A/B") == "FAIL" and "never fired" in r.stdout,
+      r.stdout[-700:])
+
 # --- no credential may reach a pasted log -------------------------------
 # The instrument strips the query string before printing (ml1438). If a log came
 # from a build that did not, the tool must not echo it onward into a bug report.

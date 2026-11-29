@@ -5095,12 +5095,28 @@ windows, not a misalignment.
 whole path to the end changes which fix is worth building, so this corrects the target
 without retracting the measurement.
 
-**The call chain, from source.** Each code-buffer growth runs
-`ContextImpl::ClearCodeCache(Thread, NewCodeBuffer=true)` → `CPUBackend::ClearCache()`
-→ `ChangeGuestToHostMapping(Old, New->LookupCache, lk)`, and the old map's
-`GuestToHostMap::ClearCache` then does `BlockLinks = new`, `BlockList.clear()`,
-`Stash.clear()`, `PoolSlots.clear()` and nulls the arena cursor. Growth is chained
-16 → 32 → 64 → 128 MB with a **32 MB per-generation ceiling**, so this repeats forever.
+**The call chain, from source — and a correction to this section's first draft.** There
+are *two* separate paths that lose translations, and the draft conflated them:
+
+1. **The rollover (the frequent one).** `CPUBackend::ClearCache()` →
+   `Arm64JITCore::ClearCache()` → `GetEmptyCodeBuffer()` →
+   `CodeBuffers.StartLargerCodeBuffer()`, whose `CodeBuffer` constructor runs
+   `LookupCache = fextl::make_unique<GuestToHostMap>()`. A **brand-new empty map** is
+   created and `ChangeGuestToHostMapping` simply repoints `Shared` at it. The old map
+   is abandoned with its entries intact; nothing is cleared, it is simply no longer
+   reachable. Growth is chained 16 → 32 → 64 → 128 MB with a **32 MB per-generation
+   ceiling**, so this repeats forever.
+2. **Global invalidation.** `ClearCodeCache(Thread, NewCodeBuffer=false)` →
+   `LookupCache::ClearCache(lk)` → `GuestToHostMap::ClearCache`, which is the function
+   that does `BlockList.clear()`, `Stash.clear()`, `PoolSlots.clear()` and nulls the
+   arena cursor. This runs for SMC-driven and explicit invalidation, and from the
+   validation thread — not on every rollover.
+
+The consequence for the fix is that "don't clear `PoolSlots` in `ClearCache`" addresses
+path 2, which is not the one producing the per-generation recompile pattern. The
+rollover's loss is structural: the new generation's map is empty, so it has no
+`PoolSlots` either, and slot reuse within a fresh generation is impossible for any stub
+that was already translated.
 
 So a rollover does not merely forget which slot a RIP used — it discards **every guest
 → host translation the process ever made**. The next visit to any hot RIP is a cold
@@ -5216,3 +5232,60 @@ the iOS repo, which keeps the same tools at `tools/`; and a new replay-split bra
 `fh6-hitch-summary.py` had shadowed the existing one, silently stopping the layer-cost
 totals from populating. `check-run-verdict.py` is now 39 checks and `check-churn-vs-fps.py`
 12, with every mutant above confirmed to die.
+
+### 9.64 The retention fix is built as an A/B, with the safe subset's invariants pinned (2026-11-29, offline — patch verified to compile, not yet run)
+
+§9.61 named the fix and §9.62 sized it. It now exists as
+`fh6-fex-ios/fex/0002-retain-pooled-stubs-across-rollover.patch`, applying after `0001`
+on the same `f199ce479` pin, behind `FEX_POOL_RETAIN=1`. It is off by default, so the
+shipped build is unchanged and one device run can flip it.
+
+**What it does.** `GuestToHostMap::AdoptPooledStubsFrom` is called from
+`ChangeGuestToHostMapping` and moves the slot sets, their block entries and *ownership
+of the arenas* from the outgoing map to the new one. Only pooled stubs migrate, which
+is what the relocation whitelist already guarantees is safe (§9.61).
+
+**Three lines are load-bearing, and each is a single edit away from a silent
+use-after-free.** They are now pinned by `tests/host/check-retention-patch.py`
+(14 checks, 8 mutants confirmed to die):
+
+| invariant | what breaks if it is dropped |
+| --- | --- |
+| `Src.OwnedPoolArenas.clear()` | the outgoing map's destructor frees arenas the new generation is executing from |
+| no `BlockLinks` migration | those links live in the outgoing map's PMR arena and dangle; a stub is found via the lookup cache and needs no inbound links |
+| `GetGlobalLivePoolArenas` untouched | the arenas never stopped being live, only their owner changed; corrupting the budget makes `AddPoolArena` refuse genuine requests later |
+
+Two more keep it an A/B rather than a rewrite: the call site is `#ifdef FEX_IOS_HOST`,
+and the `[pool-retain]` line prints only when the switch is on, so an unmodified run's
+log is byte-identical to today's.
+
+**Verification status — be precise about it.** The patch applies cleanly on a fresh
+`f199ce479` clone after `0001`, and both touched translation units compile
+(`-fsyntax-only`) in **both** configurations, `FEX_IOS_HOST=1` and the non-iOS default,
+so upstream builds are unaffected. Nothing has executed it: this is a hypothesis with a
+falsifiable test, not a measured fix, and it must not be described as faster until a
+run says so.
+
+**The one-run test.** `fh6-run-verdict.py` gained a verdict that exists *only* when the
+switch was on, and it refuses to read as success when the mechanism did not fire:
+
+| log | verdict |
+| --- | --- |
+| no `[pool-retain]` line | **no verdict emitted** — the A/B was not requested, and an ordinary run still exits 0 |
+| `[pool-retain] enabled=1 adopted=0` | **FAIL** — the switch was on but nothing migrated, so the run does not test the hypothesis even though it looks like it does |
+| `adopted>0` | **PASS** — the path ran; explicitly *not* a claim that it is faster |
+
+The win itself is measured across two runs, `FEX_POOL_RETAIN=0` vs `1`, on the
+per-window `real_compiles` and the fresh-memory fraction that §9.57 already parses. The
+prediction that would falsify the hypothesis, unchanged from §9.61: `real_compiles` per
+window falls and the fresh-slot fraction drops below 1.00. If `adopted` is non-zero and
+neither moves, the retention is real but the churn was not what cost the frames, which
+would also refute §9.60's practical reading.
+
+**The unconditional-verdict trap, caught by an existing test.** The verdict was first
+written to emit UNKNOWN when the switch was absent. The existing "fully instrumented
+healthy run exits 0" check failed immediately — which is correct, because an UNKNOWN
+makes every ordinary run exit non-zero, turning a research instrument into a
+permanently red health check. Worth recording because it is the mirror image of this
+campaign's usual failure: not a confident number from a broken instrument, but a
+correct number reported in a way that made the tool unusable.

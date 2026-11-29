@@ -50,6 +50,7 @@ HTTP = re.compile(r"\[http\] #(\d+) (\S+) https://([^/\s]+)([^\s]*) ->\s*(?:L\")
 GPU_SPLIT = re.compile(r"\| gpu in (\d+) cbs, longest ([\d.]+)ms")
 # The FEX pool-slot mechanism (upstream 0005). Every field matters: slot_reuse
 # is the whole point of the patch, and slot_new is what it failed to prevent.
+POOL_RETAIN = re.compile(r"\[pool-retain\] enabled=1 adopted=(\d+)")
 POOL_SLOT = re.compile(
     r"\[pool-slot\] hits=(\d+) templates=(\d+) slot_reuse=(\d+) slot_new=(\d+) "
     r"slot_fb=(\d+) arenas=(\d+) rips=(\d+) c1=(\d+) avg_sz=(\d+) "
@@ -103,6 +104,7 @@ def analyse(text):
     env, exhausted, img_top, reset, slow, http, rate, windows = {}, [], [], [], [], [], [], []
     splits = []
     pool_slot = []
+    pool_retain = None
     region_mb = None
     pool_mb = None
     for line in text.splitlines():
@@ -153,6 +155,10 @@ def analyse(text):
                     "avg_sz": g[8], "cap_miss": g[9], "off_miss": g[10],
                     "rej_shape": g[11], "rej_reloc": g[12], "rej_crc": g[13],
                     "real_compiles": g[17]})
+        elif "[pool-retain]" in line:
+            m = POOL_RETAIN.search(line)
+            if m:
+                pool_retain = {"adopted": int(m.group(1))}
         elif "[pool-low] region C" in line:
             m = REGION_C.search(line)
             if m:
@@ -175,7 +181,8 @@ def analyse(text):
                                 "fps": float(m.group(7)) if m.group(7) else None})
     return {"env": env, "pool_mb": pool_mb, "exhausted": exhausted, "img_top": img_top,
             "reset": reset, "slow": slow, "http": http, "rate": rate, "windows": windows,
-            "splits": splits, "pool_slot": pool_slot, "region_mb": region_mb}
+            "splits": splits, "pool_slot": pool_slot, "region_mb": region_mb,
+            "pool_retain": pool_retain}
 
 
 def judge(d):
@@ -404,6 +411,47 @@ def judge(d):
                           f"the set fills and is still not reused, which is a bug in the "
                           f"slot lookup, not the workload", hits)
     out.append(v)
+
+    # --- did the retention A/B run at all, and did it engage? -----------------
+    # Doc 9.61/9.62: 0002 hands pooled stubs to the next generation, gated on
+    # FEX_POOL_RETAIN=1. This verdict deliberately does NOT claim a speedup -- a
+    # single log cannot show one, because the baseline has to come from a second
+    # run. What it can do is prove the experiment was actually exercised, which is
+    # the failure mode this campaign hit repeatedly: a switch that never took
+    # effect producing a confident read of "no change".
+    # Emitted ONLY when the switch was on. The A/B is opt-in research, so an ordinary
+    # run must still report every question answered and exit 0 -- an UNKNOWN here
+    # would make every unmodified run fail the verdict, which is the opposite of
+    # useful. (The trap this avoids is real: it was caught by the existing
+    # "fully instrumented healthy run exits 0" check the moment the verdict was
+    # unconditional.)
+    if d["pool_retain"] is not None:
+        v = Verdict("JIT retention A/B: did retaining pooled stubs actually run?")
+        adopted = d["pool_retain"]["adopted"]
+        v.note(f"the switch was on and {adopted} pooled stubs were adopted across "
+               f"code-buffer rollovers")
+        if d["pool_slot"]:
+            s_ = max(d["pool_slot"], key=lambda x: x["hits"])
+            series = sorted(d["pool_slot"], key=lambda x: x["hits"])
+            if len(series) >= 3:
+                def _frac(x):
+                    return (x["new"] + x["fb"]) / x["hits"] if x["hits"] else 0.0
+                third = max(1, len(series) // 3)
+                early = sum(_frac(x) for x in series[:third]) / third
+                late = sum(_frac(x) for x in series[-third:]) / third
+                v.note(f"fresh-memory fraction {early:.2f} -> {late:.2f}; "
+                       f"{s_['real_compiles']} real compiles over {s_['hits']} hits "
+                       f"(compare these against the same run with FEX_POOL_RETAIN=0)")
+        if adopted <= 0:
+            v.set("FAIL", "the switch was on but NOTHING was adopted: the migration "
+                          "never fired, so the run does not test the hypothesis even "
+                          "though it looks like it does", adopted)
+        else:
+            v.set("PASS", f"the mechanism engaged: {adopted} stubs carried across a "
+                          f"rollover. This proves the path ran, NOT that it is faster "
+                          f"-- the win is the per-window compile count against a "
+                          f"FEX_POOL_RETAIN=0 baseline", adopted)
+        out.append(v)
     return out
 
 
