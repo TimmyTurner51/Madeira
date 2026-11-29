@@ -1,0 +1,35 @@
+---
+pid: 88752
+cwd: "/Users/timmycraft/Projects/Madeira"
+command: "cd /Users/timmycraft/Projects/Madeira && ./tools/local/dev-run-fh6.sh --wait 150 --no-install 2>&1 | tail -n 20"
+title: "Retry arm A run"
+status: succeeded
+started_at: 2026-11-29T15:28:29.806Z
+running_for_ms: 559570   
+---
+   COPIES DISAGREE              0
+   every entry decrypted        0
+   text-sync] #                 0
+   arena-progress]              0
+   Invalid instruction in entry 100
+   guest-rwx] #                 1
+== swap (ml1299 live breakdown)
+[swap-live] 2949MB in 7383 extents: 0x7000-0x7400=2196 0x7400-0x8000=386 jit-pool=0 images=365 other=0 MB | <64K 29/0 <1M 7034/588 <16M 303/1018 <256M 16/829 big 1/512 | 70b2cd0000+512Mfra223 | 140004000+99Mif 
+[swap-live] 3016MB in 8274 extents: 0x7000-0x7400=2215 0x7400-0x8000=434 jit-pool=0 images=365 other=0 MB | <64K 29/0 <1M 7895/658 <16M 333/1081 <256M 16/762 big 1/512 | 70b2cd0000+512Mfra253 | 140004000+99Mif 
+[swap-live] 3066MB in 8995 extents: 0x7000-0x7400=2226 0x7400-0x8000=474 jit-pool=0 images=365 other=0 MB | <64K 29/0 <1M 8616/708 <16M 333/1082 <256M 16/762 big 1/512 | 70b2cd0000+512Mfra283 | 140004000+99Mif 
+[swap-live] 3078MB in 9095 extents: 0x7000-0x7400=2233 0x7400-0x8000=479 jit-pool=0 images=365 other=0 MB | <64K 29/0 <1M 8716/718 <16M 333/1083 <256M 16/762 big 1/512 | 70b2cd0000+512Mfra286 | 140004000+99Mif 
+[swap-live] 3828MB in 11940 extents: 0x7000-0x7400=2843 0x7400-0x8000=618 jit-pool=0 images=365 other=0 MB | <64K 29/0 <1M 11444/964 <16M 450/1588 <256M 16/762 big 1/512 | 70b2cd0000+512Mfra315 | 140004000+99Mi
+[swap-live] 4319MB in 13858 extents: 0x7000-0x7400=3254 0x7400-0x8000=699 jit-pool=0 images=365 other=0 MB | <64K 29/0 <1M 13184/1131 <16M 628/1911 <256M 16/762 big 1/512 | 70b2cd0000+512Mfra345 | 140004000+99M
+[swap-live] 4327MB in 13860 extents: 0x7000-0x7400=3262 0x7400-0x8000=699 jit-pool=0 images=365 other=0 MB | <64K 29/0 <1M 13184/1131 <16M 630/1919 <256M 16/762 big 1/512 | 70b2cd0000+512Mfra347 | 140004000+99M
+[swap-live] 4321MB in 13989 extents: 0x7000-0x7400=3248 0x7400-0x8000=707 jit-pool=0 images=365 other=0 MB | <64K 29/0 <1M 13317/1145 <16M 626/1900 <256M 16/762 big 1/512 | 70b2cd0000+512Mfra377 | 140004000+99M
+[swap-live] 4373MB in 13740 extents: 0x7000-0x7400=3319 0x7400-0x8000=688 jit-pool=0 images=365 other=0 MB | <64K 29/0 <1M 13017/1125 <16M 677/1972 <256M 16/762 big 1/512 | 70b2cd0000+512Mfra407 | 140004000+99M
+[swap-live] 4383MB in 13756 extents: 0x7000-0x7400=3328 0x7400-0x8000=688 jit-pool=0 images=365 other=0 MB | <64K 29/0 <1M 13025/1126 <16M 685/1981 <256M 16/762 big 1/512 | 70b2cd0000+512Mfra410 | 140004000+99M
+== swap policy
+[swap] ml2021 64-bit programs: donor RAM first, then the swap file: the title is 64-bit, its 32-bit programs helpers (MADEIRA_SWAP_X64_TITLE=1) (madeira.cfg swap-x64 = 0)
+[swap] census file-backed now=4383MB peak=4391MB extents=13756 file=10692/24576MB free=0 merges=0 | commit MB by reason: backed=5866 small=2 band=0 fex/jit=112975 prot=19 view=0 recommit=0 present=7948 refused=0 mapfail=0 churn=0 32-bit-ram=0 | reserve-backed 
+
+---
+exit_code: 0
+elapsed_ms: 559569
+ended_at: 2026-11-29T15:37:49.379Z
+---
