@@ -5394,9 +5394,12 @@ protection change succeeded.
 2. The Windows implementation is `return ::VirtualProtect(Ptr, Size, prot, nullptr) == 0;`
    (`AllocatorHooks.h:246`) while the POSIX one is `return ::mprotect(...) == 0;`
    (`:287`). `mprotect` returns 0 on success, so `:287` is right; `VirtualProtect`
-   returns non-zero, so `:246` reports `true` on *failure*. That is the convention the
-   compiler itself assumes: a probe compiled with this exact toolchain turns the call
-   into `cset w0, ne`, i.e. "success iff the return is not zero".
+   returns non-zero, so `:246` reports `true` on *failure*. Nothing in the toolchain
+   is involved: both helpers return a C++ `bool` from an integer comparison, so
+   `== 0` and `!= 0` differ only in that negation. (An attempt to also dump the
+   generated `cset` for both forms was abandoned — the mingw driver hangs on this
+   host — and it would have added no evidence, since the operator is the whole
+   difference. The convention claim rests on 3 and 4 below, not on disassembly.)
 3. Wine agrees on the convention: `VirtualProtectEx` is
    `return set_ntstatus(NtProtectVirtualMemory(...))` (`wine/dlls/kernelbase/memory.c:569`),
    i.e. FALSE only on failure.
