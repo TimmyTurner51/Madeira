@@ -5878,13 +5878,20 @@ the retention hypothesis stays unproven until it exists.
 ## 10. Patch audit (2026-11-29): all five DroidDeck patches are in the tree — and what each one actually does here
 
 The question was whether the DroidDeck / fh6-wine-fex series was implemented in
-full. It is, with one honest exception: **0001's trigger is Windows-only**, so on
-iOS only 0002's self-validating half runs. Everything below is from the source
-tree plus this morning's chain-on run, not from memory.
+full. It is: all five are in, and 0001-0004 are doing work.
+
+**Correction (same day).** The first version of this section claimed 0001's
+trigger was "Windows-only" and therefore absent on iOS. That was wrong, and the
+error is worth recording because it is easy to repeat: `Source/Windows/` is built
+only under `if (MINGW)` (`Source/CMakeLists.txt:10`), and Madeira's FEX **is** a
+MINGW `arm64ec-w64-mingw32` build (`build/fex-arm64ec/build.sh`). The "Windows"
+frontend is the host frontend, and on iPhone it is the code that runs. Grepping
+`build/ntdll-unix/` for `InvalidateCodeBuffers*` finds nothing because the call
+comes from the dll side, not the unix half -- absence there proves nothing.
 
 | Patch | State in tree | Evidence |
 |---|---|---|
-| 0001 per-block invalidation | mechanism **in**, trigger **absent on iOS** | `InvalidateCodeBuffersBlock` exists, but its only caller is `Source/Windows/Common/InvalidationTracker.cpp`. No file under `build/ntdll-unix/` calls `InvalidateCodeBuffers*` at all |
+| 0001 per-block invalidation | **in and active** | full chain: `Core.cpp:3400` → `SyscallHandler::InvalidateGuestBlock` → `Windows/ARM64EC/Module.cpp:922` → `InvalidationTracker::InvalidateGuestBlock` → `CTX.InvalidateCodeBuffersBlock`. 18,818 `[iOS-xrem]`/`[iOS-xins]` lines in the 11:26 run prove that tracker executes on device |
 | 0002 block-level SMC (`FEX_SMC_BLOCK`) | in and active | `Core.cpp:356` reads the env; `Frontend.cpp` tracks `ContainsWritableCode` |
 | 0003 L1 recommit on grow | in (ml1401) | `LookupCache.h` grow path passes `Recommit=true` and names the DroidDeck patch in its comment |
 | 0004 chained growth, live buffers, SMC batching | in and **engaged** | `[code-buffer] rollover chain=16MB +32MB / chain=48MB / chain=80MB` in one run; `LiveCodeBuffers` registry in `CPUBackend.cpp` |
