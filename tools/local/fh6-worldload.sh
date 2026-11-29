@@ -197,95 +197,10 @@ dismiss_save_chooser() {
 }
 
 # --- StikDebug's "Enable and Run Script" alert ---------------------------------
-# MEASURED COSTS ON THIS DEVICE (2026-11-28): `iosdev tap` 2.0 s, `iosdev see`
-# 1.5 s, `iosdev ps` 0.85 s. The old code waited for the alert with
-# `see` (1.5 s) inside a `sleep 3` loop and then called `tap-text`, which runs
-# ANOTHER `see` before tapping: up to ~8 s between the alert appearing and the
-# tap landing. That is the delay that made JIT feel broken -- while the alert is
-# up the whole boot is frozen, and a miss costs a 40-92 s breakpoint stall.
-#
-# The alert is StikDebug's own, its button never moves, and StikDebug's process
-# appearing is a cheap precise signal. So: poll `ps StikDebug` with no sleep, and
-# blind-tap the button. No OCR on the fast path at all.
-#
-# Coordinates are PORTRAIT device pixels (1206x2622) as `iosdev see` reports
-# them for a system alert -- do NOT pass these through tap_ocr, which rotates
-# landscape in-game coordinates. Verified 2026-11-28: OCR box
-# "603,2402 [521x57] Enable and Run Script" -> centre (863,2430); a single blind
-# tap there dismissed the alert and brought up Madeira's library.
-# Last measured button centre, reused so a retry costs one tap and no OCR.
-JIT_BTN_CACHE=""
-STIK_NAME=StikDebug
-
-# NOTE: `iosdev ps` matches the PROCESS NAME only -- passing the bundle id
-# (com.stik.stikdebug.4CDWTGR84Z) always matches nothing. Found the hard way
-# 2026-11-28: the fast path below silently never fired and every boot fell back
-# to the slow OCR tap.
-stik_up() { [ -n "$(iosdev ps "$STIK_NAME" 2>/dev/null | tr -d '[:space:]')" ]; }
-
-# Centre of an `iosdev see` line, in tap coordinates. Echoes "px py".
-#
-# The alert is a SYSTEM alert, so it is drawn in whatever orientation the device
-# is in: `iosdev see` reports portrait (up to 1206x2622) when upright, and the
-# landscape 1206x555 grid after a game/dock session leaves it sideways. Those
-# need different maps. A single hardcoded portrait point is NOT safe -- measured
-# 2026-11-28: two blind taps at the portrait centre were absorbed, and only the
-# measured tap landed. So the point is measured, then reused for retries.
-mad_ocr_centre() {
-  local xl yl box w h px py
-  xl=$(echo "$1" | awk '{print $1}' | tr -d ',')
-  yl=$(echo "$1" | awk '{print $2}' | tr -d ',')
-  # `iosdev see` prints the box as "[ 521x 57]" -- with spaces. A regex without
-  # \s* silently yields w=h=0 and the tap lands on the box's top-left corner.
-  box=$(echo "$1" | rg -o '\[\s*[0-9]+\s*x\s*[0-9]+\s*\]' || true)
-  w=$(echo "$box" | rg -o '[0-9]+' | head -n 1); w=${w:-0}
-  h=$(echo "$box" | rg -o '[0-9]+' | tail -n 1); h=${h:-0}
-  if [ "${yl:-9999}" -le 600 ] 2>/dev/null; then
-    # landscape 1206x555 -> portrait HID 1206x2622, rot270 (same map as tap_ocr)
-    px=$(awk -v y="$((yl + h/2))" 'BEGIN{printf "%d", (1 - y/555.0)*1206}')
-    py=$(awk -v x="$((xl + w/2))" 'BEGIN{printf "%d", (x/1206.0)*2622}')
-  else
-    px=$((xl + w/2)); py=$((yl + h/2))
-  fi
-  echo "$px $py"
-}
-
-# Where the last good button point is kept, so the NEXT boot can tap blind and
-# skip the 1.5 s locate pass entirely.
-JIT_BTN_FILE=/tmp/fh6-jit-button.txt
-[ -z "$JIT_BTN_CACHE" ] && [ -f "$JIT_BTN_FILE" ] && JIT_BTN_CACHE=$(cat "$JIT_BTN_FILE" 2>/dev/null || true)
-
-# Returns 0 once the alert is gone. Absence of the alert in the OCR text AFTER a
-# tap is success -- requiring the library to be drawn instead wasted ~20 s of
-# "not drawn yet" retries on a tap that had actually landed (2026-11-28).
-press_enable_and_run() {
-  local i txt line
-  txt=$(iosdev see 2>/dev/null || true)
-  for i in 1 2 3; do
-    line=$(echo "$txt" | rg -i 'Enable and Run Script' | head -n 1 || true)
-    if [ -z "$line" ]; then
-      echo "StikDebug alert gone"
-      return 0
-    fi
-    if [ -z "$JIT_BTN_CACHE" ]; then
-      JIT_BTN_CACHE=$(mad_ocr_centre "$line")
-      echo "StikDebug alert located -> tap point ($JIT_BTN_CACHE)"
-    fi
-    echo "StikDebug alert -> tap Enable and Run Script at ($JIT_BTN_CACHE) [try $i]"
-    # shellcheck disable=SC2086
-    iosdev tap $JIT_BTN_CACHE >/dev/null 2>&1 || true
-    txt=$(iosdev see 2>/dev/null || true)
-    if echo "$txt" | rg -qi 'Enable and Run Script'; then
-      # Missed: drop the cached point and re-measure, the layout may differ.
-      JIT_BTN_CACHE=$(mad_ocr_centre "$(echo "$txt" | rg -i 'Enable and Run Script' | head -n 1)")
-    else
-      echo "$JIT_BTN_CACHE" > "$JIT_BTN_FILE" 2>/dev/null || true
-      echo "StikDebug alert dismissed"
-      return 0
-    fi
-  done
-  return 1
-}
+# One implementation, shared with dev-run-madeira.sh, so the two cannot drift apart
+# again: they used to hold two different coordinates for the same button, and the one
+# in the launch path (605,2401) was the box's top-left corner, a pixel above it.
+. "$(dirname "$0")/jit-alert.sh"
 
 # 0. Optionally boot LiveContainer -> Madeira + verify JIT pool >= 700 MB
 if [ "$BOOT_MADEIRA" -eq 1 ]; then

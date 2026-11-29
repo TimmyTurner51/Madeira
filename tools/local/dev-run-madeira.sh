@@ -148,31 +148,35 @@ fi
 
 echo "tapping Run at 1006,$run_y"
 iosdev tap 1006 "$run_y" >/dev/null 2>&1
-# Poll immediately instead of waiting ten seconds before checking the prompt.
-# Never tap the fixed confirmation position unless the prompt is visible.
-for attempt in $(seq 1 20); do
-    screen=$(iosdev see 2>/dev/null || true)
-    err=$(launch_error "$screen")
-    if [ -n "$err" ]; then
-        echo "ABORT: Madeira failed to launch:" >&2
-        echo "  $err" >&2
-        exit 2
-    fi
-    if printf '%s\n' "$screen" | grep -qi "Enable and Run Script"; then
-        echo "approving StikDebug JIT prompt"
-        iosdev tap 605 2401 >/dev/null 2>&1
-        break
-    fi
-    if printf '%s\n' "$screen" | grep -qi 'Search your library'; then
-        echo "ABORT: Madeira opened without a visible StikDebug confirmation; JIT not verified." >&2
-        exit 2
-    fi
-    sleep 0.5
-done
-if [ "$attempt" -eq 20 ] && ! printf '%s\n' "$screen" | grep -qi 'Enable and Run Script'; then
-    echo "ABORT: StikDebug confirmation was not observed; JIT not verified." >&2
-    exit 2
-fi
+
+# Hand the alert to the shared implementation. It polls the cheap signal (iosdev ps,
+# 0.85 s) instead of `iosdev see` (1.5 s), taps the MEASURED centre of the button, and
+# verifies the alert actually went away. This used to tap the literal point (605,2401),
+# which is the button box's top-left corner and one pixel ABOVE it, then break out of
+# the loop regardless -- so a miss left the alert up and the caller waited 45 s for a
+# library that could not be drawn. Measured 2026-11-29: doing it by hand works every
+# time, which is what pointed at the script rather than at JIT.
+. "$(dirname "$0")/jit-alert.sh"
+press_enable_and_run 25
+jit_rc=$?
+case "$jit_rc" in
+    0) echo "StikDebug alert dismissed" ;;
+    3) echo "ABORT: Madeira opened without a visible StikDebug confirmation; JIT not verified." >&2
+       exit 2 ;;
+    *)
+       # No alert inside the window. The two causes need different words: a launch
+       # error modal (nothing will ever appear behind it) versus a genuinely slow
+       # attach. Only pay for this `see` on the failure path.
+       err=$(launch_error "$(iosdev see 2>/dev/null || true)")
+       if [ -n "$err" ]; then
+           echo "ABORT: Madeira failed to launch:" >&2
+           echo "  $err" >&2
+       else
+           echo "ABORT: StikDebug confirmation was not observed; JIT not verified." >&2
+       fi
+       exit 2 ;;
+esac
+
 
 # Wait for the library instead of imposing a fixed post-confirmation delay.
 ready=0
