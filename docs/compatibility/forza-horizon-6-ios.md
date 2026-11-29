@@ -6183,3 +6183,54 @@ The likely reason follows from §12.3: mlock pins those 607 MB so they cannot be
 reclaimed, which squeezes everything *else* in a process already under pressure,
 and the pages it saves were not the ones being evicted. The footprint line holds
 what the private buffers held before.
+
+### 12.5 The footprint step is 11 failed steer allocations (632 MB)
+
+The +634 MB step in §12.3 is not the game loading content. It is eleven buffers
+that the address-space steering valve could not place, each falling back to
+anonymous memory inside the guest band:
+
+```
+[steer] #1 size=0x4af0000 reserved_total=0MB   armed=va-pressure -> FAILED, falling back 0x0
+[steer] #5 size=0x2550000 reserved_total=512MB armed=va-pressure -> FAILED, falling back 0x0
+```
+
+All 11 attempts in the run fail, and the sizes sum to **632.4 MB** against a
+measured footprint step of **634 MB**. Zero succeed ("above ceiling" never
+prints). So the step, and therefore the 3.7x hitch-rate increase in §12.3, is
+produced by a code path that has never placed a single allocation in this run.
+
+**Why it has nowhere to go.** `virtual_ios.c` gives the valve two places:
+
+| band | owner | state in this run |
+|---|---|---|
+| `[0x7C00000000, 0x8000000000)` (steer slot, ml170) | shared with the FEX arena | **fully wired by FEX**: `[fex-arena] ml797 ec-child channel WIRED base=0x7c00000000 end=0x8000000000` |
+| `[0x7400000000, 0x7800000000)` (spill, ml135) | "the third-pool slot" | **inside a 30 GB pool reservation** |
+
+That second row is the bug. The log shows the pool taking
+`[bigres-use] POOL 0x73ffff0000 +30720MB`, i.e. `[0x73ffff0000, 0x7b7fff0000)`,
+which swallows the whole spill band:
+
+```
+pool  [0x73ffff0000, 0x7b7fff0000)
+spill  0x7400000000   -> inside pool: True
+```
+
+ml135 capped the spill at `0x7800000000` on the reasoning that
+`[0x7400000000, 0x7800000000)` is "the third-pool slot, which is what we are
+speculating with", so overflow could only cost the speculative pool. What this
+run shows is the reverse case: the *pool* took that slot for 30 GB, so the
+overflow band is not free either. ml171's fallback slot `0x7400000000` inherits
+the same collision.
+
+The only free space left between the pool's end and the steer slot is
+`[0x7b7fff0000, 0x7c00000000)` = **2048 MB** — enough for the 632 MB that fails
+here, but it is not a fixed band, and the pool's height is not a constant of the
+build.
+
+Not patched in this pass: the address map here is the most heavily tuned code in
+the runtime (ml132, ml135, ml170, ml171, ml173, ml210, ml462, ml462, ml797), and
+an untested address change is how a booting run becomes a non-booting one. The
+evidence above is what a targeted experiment needs: log pool placement, then
+place the overflow band relative to the pool's actual end rather than at a fixed
+address.
