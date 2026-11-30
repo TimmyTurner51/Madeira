@@ -7415,3 +7415,59 @@ not an inference. Enforcing it layer-side would mean evicting live resources,
 which needs residency knowledge the layer does not have, so the measurement has
 to come before any such change.
 
+**Implemented as `ml1453` (§24).** The line is now
+
+```
+[wmt] ml1453 OVER BUDGET: Metal holds 5488 MB, last advertised 3472 MB, overshoot 2016 MB (... budget queried 37 time(s))
+```
+
+and it needs no subtraction by hand. It reads the advertised value that `ml1075`
+recorded rather than calling `ml1075` again, because that function counts its own
+callers and its comment says the count is the evidence for whether the game polls
+at all — a census that polled it would destroy that reading.
+
+
+
+## 24. Editing `dxmt/` source and building the app is a silent no-op (2026-11-29)
+
+`ml1453` was written into `dxmt/src/winemetal/unix/winemetal_unix.c`, the app was
+rebuilt, and the build reported `BUILD SUCCEEDED` — **and the instrument was not in
+the binary at all**. The Xcode project does not compile that file. It links
+`app/Madeira/libdxmt_combined.a`, a prebuilt static archive produced by
+`tools/build/build-dxmt-ios.sh`, and nothing in the app build depends on the
+archive's inputs. So `ml1453` had to be built twice: once into the archive, once
+into the app.
+
+This is the same failure shape as every inert instrument on this title — `ml1438`
+and `ml1443` linked into the wrong farm, the 16-slot histogram reporting `n=1`,
+the cumulative L1-miss denominator — except that here the *edit* silently did not
+happen, which is the cheapest possible version of the bug to avoid and the most
+expensive to notice later.
+
+`dxmt` is a submodule (willfaust/dxmt, branch `ios-port`), so its changes commit
+there, not in the app repo.
+
+**How it was caught:** grepping the built artifact for the format string.
+
+```
+$ strings -a Madeira.app/Madeira.debug.dylib | grep -c 'ml1453 OVER BUDGET'
+0        # before rebuilding the archive
+1        # after tools/build/build-dxmt-ios.sh
+```
+
+Note `Madeira` alone (the thin stub) never contains these strings; the code lives
+in `Madeira.debug.dylib`, so grepping the wrong file reads as a miss.
+
+**Pinned** by `tests/host/check-dxmt-archive-current.py`: it scans every
+`fprintf(stderr, ...)` in `winemetal_unix.c`, collects the tagged instrument
+literals (currently 8), and requires each signature to be present in
+`libdxmt_combined.a`. Mutation-tested — adding an `ml9999` instrument to the
+source without rebuilding the archive fails it, which is exactly the mistake that
+was made here. The signature is the literal up to its first backslash, because
+`\n` is a newline byte in the object file and the raw literal text is not.
+
+Other build-order gotchas worth remembering alongside it:
+* `app/Madeira/libdxmt_combined.a` is **gitignored** — it is a build artifact, so a
+  fresh checkout must run `tools/build/build-dxmt-ios.sh` before the app build, or
+  the app will build against whatever archive happens to be present.
+* the archive is 84 MB, so the gate reads it once; it takes ~0.2 s.
