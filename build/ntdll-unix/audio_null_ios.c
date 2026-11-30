@@ -41,6 +41,7 @@
 #include <unistd.h>
 #include <time.h>
 #include <AudioToolbox/AudioToolbox.h>
+#include "audio_clock_guard.h"   /* the ring/clock arithmetic, host-tested */
 
 /* Struct/enum mirrors from wine/dlls/mmdevapi/unixlib.h. Repeating the
  * essential layout here avoids include-path drama with Wine's COM
@@ -369,6 +370,25 @@ struct ios_stream {
     /* MADEIRA_AUDIO_RESUME: mach time up to which ios_stream_drain has
      * played this stream's ring by the clock while iOS held the endpoint stopped. */
     uint64_t drain_mach;
+    /* Clock continuity. IAudioClock/GetPosition used to answer from two
+     * independent sources: play_pos while the endpoint was live, and the
+     * wall-clock synthesis (elapsed_frames) while it was not. Those are not
+     * continuous with each other -- the synthesis counts from start() while
+     * play_pos only advances as the RT callback consumes -- so an audio session
+     * interruption, a media-services reset or a route change flipped the source
+     * and the position the game saw jumped BACKWARD. FMOD and
+     * ISpatialAudioObjectRenderStream treat a rewinding clock as the timeline
+     * going back and re-render/re-submit, which is heard as audio backtracking.
+     * Now there is ONE reported clock. It never decreases, and the fallback is
+     * re-anchored at the last live value every time the live clock answers, so
+     * switching sources cannot step the number at all. */
+    _Atomic uint64_t pos_reported; /* last value handed to the game; monotonic */
+    uint64_t fb_frames;            /* fallback anchor: frames counted at fb_mach */
+    uint64_t fb_mach;              /* fallback anchor: mach_absolute_time() */
+    /* What the continuity guard absorbed, so a device run can prove it fired. */
+    _Atomic uint32_t pos_backs;    /* times an answer would have gone backwards */
+    _Atomic uint32_t pos_back_max; /* worst backward step, in frames */
+    _Atomic int32_t pos_src;       /* 0 live, 1 fallback, 2 held at pos_reported */
 };
 
 /* ml739: one stream object per client, mirroring Wine's CoreAudio driver.
@@ -754,7 +774,15 @@ static void ios_mix_stream(struct ios_stream *s, float *out, UInt32 nframes,
 
     play  = atomic_load_explicit(&s->play_pos, memory_order_relaxed);
     wr    = atomic_load_explicit(&s->write_pos, memory_order_acquire);
-    avail = wr - play;
+    /* play_pos can briefly pass write_pos when a reset lands between the two
+     * stores, or when ios_stream_drain advances the clock while the AudioUnit
+     * is still delivering passes. Unsigned subtraction then wraps to ~2^64, the
+     * clamp below never bites, and this loop reads (play + sidx) % cap -- i.e.
+     * frames the writer has not produced yet, which modulo the ring is OLD
+     * audio. That is the audible backtrack: the segment plays again. Treat the
+     * impossible ordering as an empty ring instead; need becomes 0, silence is
+     * mixed, and play_pos stands still until the writer is ahead again. */
+    avail = ios_frames_ahead(wr, play);
 
     /* frames of THIS stream that cover nframes of device time */
     if (s->sample_rate == dev_rate) need = nframes;
@@ -1227,7 +1255,7 @@ static void ios_stream_drain(struct ios_stream *s)
     frames = ns * rate / 1000000000ull;
     play = atomic_load_explicit(&s->play_pos, memory_order_acquire);
     wr = atomic_load_explicit(&s->write_pos, memory_order_acquire);
-    avail = wr > play ? wr - play : 0;
+    avail = ios_frames_ahead(wr, play);
     if (frames >= avail) {
         next = play + avail;
         s->drain_mach = now;   /* the rest of the interval was an underrun */
@@ -1549,6 +1577,11 @@ static NTSTATUS ios_create_stream(void *args) {
     s->pending_frames = 0;
     atomic_store(&s->write_pos, 0);
     atomic_store(&s->play_pos, 0);
+    /* A new stream, or one the game just Reset(): WASAPI restarts the position
+     * at 0, and this is the game's own request, so the clock may go back. */
+    atomic_store(&s->pos_reported, 0);
+    s->fb_frames = 0;
+    s->fb_mach = mach_absolute_time();
 
     if (p->flow == eRender && s->ring)
         ios_dev_attach(s, p->fmt);   /* failure -> null-mode */
@@ -1637,6 +1670,10 @@ static NTSTATUS ios_reset(void *args) {
     /* Drop queued-but-unplayed audio (only legal while stopped). */
     atomic_store(&s->write_pos, 0);
     atomic_store(&s->play_pos, 0);
+    /* Reset restarts the position at 0 (WASAPI contract, and the game asked). */
+    atomic_store(&s->pos_reported, 0);
+    s->fb_frames = 0;
+    s->fb_mach = mach_absolute_time();
     s->pending_frames = 0;
     p->result = S_OK;
     return STATUS_SUCCESS;
@@ -1786,6 +1823,19 @@ static NTSTATUS ios_timer_loop(void *args) {
                     (unsigned long long)(clamped - rep_clamped));
             rep_ns = now; rep_wr = wr; rep_short = shrt; rep_cbs = cbs; rep_short_cbs = scbs;
             rep_clamped = clamped; wakes = 0; pad_min = UINT64_MAX; pad_max = 0; late_max_ns = 0;
+            /* Clock continuity: an audio engine re-renders when its position
+             * goes backwards, which is heard as backtracking. Any non-zero
+             * count here is a rewind the guard absorbed, with its size. */
+            {
+                uint32_t backs = atomic_load_explicit(&s->pos_backs, memory_order_relaxed);
+                uint32_t bmax  = atomic_load_explicit(&s->pos_back_max, memory_order_relaxed);
+                if (backs)
+                    fprintf(stderr, "[ios_audio] ml1460 clock: absorbed %u backward step(s), worst %.1f ms "
+                            "(%u frames at %u Hz); position now %llu frames, live=%d\n",
+                            backs, (double)bmax * 1000.0 / (double)rate, bmax, rate,
+                            (unsigned long long)atomic_load_explicit(&s->pos_reported, memory_order_relaxed),
+                            (int)atomic_load_explicit(&s->pos_src, memory_order_relaxed) == 0);
+            }
         }
 
         deadline = mach_absolute_time() + ns_to_mach(sleep_ns);
@@ -2036,8 +2086,13 @@ static NTSTATUS ios_get_current_padding(void *args) {
     if (!s) { if (p->padding) *p->padding = 0; p->result = AUDCLNT_E_NOT_INITIALIZED; return STATUS_SUCCESS; }
     if (p->padding) {
         if (ios_stream_is_live(s)) {
-            uint64_t pad = atomic_load(&s->write_pos) - atomic_load(&s->play_pos);
-            *p->padding = (UINT32)(pad > s->buffer_frames ? s->buffer_frames : pad);
+            uint64_t wr = atomic_load(&s->write_pos), play = atomic_load(&s->play_pos);
+            /* An impossible ordering (play past write) must read as an EMPTY
+             * ring, not a full one. Subtracting unsigned wraps to ~2^64, and the
+             * clamp below then reported buffer_frames -- "full" -- so the client
+             * stopped submitting and never started again. Empty makes it refill,
+             * which recovers on the next pass. */
+            *p->padding = (UINT32)ios_padding_frames(wr, play, s->buffer_frames);
         } else {
             *p->padding = 0; /* null-mode: always hungry */
         }
@@ -2070,12 +2125,49 @@ static NTSTATUS ios_get_position(void *args) {
     if (!s) { if (p->pos) *p->pos = 0; p->result = AUDCLNT_E_NOT_INITIALIZED; return STATUS_SUCCESS; }
     /* THIS is the function that drives FMOD's clock. Tier-2: frames the
      * RT callback actually consumed — the true hardware clock. Null-mode
-     * fallback: wall-clock synthesis as before. */
+     * fallback: wall-clock synthesis as before.
+     *
+     * One clock, monotonic. See the pos_reported comment in struct ios_stream:
+     * switching between the hardware count and the synthesis used to move this
+     * number backwards, which the game reads as its timeline rewinding. */
     if (p->pos) {
-        if (ios_stream_is_live(s))
-            *p->pos = atomic_load(&s->play_pos);
-        else
-            *p->pos = elapsed_frames(s);
+        uint64_t cand, prev;
+        int src;
+        if (ios_stream_is_live(s)) {
+            /* Anchor the fallback HERE, at the live value, so a later flip to
+             * the synthesis continues from this number instead of from its own
+             * independent origin (which is what produced the jump). Storing
+             * before reading play_pos keeps the anchor at or behind the value
+             * this call reports. */
+            cand = atomic_load_explicit(&s->play_pos, memory_order_acquire);
+            s->fb_mach = mach_absolute_time();
+            s->fb_frames = cand;
+            src = 0;
+        } else {
+            uint64_t now = mach_absolute_time();
+            uint64_t ns = now > s->fb_mach ? mach_to_ns(now - s->fb_mach) : 0;
+            uint64_t rate = s->sample_rate ? s->sample_rate : IOS_AUDIO_SAMPLE_RATE;
+            cand = s->fb_frames + ns * rate / 1000000000ull;
+            src = 1;
+        }
+        /* Never hand the game a number below the last one. A stall is a thing an
+         * audio engine tolerates; a rewind is not. */
+        prev = atomic_load_explicit(&s->pos_reported, memory_order_relaxed);
+        {
+            uint32_t back = 0;
+            uint64_t held = ios_clock_hold(cand, prev, &back);
+            if (back) {
+                atomic_fetch_add_explicit(&s->pos_backs, 1, memory_order_relaxed);
+                if (back > atomic_load_explicit(&s->pos_back_max, memory_order_relaxed))
+                    atomic_store_explicit(&s->pos_back_max, back, memory_order_relaxed);
+                src = 2;
+            }
+            cand = held;
+        }
+        if (cand != prev)
+            atomic_store_explicit(&s->pos_reported, cand, memory_order_relaxed);
+        atomic_store_explicit(&s->pos_src, src, memory_order_relaxed);
+        *p->pos = cand;
     }
     if (p->qpctime) *p->qpctime = mach_to_ns(mach_absolute_time()) / 100; /* 100ns ticks */
     p->result = S_OK;
