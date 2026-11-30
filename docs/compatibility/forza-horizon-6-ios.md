@@ -5800,6 +5800,17 @@ happened").
 `image 0x71eb670000+0xb0000 (winhttp.dll)` — the patched module loaded, at the
 right size, and never produced a line.
 
+> **CORRECTION (2026-11-29, §23).** The size argument above does not discriminate,
+> and the conclusion it supports is wrong. The bundle's own
+> `arm64ec-windows/winhttp.dll` is *also* `0xb0000` — it is the same build — so
+> that image line is equally consistent with the uninstrumented copy having
+> loaded. The package targets `${system32}`, which does not resolve in `sysx64`,
+> where an x86-64 guest under FEX in an aarch64 session resolves imports, so the
+> instrumented module was very likely never loaded at all. Both `[http]` and
+> `[http-inet]` were silent for that reason, not because of which HTTP stack the
+> title uses. See §23.1-23.2 for the farm rule, the content-based test that
+> replaces the size test, and the repackaged `${sysarm64ec}` builds.
+
 **The module was wrong.** Wine's `wininet` is a separate HTTP implementation
 (`dlls/wininet/http.c` has its own `read_line`, status-line parse and
 chunked/gzip stream handling). It does not call into `winhttp`
@@ -7278,3 +7289,109 @@ the kill).
 relaunches **once**, aborting if the relaunch is also hung rather than looping. The rule was
 verified by replaying it over all three logs above: no false positive on the two good runs, fires
 on the hung one.
+
+## 23. Both online instruments were silently inert, and the jetsam death has a GPU number on it (2026-11-29, measured on device)
+
+Two runs at 21:19 and 21:44, same installed stack. The first died of jetsam
+during world load; the second reached the main menu and then stalled in load.
+Neither produced a single `[http-inet]` or `[http]` line, and the reason is not
+"no traffic" — it is that neither instrument was ever installed where the guest
+looks.
+
+### 23.1 The farm bug: two packages, both on `${system32}`
+
+`docs/CURRENT-STATE.md` (fh6-fex-ios) records the measured rule: an x86-64 guest
+running under FEX in an aarch64 session resolves its imports through `sysx64`,
+and `${sysarm64ec}` is the token that follows the farm to wherever the guest
+actually looks. `WineProcessBridge.m:981-989` is the code: `${sysarm64ec}`
+resolves to `${sysx64}` in an aarch64 session (`${system32}` in an ARM64EC one),
+and is *also* mirrored into system32 at line 1025-1029. A plain `${system32}`
+gets no such mirroring in the other direction.
+
+Both online instruments shipped on `${system32}`:
+
+| package | target | instrument tag |
+|---|---|---|
+| `ml1438-httpsum-pe` | `${system32}/winhttp.dll` | `[http]` |
+| `ml1443-wininet-httpsum-pe` | `${system32}/wininet.dll` | `[http-inet]` |
+
+`tools/wcp/make-pe-wcp.sh` now defaults to `${sysarm64ec}` and its header records
+that three comctl32 packages built the old way "were installed, enabled and never
+loaded". These two were built before that fix and carried the same defect. So
+§9.72's conclusion ("the traffic exists and the thing watching for it was looking
+at a module the title does not use") was one layer too shallow: fixing the
+*module* (winhttp → wininet) did not help, because the *path* was wrong too.
+
+### 23.2 Why §9.72's SizeOfImage proof could not work
+
+§9.72 establishes liveness from `image 0x71eb670000+0xb0000 (winhttp.dll)`
+matching the packaged module's `SizeOfImage = 0xb0000`. That is not
+discriminating: **the bundle's own `arm64ec-windows/winhttp.dll` is also
+`0xb0000`**, because it is the same build. Same for wininet — the packaged
+`0xf0000` equals the bundle's `arm64ec-windows` copy exactly. A size test can
+only prove a *different* build loaded; it cannot prove an instrumented build
+with identical layout loaded.
+
+What does discriminate is content: the packaged DLLs contain the tag,
+`strings app/Madeira/arm64ec-windows/winhttp.dll | grep -c '^\[http\]' -> 0`
+against the packaged copy's `1`. Any future claim about an instrument being live
+should be made against that, not against a size.
+
+### 23.3 Repackaged
+
+`dist/ml1438b-httpsum-sysarm64ec-pe.wcp` and
+`dist/ml1443b-wininet-httpsum-sysarm64ec-pe.wcp` are the same DLLs retargeted to
+`${sysarm64ec}/`, installed and enabled, and confirmed imported on the next
+launch:
+
+```
+[wcp] imported ml1438b-httpsum-sysarm64ec-pe-wine type=Wine files=1 links=1
+[wcp] imported ml1443b-wininet-httpsum-sysarm64ec-pe-wine type=Wine files=1 links=1
+```
+
+**Not yet a verdict.** That run reached the main menu and then stalled in world
+load, and sign-in traffic needs a session that gets past it, so the `[http-inet]`
+question is still open — but it is now open for a reason that can be tested
+instead of one that could not.
+
+**Diagnostic gap.** `[wcp] 9 enabled package(s): 8 links, 2 failed` never names
+which two failed. It appears in good runs too, so it is known background noise,
+but the line cannot distinguish "the usual two" from "the instrument". Worth
+itemising.
+
+### 23.4 The jetsam death, with the GPU number that explains it
+
+The 21:19 run was killed by jetsam at **5723 MB** of the 6144 MB limit (log stops
+mid-write, no crash report, no memory warning — a hard kill, not a graceful
+exit). The last perf window before it:
+
+```
+[perf] ml1108 6.2s: presents=24 (3.9 fps) gpu_busy=3851ms (62% of wall) per-frame: gpu 160.4ms
+```
+
+160.4 ms of GPU work per frame. The same run's earlier windows were 2.2–8.1 ms,
+so this is a **20–70x** jump, not a gradual creep — and it is the largest
+per-frame GPU figure recorded on this title.
+
+Two instrument readings sit beside it and disagree in a way worth keeping:
+
+```
+[wmt] ml1075 video budget now 3472 MB (footprint 5231 of 6144 MB, donated 0 MB)
+[madeira-d3d12] ml1150 Metal currentAllocatedSize 5488 MB
+[madeira-d3d12] metal-gap: Metal 5488 MB = ... + the rest 1456 MB
+```
+
+The budget the layer *advertised* to the guest had been trimmed to 3472 MB, while
+Metal's own `currentAllocatedSize` was 5488 MB — 2.0 GB over what the guest was
+told it had. The gap term "the rest" (placement heaps, libraries, driver objects,
+everything the layer does not categorise) **tripled** from 507 MB to 1456 MB
+during the same run. So the collapse has a memory signature the layer can see and
+does not currently act on: the guest's view and Metal's reality diverged by 2 GB
+while frames were getting 20x more expensive.
+
+`donated 0 MB` is not a defect — `donor-pool-mb` defaults to **Off** and this
+`madeira.cfg` does not set it. But it marks the one lever that would have
+enlarged the 6144 MB wall: `MadeiraMemoryHost` is present, its memory is outside
+the app's jetsam limit, and §9.16/§9.22 record the donor pool working at 14.5 GB
+scale. Every run so far has left that whole mechanism unused. That is the next
+A/B worth running, ahead of any further graphics tuning.
