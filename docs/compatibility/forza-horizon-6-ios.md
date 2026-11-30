@@ -7471,3 +7471,49 @@ Other build-order gotchas worth remembering alongside it:
   fresh checkout must run `tools/build/build-dxmt-ios.sh` before the app build, or
   the app will build against whatever archive happens to be present.
 * the archive is 84 MB, so the gate reads it once; it takes ~0.2 s.
+
+## 25. The JIT pool BRK is unanswered when StikDebug is not attached in the window (2026-11-30)
+
+A run after reinstalling the app could not start: Play reached the pool
+allocation, the process raised its BRK, and the log shows it suspended for
+**38.59 s** before giving up:
+
+```
+[jit-debugger] the pool request was not answered: no debugger is attached.
+BRK suspension lasted 38.59s
+JIT pool allocation FAILED — not starting Wine.
+```
+
+So the failure is not the pool request itself (that mechanism is unchanged and
+worked in the 21:19 baseline, which logged `Allocating 896MB JIT pool via
+debugger...`). It is that **nothing was attached to answer the BRK**.
+
+Two readings were wrong before this was understood, both worth keeping:
+
+1. **`allow-jit: false` is not the blocker.** It is printed in the *successful*
+   21:19 and 21:44 baselines too, and `get-task-allow=1 cs-debugged=1
+   debugger-attached=1` sits on the next line. The entitlement is absent by
+   design inside LiveContainer; JIT comes from the debugger instead.
+
+2. **A missing `madeira.cfg` line does not mean the config is gone.** The
+   `[21:19:58] madeira.cfg: ...` line is emitted when the **game session**
+   starts, not at app start. A run that is refused at Play logs zero cfg lines
+   while the file is present and correct. Confirm with the file's own bytes
+   (`afc` read-back), not with that log line.
+
+**Real defect found:** `StikJITHelper.isAvailable` is
+`UIApplication.shared.canOpenURL("stikdebug://enable-jit")`. Inside LiveContainer
+that returns **false even though the scheme works** — the JIT setup sheet shows
+StikDebug "Not detected / Unavailable" while the very same URL demonstrably
+opens StikDebug. The sheet therefore refuses the one method that can work in a
+guest. `canOpenURL` is the wrong probe here: it answers "is this scheme declared
+for me", not "can this URL be opened". The fix is to treat cannot-detect as
+unknown and attempt the open, reporting the real result from the attach rather
+than from a pre-flight that cannot see the host's app.
+
+The intended LiveContainer flow (per `claimPoolWhileTraced`'s own comment) is:
+LiveContainer's StikDebug script attaches to the **LiveContainer** process, sets
+CS_DEBUGGED across the tree, and leaves; Madeira must claim its pool **inside
+that window**, because a later Play request is a BRK with nothing to answer it.
+A reinstall changes the signature LiveContainer carries, so this window is worth
+re-checking after every reinstall before blaming the game side.
