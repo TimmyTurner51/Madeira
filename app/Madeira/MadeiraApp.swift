@@ -79,6 +79,23 @@ struct MadeiraApp: App {
         // A package pushed into Documents/Import is installed on the next launch, so a
         // component release takes no UI interaction at all.
         Task { @MainActor in WCPComponentsModel.shared.installInboxAtLaunch() }
+        // A debugger that is attached now may be gone before Play is tapped: under
+        // LiveContainer it is the guest's launch session, which detaches as soon as it
+        // has set CS_DEBUGGED. Take the JIT pool inside that window so a later launch
+        // has one.
+        //
+        // Restored 2026-11-30. 9b468c77 dropped this on the grounds that "the pool
+        // sizing comes from the launch/game config at Play now", which is true for a
+        // NATIVE install: Play there can drive StikDebug itself and size the pool to
+        // the game. It is false inside LiveContainer, where Play has no debugger to
+        // answer the pool's BRK. The evidence is a run that suspended for 38.59s and
+        // then logged "JIT pool allocation FAILED — not starting Wine". The sizing
+        // objection does not bite for the FH6 baseline either: madeira.cfg already
+        // asks for pool=896, which is this default.
+        //
+        // Still scoped: claimPoolWhileTraced is a no-op outside LiveContainer unless
+        // MADEIRA_JIT_EARLY_POOL is set, and a no-op when nothing is attached.
+        Task.detached(priority: .userInitiated) { StikJITHelper.claimPoolWhileTraced() }
         // Opt-in iPhone pointer experiments (PhonePointer.m): before any scene exists.
         madeira_phone_pointer_setup()
         // madeira-bcd: the Metal Performance HUD's performance insights (the
