@@ -7184,3 +7184,39 @@ that reaches gameplay, where section 18's steady state applies.
 Scope note: this run was 5 minutes of load/menus with 12,470 presents and 94 hitches. It
 validates the instruments and localises the worst single stall, but it is not a gameplay FPS
 measurement.
+
+## 21. Cutting FEX recompiles by 18% did not reduce hitches (2026-11-29, measured)
+
+Section 18's strongest predictor was compiles: `corr(fps, compiles) = -0.59`, and
+`corr(fps, compiles | draws held) = -0.50`. So the obvious lever was to stop the recompiles.
+There is a real mechanism for them in this fork: the code-buffer chain defaults to **128 MB**
+on iOS (four 32 MB generations, `CPUBackend.cpp`), and on reaching it the caller *starts a new
+chain*, which **clears the code cache** — every block then recompiles. `c16` hit that path four
+times.
+
+`FEX_CODE_BUDGET_MB` is an env override, so this was A/B'd with **no rebuild**, on the same
+`xtajit64.dll` (the ml1431c build), with the 85-key verified config plus one key.
+
+| metric | 128 MB (c16) | 256 MB | change |
+| --- | --- | --- | --- |
+| code-buffer clears | 4 in 3320 windows | 3 in 4078 windows | −37% per window |
+| compiles | 330,313 (99.5/window) | 332,143 (81.4/window) | **−18% per window** |
+| hitches | 72 in 3320 windows (0.0217/w) | 86 in 4078 windows (0.0211/w) | −3%, **unchanged** |
+| peak footprint | 6048 MB | 5941 MB | not worse |
+
+The knob demonstrably applied (`[code-buffer] rollover ... budget=256MB` in the log), so this is
+not a case of the config silently not taking. An 18% reduction in compile volume bought no
+measurable hitch relief.
+
+**That is the useful part.** It means the correlation with compiles is not a volume effect, and
+the plans that follow from "compiles cause the stutter" — a cross-run block cache, a bigger code
+budget, fewer clears — should not be expected to fix it. Either the cost is concentrated in a
+particular class of compile (cold-path bursts, one bad RIP) rather than summed volume, or compiles
+co-vary with the real cause. The next measurement should classify compiles rather than count them:
+`[CB_COMPILE]` already stores `top_rip[0..2]`, so correlate hitch frames against *which* RIPs
+compiled in that window, not how many.
+
+Caveats: the two runs are different sessions of different length (3320 vs 4078 windows), so this
+is not a controlled A/B and the hitch comparison has that noise; only per-window rates are being
+compared. The setting was reverted afterwards to keep the pinned baseline (85 keys + FASTSYNC_SEM)
+intact — it is a documented knob, not an adopted default.
