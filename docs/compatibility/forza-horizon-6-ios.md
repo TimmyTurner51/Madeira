@@ -7153,3 +7153,34 @@ to validate the instrument, but it is not an FPS measurement and the earlier rep
 comes from a different, longer run. The two disagree on dominance over their first ~18M misses
 (53–99% there, 15–22% here), so dominance is workload-dependent and must be read per run rather
 than assumed.
+
+## 20. The single worst stall in a load session is a GPU hold on a nearly empty command buffer (2026-11-29)
+
+The `ml1439` instrumentation printed four "slow command buffer" events in the 5-minute
+load-and-menu run behind section 19, and all four cleared the same test: **the GPU held the
+whole time**. That is the opposite of the steady-state profile in section 18, where the GPU
+does 2–3 ms/frame while the CPU sits in swap reads, so it is worth separating.
+
+| gpu ms | lists | commands | µs per command | cpu waited |
+| --- | --- | --- | --- | --- |
+| **3960.3** | **3** | **177** | **22,374** | 0.0 ms |
+| 125.9 | 26 | 9193 | 13.7 | 22.7 ms |
+| 155.1 | 26 | 8639 | 18.0 | 24.5 ms |
+| 234.4 | 26 | 9006 | 26.0 | 11.2 ms |
+
+The three ordinary events are throughput-limited and their per-command cost is uniform
+(14–26 µs), which is what a busy GPU looks like. The 3.96-second event is not: 177 commands
+should cost ~3 ms at that rate, and instead each command averaged 22 ms — about 1000× the
+others. The CPU did not wait on it at all (0.0 ms), so nothing on the guest side was blocking.
+That shape is a one-time cost paid *per command* — shader/pipeline compilation, a residency
+commit or a large first-use allocation — rather than draws.
+
+Supporting that reading, the same window printed `ml1410 residency commit 35.1ms carrying
+92 MB (1539 members in the set, 1651 added total)`, i.e. residency work was being added at the
+time. It is a single event, so this is an observation and not yet a measured cause: the next
+step is to correlate `ml1439` events against the PSO-creation and residency counters on a run
+that reaches gameplay, where section 18's steady state applies.
+
+Scope note: this run was 5 minutes of load/menus with 12,470 presents and 94 hitches. It
+validates the instruments and localises the worst single stall, but it is not a gameplay FPS
+measurement.
