@@ -920,6 +920,13 @@ static void madeira_apply_wcp_components(NSFileManager *fm, NSString *prefix, BO
     if (![components isKindOfClass:[NSArray class]]) return;
 
     int linked = 0, failed = 0, envs = 0, active = 0, packages = 0;
+    /* ml1444: the summary counted failures but never named the package they
+     * belonged to, so "8 links, 2 failed" could not be acted on. Every failure
+     * path below already prints its own reason, and yet a run reported 2
+     * failures with no reason line at all -- which means the count and the
+     * reasons could disagree without anyone noticing. Print both, so a bare
+     * count can never again stand in for an answer. */
+    NSMutableString *failedIDs = [NSMutableString string];
 
     for (NSDictionary *component in components) {
         if (![component isKindOfClass:[NSDictionary class]] || ![component[@"enabled"] boolValue]) continue;
@@ -942,6 +949,7 @@ static void madeira_apply_wcp_components(NSFileManager *fm, NSString *prefix, BO
 
         NSArray *layout = component[@"layout"];
         if (![layout isKindOfClass:[NSArray class]]) continue;
+        int failedBefore = failed;
         for (NSDictionary *item in layout) {
             if (![item isKindOfClass:[NSDictionary class]]) {
                 /* ml1432: a bare `failed` count cannot be acted on -- "4 links, 1
@@ -1045,12 +1053,18 @@ static void madeira_apply_wcp_components(NSFileManager *fm, NSString *prefix, BO
                 failed++;
             }
         }
+        if (failed > failedBefore) {
+            [failedIDs appendFormat:@"%@%@(%d)", failedIDs.length ? @", " : @"", identifier, failed - failedBefore];
+        }
         active++;
     }
 
     if (packages)
-        dprintf(STDERR_FILENO, "[wcp] %d enabled package(s): %d links, %d failed, %d environment entries\n",
-                active, linked, failed, envs);
+        dprintf(STDERR_FILENO, "[wcp] %d enabled package(s): %d links, %d failed%s%s, %d environment entries\n",
+                active, linked, failed,
+                failedIDs.length ? " -- " : "",
+                failedIDs.length ? failedIDs.UTF8String : "",
+                envs);
 }
 
 /* C:\windows\syswow64: the i386 farm, the Windows name for this pattern. A
