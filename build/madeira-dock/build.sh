@@ -30,7 +30,27 @@ OUT="$REPO_ROOT/app/Madeira/arm64ec-windows"
 bash "$REPO_ROOT/build/dock-patches/apply.sh"
 
 if [ "${1:-}" = "--check" ]; then
-    (cd "$SRC" && bash tools/check.sh)
+    # The check runs with the HOST compiler, not the cross compiler. But
+    # tools/build/build-runtime-component.sh runs setup-llvm-mingw.sh first, which
+    # puts the mingw toolchain on PATH for the rest of the script -- and check.sh
+    # resolves `command -v clang`, which then finds llvm-mingw's clang. That clang
+    # ships no macOS SDK headers, so every test dies on the first include
+    # ("'assert.h' file not found") and the component build fails at a step that
+    # has nothing to do with the artifact.
+    #
+    # /usr/bin/clang first, deliberately, and NOT `xcrun --find clang`:
+    # /usr/bin/clang is the shim that supplies the SDK sysroot, while xcrun
+    # returns the bare toolchain binary, which on this machine cannot find
+    # <assert.h> even for a one-line program.
+    host_cc="${HOST_CC:-}"
+    if [ -z "$host_cc" ] && [ -x /usr/bin/clang ]; then
+        host_cc=/usr/bin/clang
+    fi
+    if [ -z "$host_cc" ] && command -v xcrun >/dev/null 2>&1; then
+        host_cc="$(xcrun --find clang 2>/dev/null || true)"
+    fi
+    [ -n "$host_cc" ] || host_cc="$(command -v cc)"
+    (cd "$SRC" && HOST_CC="$host_cc" bash tools/check.sh)
 fi
 
 TMP="$(mktemp -d)"
