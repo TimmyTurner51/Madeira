@@ -7220,3 +7220,44 @@ Caveats: the two runs are different sessions of different length (3320 vs 4078 w
 is not a controlled A/B and the hitch comparison has that noise; only per-window rates are being
 compared. The setting was reverted afterwards to keep the pinned baseline (85 keys + FASTSYNC_SEM)
 intact — it is a documented knob, not an adopted default.
+
+## 22. A boot hang with a live render link: the guest runs for minutes and never presents (2026-11-29)
+
+A launch at 20:18 stalled **990 s** and had to be killed by hand. It is a failure mode distinct
+from the documented boot crashes (16 faults, wild RSP): here the guest starts successfully and
+keeps executing, but never produces a frame.
+
+The log states it plainly, and the promotion line is the discriminator:
+
+    [promote] link ran 601 ticks in 10.0 s = 60.0 Hz (mean 16.7 ms, longest gap 16.7 ms, target 17 ms)
+              | game presents +0 (STALLED 990.2 s: the link is live, the title is not presenting)
+
+So the display link is healthy and on time; the guest simply never presents. FH6's own overlay
+agreed (`STALL 970s`, `GPU 1%`). Two things this is *not*:
+
+- **Not memory.** `[footprint] phys=1206 MB (peak 1488)` — nowhere near the 6144 MB ceiling, with
+  691 MB compressed and 581 MB external.
+- **Not a regression from the session's changes.** The config dump is byte-comparable against the
+  last working run and differs in **0 of 86 keys**, and the component set is identical (`[wcp] 8
+  enabled package(s): 7 links, 2 failed` appears in *both* the working and the hung run, so those
+  two failed links are background noise, not the cause). Same inputs, different outcome: this is
+  flakiness, consistent with the recorded rule that rapid relaunches on this device produce boot
+  failures that mimic regressions.
+
+What the guest was doing instead of presenting: the API sampler read
+`xaudio2_9.dll+0x309a4=2827/s user32.dll+0x4b324=1623/s`, i.e. spinning in audio and user32 calls
+with `parked=436` waiters and a live stamp holder (`[stamp-set] LIVE S-holder tid=01c4`). Not
+enough on its own to name the blocking call, but it is not a GPU or memory stall.
+
+**This changes how `presents=0` must be read.** The earlier rule — "FH6 can take 120 s+ before its
+first present, do not call it a crash" — is still right, but insufficient on its own: a session can
+also be permanently hung. The pair of signals that separates them is already in the log, and
+`dev-run-fh6.sh`/`fh6-worldload.sh` already parse it (worldload aborted with "STALLED 387s"):
+
+- `[promote] ... game presents +0 (STALLED N s: ...)` with N climbing past ~200 s while a
+  60.0 Hz link keeps ticking = **hung, kill and relaunch**; waiting cannot help.
+- `presents=0` with the link ticking for under ~120 s = the documented cold start; still wait.
+
+Actionable follow-up: have the launcher kill and retry automatically on the first signal instead
+of consuming its whole monitor window, and make the summary print the footprint and component
+count so a hung run cannot be mistaken for a memory wall.
