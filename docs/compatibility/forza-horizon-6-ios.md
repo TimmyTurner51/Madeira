@@ -7390,8 +7390,28 @@ does not currently act on: the guest's view and Metal's reality diverged by 2 GB
 while frames were getting 20x more expensive.
 
 `donated 0 MB` is not a defect — `donor-pool-mb` defaults to **Off** and this
-`madeira.cfg` does not set it. But it marks the one lever that would have
-enlarged the 6144 MB wall: `MadeiraMemoryHost` is present, its memory is outside
-the app's jetsam limit, and §9.16/§9.22 record the donor pool working at 14.5 GB
-scale. Every run so far has left that whole mechanism unused. That is the next
-A/B worth running, ahead of any further graphics tuning.
+`madeira.cfg` does not set it. It does **not**, however, mark a lever that is
+available here. §9.6x's own note is decisive: the donor pool's
+`MadeiraMemoryHost.appex` lookup "only resolves for a natively installed app",
+and this session runs inside LiveContainer, so the extension cannot be started
+and the pool cannot engage at all. Raising `donor-pool-mb` in this environment
+would produce `donated 0 MB` again, not headroom. The donor pool is a *native*
+install lever, not a LiveContainer one — do not spend a run on it here.
+
+**The real mechanism of the divergence is that the trim is advisory.** `ml1075`
+(and `ml1103`'s `vram-trim-mb`) computes a diminished number and *reports* it as
+DXGI's budget; nothing in the layer evicts to enforce it. The comment above the
+function is explicit about the intent — "On Windows, DXGI's budget MOVES under
+memory pressure and RAGE trims its texture pool when it shrinks" — so the guest
+is expected to react. In this run it did not react far enough: the advertised
+budget fell to 3472 MB while Metal grew to 5488 MB, a **2.0 GB overshoot of the
+guest's own advertised budget**, and then jetsam killed the process. An advisory
+budget is the correct DXGI semantic; the consequence is that an overrun like
+this is invisible unless someone subtracts two lines from different log sections.
+
+That is the instrument this leaves owed: one line stating advertised-vs-actual
+and flagging the overshoot, so "the guest ignored its budget" is a reading and
+not an inference. Enforcing it layer-side would mean evicting live resources,
+which needs residency knowledge the layer does not have, so the measurement has
+to come before any such change.
+
