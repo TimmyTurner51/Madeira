@@ -7121,5 +7121,35 @@ The patch is byte-identical to what was built: reverting the working tree and le
 `build/fex-patches/apply.sh` re-apply it reproduces
 `shasum -a 256 LookupCache.h = cd4dc598f1fa599d7295ed9cf4b05540efd5d431e4dd023b83fb07714d76569e`,
 so `app/Madeira/arm64ec-windows/xtajit64.dll` and `dist/ml1431c-l1miss-window-fex.wcp` are that
-source. **On-device confirmation is pending**: the phone was not reachable over AFC when the
-component was built, so no run has yet printed the corrected line.
+source.
+
+**Confirmed on device** (`dist/ml1431c-l1miss-window-fex.wcp` installed over AFC, then a run
+through `tools/local/dev-run-fh6.sh`; it auto-disabled `ml1449-chaingrowth-fex`, which writes
+the same `xtajit64.dll`). The line now reads:
+
+    [l1-miss] ml1124 17825792 L1 misses total, 177399/s over the last 2^20;
+              top miss_rip[0]=0x7070780000 (216011) miss_rip[1]=0x7070790080 (155059) crc=0
+    [l1-miss] ml1431 top bucket holds 20.6% of 1048576 window misses
+              (no single RIP dominates (uniform over 64 buckets would be 1.6%):
+               suspect many-RIP aliasing or resize churn)
+
+Three things are now checkable where they were not before: the denominator is exactly one
+window (`1048575`–`1048577` across prints, the ±1 being the concurrent-miss race), every share
+is ≤100%, and the printed counts agree with the share (`216011 / 1048576 = 20.6%`). The verdict
+for this run is **no single RIP dominates** — shares of 14.8, 15.6, 20.6, 21.3 and 21.6% across
+five windows — and the per-RIP counts corroborate it directly: the top two RIPs hold 216011 and
+155059 of ~1.05M misses, so the load is genuinely spread over several RIPs.
+
+Two consequences for the next step. First, the old "path that skips L1" reading does not hold
+for a menu-and-load run like this one, so the aliasing/churn branch the source comment describes
+is the live hypothesis: `0x7070780000` and `0x7070790080` are 64 KiB+ apart and both lead, which
+is the shape a congruent-pair eviction makes. Second, `crc=0` on every one of these prints means
+none of the misses arrive through `ValidateCRC`, so `FEX_SMCCHECKS` revalidation is *not* what
+evicts them — that half of ml1340's open question is answered: chunk-granular SMC invalidation
+would not fix this.
+
+Note the scope: this run reached load/menus and executed ~17.8M block lookups, which is enough
+to validate the instrument, but it is not an FPS measurement and the earlier replay table above
+comes from a different, longer run. The two disagree on dominance over their first ~18M misses
+(53–99% there, 15–22% here), so dominance is workload-dependent and must be read per run rather
+than assumed.
