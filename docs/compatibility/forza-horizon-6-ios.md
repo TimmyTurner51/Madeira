@@ -7237,12 +7237,19 @@ agreed (`STALL 970s`, `GPU 1%`). Two things this is *not*:
 
 - **Not memory.** `[footprint] phys=1206 MB (peak 1488)` — nowhere near the 6144 MB ceiling, with
   691 MB compressed and 581 MB external.
-- **Not a regression from the session's changes.** The config dump is byte-comparable against the
-  last working run and differs in **0 of 86 keys**, and the component set is identical (`[wcp] 8
-  enabled package(s): 7 links, 2 failed` appears in *both* the working and the hung run, so those
-  two failed links are background noise, not the cause). Same inputs, different outcome: this is
-  flakiness, consistent with the recorded rule that rapid relaunches on this device produce boot
-  failures that mimic regressions.
+- **Not a regression from the session's changes.** The config dump differs in **0 of 86 keys**
+  against `c16`, a run that presented 5,087 frames, and the component set matches (`[wcp] 8
+  enabled package(s): 7 links, 2 failed` appears in the good run as well, so those two failed
+  links are background noise, not the cause). Same inputs, different outcome: this is flakiness,
+  consistent with the recorded rule that rapid relaunches on this device produce boot failures
+  that mimic regressions.
+
+  *Correction, recorded because the first version of this section got it wrong:* the comparison
+  was first run against `/tmp/fh6-run.txt`, which `dev-run-fh6.sh` overwrites on every launch —
+  at that point it was the hung session itself (both logs span 20:18, both have zero `ml1108`
+  windows), so the claim rested on comparing the hang to itself. It was re-run against `c15`/`c16`,
+  which are genuinely good sessions, and the 0-of-86 result held. The conclusion was right; the
+  evidence was not, until re-checked.
 
 What the guest was doing instead of presenting: the API sampler read
 `xaudio2_9.dll+0x309a4=2827/s user32.dll+0x4b324=1623/s`, i.e. spinning in audio and user32 calls
@@ -7251,13 +7258,23 @@ enough on its own to name the blocking call, but it is not a GPU or memory stall
 
 **This changes how `presents=0` must be read.** The earlier rule — "FH6 can take 120 s+ before its
 first present, do not call it a crash" — is still right, but insufficient on its own: a session can
-also be permanently hung. The pair of signals that separates them is already in the log, and
-`dev-run-fh6.sh`/`fh6-worldload.sh` already parse it (worldload aborted with "STALLED 387s"):
+also be permanently hung. The two signals that separate them are already in the log, and the
+measured values bracket the cases exactly:
 
-- `[promote] ... game presents +0 (STALLED N s: ...)` with N climbing past ~200 s while a
-  60.0 Hz link keeps ticking = **hung, kill and relaunch**; waiting cannot help.
-- `presents=0` with the link ticking for under ~120 s = the documented cold start; still wait.
+| log | max `STALLED` | `ml1108` perf windows | verdict |
+| --- | --- | --- | --- |
+| `c15` (good) | 10.0 | 25 | cold start / healthy |
+| `c16` (good) | 10.0 | 20 | cold start / healthy |
+| 20:18 run | **990.2** | **0** | hung |
 
-Actionable follow-up: have the launcher kill and retry automatically on the first signal instead
-of consuming its whole monitor window, and make the summary print the footprint and component
-count so a hung run cannot be mistaken for a memory wall.
+Both signals are required, and that is what makes the test safe: a healthy cold start also has no
+`ml1108` window yet, but its `STALLED` counter stays at 10 s while the link waits, so it cannot
+reach the limit. Grep the `STALLED` that the *promote* line reports — not `detach-wait: presents=`,
+whose count is a stale cross-session figure (it read 61 on the hung run and would have suppressed
+the kill).
+
+`dev-run-fh6.sh` now enforces this (`watch_run`): during the wait it polls the log, and on
+`STALLED >= MADEIRA_STALL_LIMIT` (default 200) with zero perf windows it kills LiveContainer and
+relaunches **once**, aborting if the relaunch is also hung rather than looping. The rule was
+verified by replaying it over all three logs above: no false positive on the two good runs, fires
+on the hung one.

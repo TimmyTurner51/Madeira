@@ -304,8 +304,59 @@ drive_into_game() {
     return 0
 }
 
-echo "== waiting ${WAIT}s for the run to develop"
-sleep "$WAIT"
+# ml1431d / docs sec.22: a hung boot must not consume the whole wait window.
+#
+# The guest can start, keep a healthy 60 Hz display link, and never present a single
+# frame. On 2026-11-29 that ran 990 s and had to be killed by hand; this script had
+# already slept out its window and reported "presents=0", which reads exactly like the
+# documented cold start ("FH6 can take 120 s+ before its first present"). Waiting
+# cannot clear that state, so the log's own discriminator is acted on instead:
+#
+#   link ticking + "STALLED N s" with zero presents + N past the limit  -> hung
+#   link ticking + presents=0 for under the limit                       -> cold start, wait
+#
+# Kill and relaunch once. Anything more would hide a real regression behind retries.
+STALL_LIMIT="${MADEIRA_STALL_LIMIT:-200}"
+watch_run() {
+    local secs="$1" waited=0 retried=0 mx w
+    while [ "$waited" -lt "$secs" ]; do
+        sleep 20
+        waited=$((waited + 20))
+        pull_log /tmp/fh6-watch.txt || continue
+        # Two signals, BOTH required, measured on the two logs that bracket the cases:
+        #   good run (c15/c16): max STALLED 10.0, 20-25 ml1108 perf windows
+        #   hang (2026-11-29):  max STALLED 990,  0 ml1108 perf windows
+        # Requiring both is what makes this safe: a healthy cold start also has no
+        # ml1108 window yet, but its STALLED counter stays at 10 while the link waits,
+        # so it cannot trip the limit. grep the STALLED that the promote line reports,
+        # not `detach-wait: presents=`, whose count is a stale cross-session figure
+        # (it read 61 on the hung run and would have suppressed the kill).
+        mx=$(LC_ALL=C grep -aoE 'STALLED [0-9.]+' /tmp/fh6-watch.txt 2>/dev/null \
+             | grep -oE '[0-9.]+' | sort -n | tail -1)
+        w=$(LC_ALL=C grep -acE 'ml1108 [0-9.]+s: presents=' /tmp/fh6-watch.txt 2>/dev/null)
+        if [ -n "${mx:-}" ] && [ "${mx%.*}" -ge "$STALL_LIMIT" ] && [ "${w:-0}" = 0 ]; then
+            if [ "$retried" = 1 ]; then
+                echo "ABORT: hung again (STALLED ${mx}s, zero perf windows) after one relaunch -- not retrying" >&2
+                return 2
+            fi
+            echo "== HUNG: link live but STALLED ${mx}s with zero perf windows -- killing and relaunching once"
+            iosdev kill-bundle LiveContainer >/dev/null 2>&1 || true
+            sleep 6
+            if ./tools/local/dev-run-madeira.sh >/tmp/fh6-launch-retry.log 2>&1; then
+                echo "== relaunched after the hang; continuing to wait"
+                retried=1
+            else
+                tail -6 /tmp/fh6-launch-retry.log
+                echo "ABORT: relaunch after the hang failed" >&2
+                return 2
+            fi
+        fi
+    done
+    return 0
+}
+
+echo "== waiting ${WAIT}s for the run to develop (watchdog kills a hung boot)"
+watch_run "$WAIT" || exit $?
 
 # The launch is not the goal: the game has to be RUNNING for any measurement to
 # mean something, and its menus only take gamepad A (see tap_pad_A).
