@@ -6621,3 +6621,457 @@ fallback, not create room.
 Instrumentation added meanwhile: `[poolwin]` (`MADEIRA_POOLWIN=1`, off by default) prints
 the pool-band request at each stage. It is only useful together with the caveat above,
 which is why the gate defaults to off.
+
+## 16. The settings fix was packaged for the wrong architecture
+
+Section 13 built TaskDialog into the **arm64ec** comctl32 and section 14 got that
+override loading. Settings still stalled: 1,001 more `COMCTL32.dll.345 ... aborting`
+and 19 stack overflows. The patch was correct and the package was well-formed. It was
+simply never the image the guest runs.
+
+### 16.1 How the arch was identified
+
+The size of the mapped image is the discriminator, and it needs no guesswork. Every
+comctl32 copy in the bundle has a distinct `SizeOfImage`:
+
+| bundle copy | `SizeOfImage` | file |
+|---|---|---|
+| `aarch64-windows/comctl32.dll` | **0x160000** | 1,835,008 |
+| `arm64ec-windows/comctl32.dll` | 0x180000 | 1,966,080 |
+| `i386-windows/comctl32.dll` | 0xfb000 | 1,388,544 |
+
+The log's pool-copy line names both the size and the module:
+
+```
+[jit-pool] image 0x71fee20000+0x160000 (comctl32.dll) → pool ...
+```
+
+`0x160000` is the **aarch64** build. So the guest maps
+`aarch64-windows/comctl32.dll`, and an override staged only under
+`pe/arm64ec-windows/` can never be reached — `[builtin-any]` probes stayed at 0 and
+`[builtin-override] using …` named only `ntdll.dll`.
+
+Note the related false trail: `[va-scan]`-style reasoning about which file loaded is
+unreliable, but `[file-fail]` lines naming
+`Components/<id>/pe/aarch64-windows/…` are direct proof that `WINEDLLPATH` *is*
+searched for the aarch64 face — the package just had nothing there.
+
+### 16.2 The export stub, and what a real fix looks like
+
+The bundled aarch64 comctl32 exports **114** names, none of them TaskDialog. Its export
+table still reserves ordinals up to 421 (`Base=2`, 420 functions), so ordinal 345
+resolves to a Wine stub — which is exactly what prints
+`unimplemented function COMCTL32.dll.345` and aborts the thread.
+
+A correct build adds the two names without disturbing the rest:
+
+```
+bundle aa64    named=114  TaskDialog=[]
+patched aa64   named=116  TaskDialog=['TaskDialog', 'TaskDialogIndirect']
+               .text vsz 0x809bc -> 0x88914 (+32.6 KB)
+```
+
+`wine/build-macos` is the tree that emits `aarch64-windows` (`build-arm64ec` emits
+arm64ec, `build-i386` i386). `tools/wcp/make-builtin-wcp.sh` had `arm64ec-windows`
+hardcoded in three places, so it *could not* package the arch that matters; it now
+derives the arch folder from the built DLL's own path and refuses to guess.
+
+### 16.3 STATUS: the aarch64 package is built but NOT shippable yet
+
+Enabling the patched aarch64 comctl32 crashed the guest: 16 `fault_rip` /
+`0xC0000005` with the same `UNMAPPED AT ENTRY` + `[rip-leak] … IS POOL addr`
+signature as the debug-section crash of section 14. The control run with the
+same packages but that one disabled is healthy:
+
+| run | aarch64 patched | faults @150s | presents |
+|---|---|---|---|
+| probe (1.18 only) | no | 0 | 4 logs, healthy |
+| `WINEDLLOVERRIDES=comctl32=b` | no | 18 | 1 |
+| 1.19 aarch64 enabled | **yes** | 16 | 0 |
+| control (1.19 disabled) | no | **0** | **3,207** |
+
+So the aarch64 build is the current blocker, and it is **not** the debug-section
+problem again — the artifact is stripped, 6 sections, `SizeOfImage` identical to the
+bundle. The likely cause is drift: `dlls/comctl32` was touched by `201f3eff` (2026-11-26)
+after the shipped bundle was built, so a rebuild is not a minimal delta any more. The
+next step is to build the aarch64 DLL from the bundle's own source state plus only the
+TaskDialog change, and re-A/B before anything is shipped.
+
+Until that is resolved the settings menu still aborts on `.345`. Do not describe the
+settings bug as fixed: a booting game with a working TaskDialog export table is not the
+same thing as a settings menu that opens.
+
+### 16.4 Import-table parity was not the cause either
+
+The one real source difference between the shipped aarch64 comctl32 and a rebuild is
+`201f3eff` (2026-11-26), which moved `oleacc winmm` from `DELAYIMPORTS` to `IMPORTS`.
+A rebuild with the bundle's `DELAYIMPORTS` form does put the import table back in line —
+
+```
+bundle aa64  : user32 gdi32 advapi32 kernelbase winmm ucrtbase kernel32 ntdll
+1.19 build   : user32 gdi32 advapi32 kernelbase oleaut32 oleacc winmm ucrtbase kernel32 ntdll
+1.20 build   : user32 gdi32 advapi32 kernelbase oleaut32 ucrtbase kernel32 ntdll
+               (oleacc/winmm via -delayload; oleaut32 remains, it is in IMPORTS upstream)
+```
+
+— and `oleaut32.dll` and `oleacc.dll` both exist in `aarch64-windows/`, so nothing is
+missing at load time. It still crashed: 15 `fault_rip`, `presents=0`, exits 2, in the
+same `UNMAPPED AT ENTRY` shape. Import parity is therefore not the trigger, and neither
+is the debug-section rule of section 14 (these artifacts are stripped, 6 sections,
+`SizeOfImage` equal to the bundle's).
+
+So a comctl32 rebuilt for aarch64 from this tree is **not** interchangeable with the
+shipped one for reasons not yet isolated. Two candidate explanations remain, and both
+should be tested before writing any more code:
+
+1. The shipped aarch64 comctl32 was built from a *newer or different* source state than
+   `wine/build-macos` currently compiles (the bundle was built 2026-11-14; `build-macos`
+   object files are from the same period but not necessarily the same inputs).
+2. The aarch64 face is not the image the failing call uses at all, and the pool address
+   `0x160DD6724` in the abort belongs to a different module; `[pool-caller]` names
+   comctl32 at `0x108e80000`, which is not that address.
+
+Either way the honest state is: **the settings menu still aborts on `COMCTL32.dll.345`
+and nothing shipped changes that.** The arm64ec package (section 13/14) is real work with
+a real TaskDialog export table, and it boots and plays cleanly, but for this title it is
+inert. Do not report the settings bug as fixed.
+
+Decision taken: 1.19 and 1.20 are left **disabled** on the device; 1.18 stays enabled.
+The verified baseline (section 9's cfg, 85 keys) is unchanged, and the `env.WINEDLLOVERRIDES
+= comctl32=b` experiment used to probe the builtin path was reverted.
+
+### 16.5 The aarch64 override cannot be delivered by this mechanism at all
+
+The decisive experiment was to package the **shipped DLL's own bytes** — no rebuild, no
+patch, byte-for-byte the file that already works — as an aarch64 builtin override:
+
+```
+staged == shipped bytes: True      (FH6-iOS-1.22-aa64-shippedbytes)
+→ presents 0, faults 16, exits 2
+```
+
+The guest then dies at boot with a wild stack pointer, which no DLL content can explain:
+
+```
+[fault_rip] rip=0x164cbc69c ... <== UNMAPPED AT ENTRY (wild pointer)
+[rip-leak] guest RIP 0x164cbc69c IS POOL addr
+[rip-leak] guest RSP=0x1aa3c stack: 0 0 0 0 0 0 0 0
+```
+
+So the trigger is **where the file comes from**, not what is in it. Whatever maps
+`aarch64-windows/comctl32.dll` for this title does not tolerate the image being served
+from `Documents/Components/<id>/pe/aarch64-windows/`, even though the identical bytes
+served from the app bundle are fine. Section 13's TaskDialog export table is therefore
+correct and undeliverable: the settings menu keeps aborting on `COMCTL32.dll.345`.
+
+**Measurement hygiene, learned the hard way.** Four consecutive launches all crashed
+(16 faults) even with progressively simpler configs, including one with no override
+enabled; after a 90 s cooldown the same config presented 5,087 frames with zero faults.
+Back-to-back launches on this device produce boot crashes that look exactly like a
+regression. Every A/B below was re-taken with >=120 s of cooling, and each pair holds:
+
+| config | presents @120 s | faults |
+|---|---|---|
+| 1.18 arm64ec only (control) | 3,207 / 4,995 / 5,087 / 4,910 | 0 |
+| 1.19 / 1.20 / 1.21 / 1.22 aarch64 | 0 | 15-16 |
+
+Any conclusion drawn from runs launched minutes apart from a previous session is void.
+
+### 16.6 The Wine-kind package route does not deliver it either
+
+The builtin route fails because `find_builtin_dll()`'s override hook is unreachable for
+anything but ntdll: `[builtin-any]` probes stay at 0 while
+`[builtin-override] using …/ntdll.dll` appears twice. ntdll gets there because
+`load_ntdll()` builds its path itself and calls `builtin_override_pe_file()` directly;
+every other DLL is resolved from `drive_c/windows/system32`, which
+`WineProcessBridge.m` re-seeds from the app bundle on every launch.
+
+Since that seeding runs *before* the `[wcp]` link pass, a **Wine**-kind package was tried
+next — its `${aarch64}/…` target lands on system32 after the bundle links:
+
+```
+package : Wine FH6-iOS-1.23-comctl32td-aa64-wine kind=wine
+[wcp] 7 enabled package(s): 6 links, 2 failed, 0 environment entries
+```
+
+It did not take effect. `[copy-verify] comctl32.dll: OK, 33 .text pages` is the same 33
+pages the bundle's DLL reports, while the patched build's larger `.text` would not be.
+The second failed link (`1 failed` normally, `2` with this package) is most likely this
+one, but the loader does not say which link fails (`one-failed-link`, section 9.40).
+
+Conclusion: there is no package-only route to a comctl32 override on this title. The
+two options left are both app-side — seed `system32` from the component, or patch the
+shipped DLL in the bundle itself. Neither is a `.wcp` change.
+
+### 16.7 WORKING RECIPE: how to actually load a Wine system DLL
+
+Two independent mistakes made every earlier attempt inert. Both are now known, and the
+image size proves the difference.
+
+**Mistake 1 — wrong package type.** A `Wine-Builtin` package (`pe/<arch>-windows/`,
+dest `pe/...`) is only reachable by `find_builtin_dll`, which FH6 never reaches for
+anything but ntdll. Its `[builtin-any]` probes stay at 0. Use **`type: "Wine"`** with a
+real farm destination instead; the link pass runs after the bundle seeding and wins.
+
+**Mistake 2 — wrong farm.** `${aarch64}` resolves to `system32` in an aarch64 session
+and to `sysaa64` in an ARM64EC one; it is the *aarch64* face. FH6's x86-64 game process
+runs ARM64EC and resolves out of **`${sysarm64ec}`** — `sysx64` in an aarch64 session,
+`system32` in an ARM64EC one. A DLL built for arm64ec must go there.
+
+The recipe:
+
+```json
+{
+  "type": "Wine",
+  "versionName": "<name>",
+  "versionCode": 1,
+  "files": [
+    { "source": "files/lib/wine/arm64ec-windows/comctl32.dll",
+      "target": "${sysarm64ec}/comctl32.dll" }
+  ]
+}
+```
+
+**How to prove it took effect — do not skip this.** Every bundled copy has a distinct
+`SizeOfImage`, so the `[jit-pool] image` line names the file that actually loaded:
+
+| image | `SizeOfImage` | `.text` pages (`copy-verify`) |
+|---|---|---|
+| aarch64 bundle | 0x160000 | 33 |
+| arm64ec bundle | 0x180000 | 35 |
+| **patched arm64ec (TaskDialog)** | **0x190000** | 37 |
+
+Before: `+0x160000 x4, +0x180000 x2`. After installing the package above:
+`+0x160000 x4, +0x190000 x2` and `[wcp] 7 enabled package(s): 6 links`. That is the
+assertion a previous session was missing -- it checked "the game boots", which only
+proves the package is harmless, never that it is live.
+
+**Third trap, non-obvious:** `state.json` is read at session start. Installing a package
+while a launch is already in flight leaves the app using the previous list -- the count
+stays at N and the new link is never made. Install first, then launch, and confirm the
+enabled-package count went up by one before believing anything about the package.
+
+(A `Winlator`-style `type` string would be rejected outright: the app decides the kind
+from the profile's `type` field, so `Wine` is the only value that maps a DLL onto the
+prefix farms for Madeira.)
+
+## 17. The hottest code in FH6 is case-insensitive string comparison
+
+### 17.1 How the call sites were found
+
+`[xp-api-top]` is not a sampler of executing instructions. It is FEX's ring buffer of
+**x64→ARM64EC call targets** (`server_ios.c`, the `fex[400 + ((idx-1-k) & 4095)]`
+histogram), and the number it prints is:
+
+    rate = (x64->EC calls/s) * (this target's share of the sampled window)
+
+So every figure below is a *callee* rate, not an IPC measurement. The whole line is
+scaled by a nine-figure x64→EC call rate, which is why the raw numbers looked
+physically impossible.
+
+`tools/local/pe-rva.py` resolves a `dll+0xRVA` to its containing function. It joins the
+export table with `.pdata`, and it is careful about one thing that first looked like a
+parse failure: **an ARM64EC image carries unwind info only for its native half**, so
+FEX-translated x86-64 code has no `.pdata` entry and code below the first export has no
+export. Reporting that as "outside the image" is wrong; the tool now says which it is.
+
+The hot RVAs resolve as native ARM64EC (`llvm-objdump -d` on the arm64ec image decodes
+them), and they are all string routines:
+
+| RVA | symbol | measured rate |
+|---|---|---|
+| `ucrtbase+0x5e9e4` | `_strnicmp` | 13.4M/s |
+| `ucrtbase+0x17164` | `tolower` | 4.3M/s |
+| `ucrtbase+0x62508` | `memcmp` | 2.8M/s |
+| `ucrtbase+0x5e880` | `strncmp` | 2.1M/s |
+
+### 17.2 The cost was a TLS lookup per character
+
+`_strnicmp_l` (`dlls/msvcrt/string.c`, which `dlls/ucrtbase` builds via
+`PARENTSRC = ../msvcrt`) took the locale-aware branch and called `_tolower_l()` once per
+character **per string**. `_tolower_l(c, NULL)` calls `get_locinfo()`, which is
+`msvcrt_get_thread_data()` (TLS) plus `update_thread_locale()`, before it does the two
+table loads that are the actual work:
+
+```c
+if(locinfo->pctype[c] & _UPPER) return locinfo->pclmap[c];
+return c;
+```
+
+`tolower` at 4.3M/s is that loop body being re-entered.
+
+### 17.3 The fix
+
+`_strnicmp_l` already holds `locinfo`, and the locale cannot change while the loop runs
+(it calls no guest code). The loop now performs the identical table lookup inline.
+`(unsigned char)` guarantees the value is < 256, so this is exactly what `_tolower_l`
+would have returned.
+
+Verified in the built image, not just the source — the `bl _tolower_l` is gone and the
+loop body is now two table loads:
+
+```
+180062fcc: 3840140b    ldrb  w11, [x0], #0x1          // c1
+180062fd0: 786b592c    ldrh  w12, [x9, w11, uxtw #1] // pctype[c1]
+180062fd4: 3600004c    tbz   w12, #0x0, +0xc         // & _UPPER
+180062fd8: 386b490b    ldrb  w11, [x8, w11, uxtw]    // pclmap[c1]
+```
+
+Both RVAs (`tolower` 0x17164, `_strnicmp` 0x5e9e4) are unchanged, so the next log's
+numbers are directly comparable with the table above.
+
+### 17.4 Packaging
+
+`FH6-iOS-1.26-ucrtbase-strnicmp-pe.wcp`, installed and enabled:
+
+    files/lib/wine/arm64ec-windows/ucrtbase.dll -> ${sysarm64ec}/ucrtbase.dll
+
+This needed one fix in `tools/wcp/make-pe-wcp.sh`, which still emitted
+`${system32}` — the exact target that made three comctl32 packages inert (§16.7). It now
+emits `${sysarm64ec}`.
+
+### 17.5 STATUS: built and installed, not yet measured
+
+The change is verified at the machine-code level and the component is verified present,
+enabled and correctly targeted in `state.json`. The on-device delta is **not** measured:
+the session that would have produced it never reached Wine, because pressing Play in
+Madeira's game-details sheet did not fire (see below), so no `[wcp]` pass and no
+`[xp-api-top]` line were produced.
+
+What to check on the next real launch:
+
+* `[wcp]` names the ucrtbase link (proves the new file is the one in use).
+* `[xp-api-top]` should no longer list `ucrtbase.dll+0x5e9e4` / `+0x17164` at the top,
+  and total `x64->EC` calls/s should drop.
+* Frame time and hitch rate against the recorded baseline.
+
+### 17.6 Device-automation note (not a product bug)
+
+Driving the game-details sheet from the Mac failed in a way worth recording: taps land on
+the library (`FORZA` tile, `Run`, `Enable and Run Script` all work) but every element
+**inside the presented sheet** ignores injected touches — `Play`, `Done` and the offline
+chip all did nothing, at every coordinate swept, while the sheet was still in the
+accessibility tree and not marked disabled. Software-injected touches appear not to reach
+the sheet's scene. Real finger input is unaffected.
+
+Two tooling bugs found and fixed along the way, both of which silently produced wrong
+conclusions:
+
+* `iosdev kill-bundle <bundle-id>` never matched anything: `list-processes` reports no
+  bundle identifier at all, only `executableURL`. It printed "no matching process" for an
+  app that was on screen and rendering. It now matches the executable name too.
+* Every AFC path (`app-get`, `app-ls`, `mad-log`) hangs. Two causes: they use
+  `xcrun devicectl`, which reports this device as `unavailable`, and `usbmux` lists the
+  same UDID twice (Network and USB) with the Network entry failing TLS writes. Passing
+  `connection_type="USB"` to `create_using_usbmux` works.
+
+## 18. The stutter is two separate costs, and one of them is now 84% smaller (2026-11-29)
+
+Two independent things were being called "the stutter". Separating them needed the
+per-thread samples (`[thread-sample] ml876`) read *against* the 5 s windows
+(`[perf] ml1108`) rather than on their own.
+
+### 18.1 Swap thrash is real, but it is a background thread
+
+`[thread-sample] ... cpu=72% wait pc=pread+0x8 lr=libntdll_unix.dylib`virtual_locked_pread+0xb4`
+is our own swap reader — not the game streaming its assets. With a 6,143 MB limit and a
+6,059 MB footprint, pages are written to `madeira-swap.bin` and read back, and the read
+side burns most of a core.
+
+It is a *cost*, not the blocker: the sample sits next to a healthy 30 fps window, and the
+GPU is idle (2 ms/frame) while it runs. So it does not by itself explain a slow frame; it
+explains the power and CPU bill. `MADEIRA_SWAP_HEAT=2` is the built-in defence (it keeps
+sizes that get re-read resident instead of re-swapping them), measured present in the
+deployed unix half (4 references in `unixhalf-ml2150-poolwin-native.wcp`), but it is off by
+default and its ram-holding threshold (`MADEIRA_SWAP_HEAT_FP_MB`, default 6656) is above
+this device's limit, so at 6,143 MB it would hold pages until jetsam.
+
+### 18.2 The wineserver storm is the frame-time cost, and it was fixable in the config
+
+`[srv-req] ml1055` named the storm exactly:
+
+```
+last 200000 requests in 2.6 s: req29=93785 req41=90913 req31=11046 req21=923
+```
+
+resolved through `wine/server/request_trace.h` `req_names[]`:
+
+| opcode | name | rate |
+| --- | --- | --- |
+| req29 | `select` | ~36,000/s |
+| req41 | `release_semaphore` | ~35,000/s |
+| req31 | `event_op` | ~4,200/s |
+| req21 | `close_handle` | ~350/s |
+
+Both heavy hitters came from **one thread** (tid 015c) as a release-then-wait pair, i.e. a
+producer/consumer handshake paying two full server round trips per iteration. The select
+shape census says what it is: `all of many 58807 ... with a semaphore` — `SELECT_WAIT_ALL`
+over semaphores.
+
+The launch log explains why fastsync could not absorb it:
+
+```
+[dock-game-scm] this session starts the service manager: madsync off for this session only
+[dock-game-scm] fastsync for this session in madsync's place (MADEIRA_FASTSYNC=auto)
+```
+
+madsync was off for the session (one-time installers), so fastsync ran instead — but
+`MADEIRA_FASTSYNC_SEM` is **off by default**, and `madeira_fast_sem_release()` returns MISS
+unless it is on (`wine/dlls/ntdll/unix/sync.c:1628`). The storm was made of semaphores, so
+the fast path could structurally never take it.
+
+Setting `env.MADEIRA_FASTSYNC_SEM = 1` (the per-game "fast semaphore waits" toggle already
+in the library UI) took the client-side release path. Measured on the next run, same build:
+
+| metric | before | after | change |
+| --- | --- | --- | --- |
+| server requests | 76,036/s | 12,243/s | **−84%** |
+| QPC syscalls | 36,921/s | 8,913/s | −76% |
+| thread alerts | 13,294 wakes/s | 4,509 wakes/s | −66% |
+| faults | 0 | 0 | — |
+
+At ~20 µs a round trip, ~64,000 fewer requests/s is roughly 1.3 s of CPU per second — more
+than a whole core on a phone. No faults, no new log errors.
+
+Caveats, stated so this is not oversold:
+
+* FPS windows are not directly comparable between the two runs (different game moments).
+  The measured effect is the request/QPC rate, which is unambiguous; the frame-time effect
+  is expected but not isolated, because both runs still ended at the memory wall
+  (6,059 of 6,143 MB) before a long steady-state window existed.
+* The remaining `SELECT_WAIT_ALL`-over-semaphores selects (~58k of the window) are still
+  server round trips: fastsync answers *single* non-alertable waits only. Taking those
+  would be a code change in `madeira_fastsync`, not a switch.
+* This is a client `madeira.cfg` change, not a build change. To ship it for FH6 it belongs
+  in `GameRecommendations` as `semaphoreFastPath: true`; FH6 has no entry there yet.
+
+### 18.3 The memory ceiling is still the binding constraint
+
+Every recent run ends the same way, with no fault and no trace:
+
+```
+[wmt] ml1075 video budget now 2643 MB (base 4096, footprint 6059 of 6143 MB)
+```
+
+Measured ceilings on this device (iPhone 17 Pro, iOS 27.0.1, `hw.memsize` 11,722 MB):
+
+| install route | `os_proc_available_memory` | effective limit |
+| --- | --- | --- |
+| native app, plain wildcard profile | 3,374 MB | ~3.4 GB |
+| LiveContainer guest (today) | — | **6,143 MB** |
+
+The difference is one entitlement, `com.apple.developer.kernel.increased-memory-limit`.
+LiveContainer's own profile carries it (valid to Oct 2027, includes this UDID) and guests
+inherit it; the wildcard profile does not, and signing with the entitlement against it is
+rejected at install with `0xe8008015`. Xcode cannot provision it either (`Entitlement
+com.apple.developer.kernel.increased-memory-limit ... could not be included in profile`).
+`tools/madeira-sign` therefore asks Apple's bundleIds API for the capability the way the
+sidebar loaders do (`INCREASED_MEMORY_LIMIT`, `isideload 0.5.2`
+`add_increased_memory_limit`), then signs with the memory entitlement on.
+
+If that succeeds the app also becomes a *native* app declaring
+`GCSupportsGameMode = true` / `public.app-category.games`, which is what Game Mode keys on
+— inside LiveContainer iOS sees LiveContainer's category, so Game Mode's higher limit is
+presumably never granted today. Native + Game Mode + a working donor pool (the
+`MadeiraMemoryHost.appex` lookup only resolves for a natively installed app) is the
+combination that would move the wall rather than shuffle around under it.
