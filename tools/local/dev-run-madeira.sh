@@ -157,7 +157,14 @@ iosdev tap 1006 "$run_y" >/dev/null 2>&1
 # library that could not be drawn. Measured 2026-11-29: doing it by hand works every
 # time, which is what pointed at the script rather than at JIT.
 . "$(dirname "$0")/jit-alert.sh"
-press_enable_and_run 25
+# 25 s was too short once StikDebug started cold-launching on every Run: measured
+# 2026-11-29, the "Enable JIT? / Enable and Run Script" alert showed up well after
+# the old window closed, so the launcher reported "confirmation not observed" and
+# aborted while the alert was sitting on screen the whole time (confirmed by hand
+# afterwards -- the button was at the cached 863,2430). This window is only spent
+# when something is actually wrong, and a real miss now costs a wait instead of a
+# false abort. Override with MADEIRA_JIT_TIMEOUT.
+press_enable_and_run "${MADEIRA_JIT_TIMEOUT:-90}"
 jit_rc=$?
 case "$jit_rc" in
     0) echo "StikDebug alert dismissed" ;;
