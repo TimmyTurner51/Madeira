@@ -7075,3 +7075,51 @@ If that succeeds the app also becomes a *native* app declaring
 presumably never granted today. Native + Game Mode + a working donor pool (the
 `MadeiraMemoryHost.appex` lookup only resolves for a natively installed app) is the
 combination that would move the wall rather than shuffle around under it.
+
+## 19. The L1-miss verdict was measuring a cumulative counter against one window (2026-11-29)
+
+The `[l1-miss]` line exists to answer one question: does ONE guest RIP hold the L1-miss storm
+(a path that skips L1) or do many (aliasing / resize churn)? The two readings need opposite
+fixes, so the line asserts its verdict outright. It was asserting it from the wrong number.
+
+`Buckets[64]` accumulate for the whole session, but the share was computed as
+`100 * N0 / 1048576` — the numerator cumulative, the denominator one window. On device that
+printed:
+
+    [l1-miss] ml1431 top bucket holds 3036.9% of the last 2^20 misses (ONE RIP dominates ...)
+
+A share above 100% is the tell: `N0` was ~31.8M at that print. The verdict beside it was just
+as unsound — the test was `N0 > 524288`, and a cumulative counter passes that a few minutes
+into any run regardless of the workload. So "the block re-enters through a path that skips L1"
+was a conclusion the instrument was structurally incapable of reaching.
+
+`0004-l1-miss-buckets-per-window.patch` keeps a snapshot and reports the **delta** since the
+previous print, with the summed delta as the denominator (concurrent misses race the 2^20
+tick; this is what the buckets actually saw, so shares are self-consistent and <=100% by
+construction). `0x{:x}x{}` is also fixed — it printed `0x7071410000x31844199` with the address
+and the count run together.
+
+**Replaying the same device log through the corrected formula** (consecutive prints are exactly
+one window apart, so the deltas are the true per-window counts):
+
+| misses so far | true window share | old verdict | corrected verdict |
+| --- | --- | --- | --- |
+| 3.1M – 15.7M | 53 – 99% | ONE RIP dominates | ONE RIP dominates |
+| 16.8M – 19.9M | 28 – 48% | ONE RIP dominates | no single RIP dominates |
+| 20.9M – 37.7M | 45 – 99% | ONE RIP dominates | ONE RIP dominates |
+| 39.8M – 49.3M | **21 – 61%** | ONE RIP dominates | mostly no single RIP |
+
+So the question was worth asking and the answer is not constant: a single RIP really does hold
+up to 98.9% of the window for the first ~40M misses, and the concentration then collapses to
+21–47% for much of the rest of the run. The cumulative counter reported the early regime
+forever, which is why the log always looked the same. The regime change is now visible, and it
+is the thing to explain next — whether the late window is the 2 MB congruence the source
+comment warns about (L1 indexed by `(RIP >> 4) & (Entries - 1)`, 128K-entry cap, 184 MB binary)
+or resize churn.
+
+The patch is byte-identical to what was built: reverting the working tree and letting
+`build/fex-patches/apply.sh` re-apply it reproduces
+`shasum -a 256 LookupCache.h = cd4dc598f1fa599d7295ed9cf4b05540efd5d431e4dd023b83fb07714d76569e`,
+so `app/Madeira/arm64ec-windows/xtajit64.dll` and `dist/ml1431c-l1miss-window-fex.wcp` are that
+source. **On-device confirmation is pending**: the phone was not reachable over AFC when the
+component was built, so no run has yet printed the corrected line.
