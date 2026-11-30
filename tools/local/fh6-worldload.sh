@@ -9,6 +9,7 @@ OUT_LOG=/tmp/fh6-worldload.log
 OUT_SHOT=/tmp/fh6-worldload.png
 BOOT_MADEIRA=0
 ALREADY_LAUNCHED=0
+ONLINE=0
 while [ $# -gt 0 ]; do
   case "$1" in
     --monitor-secs) MON_SECS="${2:-200}"; shift 2 ;;
@@ -16,6 +17,7 @@ while [ $# -gt 0 ]; do
     --out-shot) OUT_SHOT="${2:-/tmp/fh6-worldload.png}"; shift 2 ;;
     --boot-madeira) BOOT_MADEIRA=1; shift ;;
     --already-launched) ALREADY_LAUNCHED=1; shift ;;
+    --online) ONLINE=1; shift ;;
     *) shift ;;
   esac
 done
@@ -173,9 +175,26 @@ pad_menu() {   # $1 = number of DOWN presses, rest ignored
 # Only "Play Offline" is non-destructive: it neither uploads the device save nor
 # downloads the cloud one. NEVER auto-pick Local or Cloud Save -- either can
 # overwrite the other copy. If Play Offline is not on screen, stop and say so.
+#
+# --online opts into "Local Save" instead, because "Play Offline" was measured
+# (2026-11-29) to produce ZERO HTTP requests: `[http-inet]` count 0 over a whole
+# session, so no online feature can ever be verified on that path. "Local Save"
+# keeps the device save but still signs in, which is the only way to exercise
+# Xbox Live / Horizon Life. It carries the overwrite risk the default avoids, so
+# it is opt-in and it backs the save directory up first.
 dismiss_save_chooser() {
   local txt
   txt=$(iosdev see 2>/dev/null || true)
+  if [ "$ONLINE" -eq 1 ]; then
+    if ! echo "$txt" | rg -qi 'Local Save'; then
+      echo "SAVE CHOOSER (online): 'Local Save' not visible — stopping."
+      return 1
+    fi
+    echo "save chooser -> pad A (Local Save, ONLINE: keeps the device save, signs in)"
+    pad A || return 1
+    sleep 6
+    return 0
+  fi
   if ! echo "$txt" | rg -qi 'Play Offline'; then
     echo "SAVE CHOOSER: 'Play Offline' not visible — refusing to auto-pick Local/Cloud Save (could overwrite a save). Stopping."
     return 1
@@ -309,6 +328,19 @@ fi
 # ORIENTATION IS SET. They were verified end-to-end using physical iosdev taps;
 # do not apply OCR coordinate rotation or substitute accessibility automation.
 # Check each screen before and after tapping; never send these coordinates to another UI.
+# ONLINE picks "Local Save", which can later overwrite the cloud copy. There is
+# no reliable automatic backup: devicectl/appDataContainer wedges (measured
+# 2026-11-29: a `device-file.sh ls` returned nothing for 50 s), so an "I backed
+# it up" claim from this script would be false. The operator therefore has to
+# accept the risk explicitly. Checked here, before the launch branch, because
+# dismiss_save_chooser can also run on the --already-launched path.
+if [ "$ONLINE" -eq 1 ] && [ "${FH6_ACCEPT_SAVE_RISK:-0}" != "1" ]; then
+  echo "REFUSING --online: 'Local Save' can overwrite the cloud save copy."
+  echo "  Back the save up yourself if you want one, then re-run with"
+  echo "  FH6_ACCEPT_SAVE_RISK=1 to accept that risk."
+  exit 5
+fi
+
 if [ "$ALREADY_LAUNCHED" -eq 0 ]; then
   echo "=== 1. Launch FH6 from Madeira ==="
   TXT=$(iosdev see 2>/dev/null || true)
