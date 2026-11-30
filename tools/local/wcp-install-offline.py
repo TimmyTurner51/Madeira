@@ -40,6 +40,7 @@ where <id> is EXACTLY the id recorded in state.json (e.g.
 Refuses to touch state.json while LiveContainer runs, because the app rewrites it.
 """
 import asyncio
+import hashlib
 import json
 import os
 import re
@@ -135,6 +136,18 @@ async def push(svc, local, remote):
     got = int((await svc.stat(remote)).get("st_size") or 0)
     if got != len(data):
         raise SystemExit(f"short write {remote}: {got} != {len(data)}")
+    # ml1452: verify CONTENT, not just length. A size check cannot tell this
+    # build from another of the same size, which is exactly the false positive
+    # that made a `SizeOfImage` test look like proof of a live module override
+    # for weeks (docs 9.72). AFC has no remote hash, so the only real proof is
+    # to read the bytes back and compare -- ~5 MB against a 1.3 s install.
+    blob = await svc.get_file_contents(remote)
+    if hasattr(blob, "__aiter__"):
+        blob = b"".join([c async for c in blob])
+    if hashlib.sha256(blob).hexdigest() != hashlib.sha256(data).hexdigest():
+        raise SystemExit(f"content mismatch after write: {remote} "
+                         f"(device sha256 {hashlib.sha256(blob).hexdigest()[:16]}, "
+                         f"local {hashlib.sha256(data).hexdigest()[:16]})")
     return got
 
 
