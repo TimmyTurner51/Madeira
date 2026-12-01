@@ -1387,6 +1387,15 @@ static void ios_guest_rip_profile( int gen )
     struct { uint64_t base; unsigned n; } rb[ML979_BUCKETS], hb[ML979_BUCKETS];
     int nrb = 0, nhb = 0; unsigned rtotal = 0, htotal = 0;
     struct { uint64_t pc, lr, x16; } hcaller[24]; int hcaller_n = 0;   /* ml1115 */
+    /* ml2300: an UNBIASED syscall census. ml1115 kept x16 only for the first 24
+     * native samples, which is enough to name a trap but far too few to size it:
+     * 240 samples over a whole run gave swtch_pri 36 % in one arm and 13 % in the
+     * other, and neither number can carry a decision. The pc of an svc stub has no
+     * symbol (dladdr reports the nearest export before it, e.g. macx_triggers,
+     * removexattr), so the pc is useless here -- but x16 holds the trap/syscall
+     * number at the sample. Count it for EVERY running native sample: negative =
+     * mach trap, positive = BSD syscall. */
+    struct { int64_t x16; unsigned n; } sc[48]; int nsc = 0; unsigned sctotal = 0;
     /* ml1123: CPU split of RUNNING Wine-thread samples by HOST pc:
      * 0 = FEX-compiled x64 (pool, not an image copy), 1 = ARM64EC image copy
      * (keyed by PE address: ntdll/kernelbase/libarm64ecfex/madeira_d3d12 ...),
@@ -1451,6 +1460,12 @@ static void ios_guest_rip_profile( int gen )
                         if (q == nib && nib < 48) { ib[nib].key = key; ib[nib].n = 1; nib++; }
                     } else if (c == 2) {
                         uint64_t key = st.__pc & ~0x3full; int q;
+                        {   /* ml2300: unbiased x16 census over every running native sample */
+                            int64_t x16 = (int64_t)st.__x[16]; int r2;
+                            for (r2 = 0; r2 < nsc; r2++) if (sc[r2].x16 == x16) { sc[r2].n++; break; }
+                            if (r2 == nsc && nsc < 48) { sc[nsc].x16 = x16; sc[nsc].n = 1; nsc++; }
+                            sctotal++;
+                        }
                         for (q = 0; q < nnb; q++) if (xnb[q].key == key) { xnb[q].n++; break; }
                         if (q == nnb && nnb < 48) { xnb[nnb].key = key; xnb[nnb].n = 1; nnb++; }
                     }
@@ -1552,6 +1567,19 @@ static void ios_guest_rip_profile( int gen )
                 }
                 n += snprintf( line + n, sizeof(line) - n, " %s`%s+%#llx=%u", f, sn, off, xnb[i].n );
             }
+            wine_log_write( "%s", line );
+            /* ml2300: unconditional x16 census, and the caveat printed with it.
+             * ml1112b says a sample marked RUNNING may be queued for a core rather
+             * than on one; a thread parked in swtch_pri(-59) is EXACTLY that case,
+             * so this sizes "entries into the kernel" and must never be quoted as
+             * CPU burned. Cross-check it against the per-thread CPU deltas in [xp]. */
+            for (i = 0; i < nsc; i++) { int j, m = i; for (j = i + 1; j < nsc; j++) if (sc[j].n > sc[m].n) m = j;
+                if (m != i) { int64_t tk = sc[i].x16; unsigned tn = sc[i].n; sc[i] = sc[m]; sc[m].x16 = tk; sc[m].n = tn; } }
+            n = snprintf( line, sizeof(line), "[cpu-split] ml2300 native x16 census (%u running native samples; mach trap = negative, BSD syscall = positive;" 
+                          " a negative here may be a thread QUEUED for a core, not on one):", sctotal );
+            for (i = 0; i < nsc && i < 12 && n < (int)sizeof(line) - 40; i++)
+                n += snprintf( line + n, sizeof(line) - n, " %lld=%u(%u%%)", (long long)sc[i].x16, sc[i].n,
+                               sctotal ? sc[i].n * 100 / sctotal : 0 );
             wine_log_write( "%s", line );
         }
         /* ml1115: callers of the native samples, symbolised */
