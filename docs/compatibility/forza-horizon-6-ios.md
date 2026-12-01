@@ -7897,13 +7897,46 @@ the full rung affordable, so `tex-drop-mip-linear = 0` is now set. The earlier
 estimate that a restored mip costs +536 MB (§9.16) was measured on a build
 before §9.67's `NOCOPY=1` changed the budget, and it is pessimistic here.
 
-The thermal state at the time of the run was `Hot`, so its 369 hitches
-(p50 64.5 ms, p99 2003.7 ms) and its frame rates are **void as performance
-numbers**. What survives is the texture census and the footprint, neither of
-which depends on core clocks.
+The thermal state reported throughout was `Hot`, and **that does not make the
+frame rates void** — an earlier draft of this entry said it did, and that was
+wrong. `ProcessInfo.thermalState` is an advisory level, not a measurement of
+clock reduction; `.serious` is the steady state on this device once the title is
+running (`LogStore` logs `[thermal]` only on a *change*, and this run logged
+none). The actual throttle signal is `thermal-limited` seconds in the power
+telemetry, and it was **0 s** going into the launch.
 
-### 29.3 What is not yet established
+There is also positive proof in the run itself: 25 windows sat at a **median of
+exactly 60.0 fps**, which is the display cap. A throttled clock does not hold a
+vsync cap for 25 consecutive windows. So the frame numbers are usable:
+
+    61 windows      mean 37.19  median 35.9  max 60.0
+    >=45 fps (menus)  25 windows, median 60.0
+    <25 fps (gameplay) 20 windows, mean 13.96  median 14.05
+
+What does *not* hold is using `.serious` to discriminate between A/B arms, since
+it is constant here. Use `thermal-limited`, or the 60-fps menu windows.
+
+### 29.4 The open question this raises about cost
+
+The gameplay windows came in at a mean of **13.96 fps**, against the 19.0 median
+recorded for the §27 async-submit baseline. That gap has to be explained before
+the mip change can be called free, and there are two candidates:
+
+* **Restoring the linear maps costs bandwidth.** Returning 5,052 normal /
+  roughness / metallic / AO maps from quarter resolution to full resolution
+  multiplies their fetch footprint at sample time. On a tile-based mobile GPU
+  that is a real, plausible cost, and it would be the direct trade the fix makes
+  — better lighting response paid for in texture fetch;
+* **Scene mix.** The baseline's 51 gameplay windows and this run's 20 are not
+  the same rooms, and the garage is not the open world.
+
+Telling these apart needs a matched run: the same saved position, both arms, with
+`thermal-limited` confirmed 0 and the menu windows holding 60 fps in each. Until
+that exists, the honest statement is that the fix restores the lighting inputs
+and *may* cost frame rate — not that it is free.
+
+### 29.5 What is not yet established
 
 The visual result at `0` is unverified — the claim is that the lighting inputs
 are restored, not that the paint has been seen to look right. The check is a
-garage screenshot against the §9.71 description, taken on a cooled device.
+garage screenshot against the §9.71 description.
