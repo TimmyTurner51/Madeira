@@ -8060,3 +8060,43 @@ waits. `SELECT_WAIT_ALL` over semaphores still round-trips (~58 k selects per
 window), and taking those is a `madeira_fastsync` code change, not a switch. So
 the pin removes the measured 84 % of a specific, large component; it does not
 make the remaining syscall traffic disappear.
+
+## 32. The title does reach Xbox Live; `[http] = 0` was an instrument gap (2026-11-30)
+
+The standing claim in this record was that the title "makes NO outbound
+connection at all — the only socket address in the log is 127.0.0.1", therefore
+it never reaches Xbox Live. That is **wrong as a statement about the network**.
+It was a true statement about *one instrument*, `[http]`/`[http-inet]`, which
+still produces 0 lines because the title's online traffic does not pass through
+winhttp/wininet — it drives its own TLS stack. Reading "the instrument is silent"
+as "the title is offline" is the same error as reading a missing `madeira.cfg`
+line as a missing config (§11, §31).
+
+The socket timeline shows the opposite. On the 2026-11-30 run, `[sock-tl]`
+recorded **212 connection timelines, all of them completed** (`total >= 0`,
+0 incomplete), with byte counts both ways:
+
+| port | connections | what it is |
+|---|---|---|
+| 443 | 161 | HTTPS (TLS handshake → flight → fin → tail all timed) |
+| 27018 | 27 | Xbox Live |
+| 27036 | 19 | Steam networking |
+| 80 | 5 | plain HTTP |
+
+The dock's own session report agrees, and it is the Xbox Live sign-in path:
+
+    [dock-report] session-logon-start-result=1
+    [dock-report] session-native-token-submitted=1
+    [dock-report] session-authenticated-online=1
+    [dock-report] session-online-callback-id=304
+    [dock-report] session-online-callback-id=1020087
+    [dock-report] session-requested-app-entitled=1
+    [dock-report] session-requested-app-listed=1
+    [dock-report] session-subscription-count=503
+
+So on-device sign-in succeeds, the requested app is entitled and listed, and
+503 subscriptions exist. **What this does not prove** is that Horizon Life
+multiplayer actually joins a session in-game: `authenticated-online` is the
+sign-in layer, not a lobby. The remaining item-2 check is therefore a visual one
+(does Horizon Life connect and show other players), not a network-layer one, and
+the instrument to use is `[sock-tl]`, not `[http]`.
