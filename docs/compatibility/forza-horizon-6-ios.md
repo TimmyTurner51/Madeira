@@ -7517,3 +7517,113 @@ CS_DEBUGGED across the tree, and leaves; Madeira must claim its pool **inside
 that window**, because a later Play request is a BRK with nothing to answer it.
 A reinstall changes the signature LiveContainer carries, so this window is worth
 re-checking after every reinstall before blaming the game side.
+
+## 26. The audio backtrack is the position clock, and the fallback runs 5 s ahead (2026-11-30, measured on device)
+
+Reported symptom: **audio can backtrack / replay a segment**. Two candidates were in
+`build/ntdll-unix/audio_null_ios.c`, and the instruments now separate them.
+
+### 26.1 It is not the ring
+
+`ios_mix_stream` takes `play` and `wr` and mixes `(play + n) % cap`. When a `Reset()`
+lands between the two cursor stores, or `ios_stream_drain` advances `play_pos` while the
+AudioUnit is still delivering, `play_pos` is briefly **past** `write_pos`; the unsigned
+difference wraps to ~2^64, the `avail < need` clamp never bites, and the mixer reads frames
+the writer has not produced yet — which modulo the ring is OLD audio. That is a literal
+replay, so it stayed a candidate. Measured on the run below:
+
+    clamped 0 samples; past-write 0, ring-lap 0 passes
+
+Zero, in every window. The ordering guard is in place (empty ring, not a wrapped one, and
+padding reports empty rather than full), but **the ring is not what the player hears**.
+
+### 26.2 It is the clock, and the size of the defect is ~5 s
+
+`GetPosition` is what drives FMOD's clock. It used to answer from two independent sources:
+
+* live  -> `play_pos`, frames the RT callback actually consumed
+* not live -> `elapsed_frames()`, wall-clock synthesis from `start_mach`
+
+Those are not continuous **and they are not close**. Measured, with `ml1461` printing
+`play_pos - elapsed_frames` whenever the gap exceeds 100 ms:
+
+    ml1461 clocks: source flips 0 (now live), play_pos minus elapsed_frames -5133.5 ms at 48000 Hz
+    ml1461 clocks: source flips 0 (now live), play_pos minus elapsed_frames -6229.2 ms at 48000 Hz
+
+Over the run: **-170.4 ms to -6229.2 ms, 50 samples**. The synthesis counts wall time,
+including every interval where the endpoint was not consuming (load, underrun,
+interruption), so it runs ahead of the real hardware count and keeps going. A single flip
+to the fallback therefore steps the position the game sees **forward** by up to 6 s, and the
+flip back steps it **backward** by the same amount. FMOD and
+`ISpatialAudioObjectRenderStream` read a rewinding clock as their timeline going back and
+re-render/re-submit: heard as backtracking.
+
+`source flips 0` in this run is why `ml1460` reported nothing: the defect needs an
+interruption, a media-services reset or a route change to switch sources, and this run had
+none. The fix does not depend on reproducing that: it removes the discontinuity.
+
+### 26.3 The fix
+
+One reported clock (`pos_reported`), and:
+
+* the live answer is monotonic-hard: an answer below the last one is held at the last one,
+  counted and sized in `ml1460` (a stall is tolerated by an audio engine, a rewind is not);
+* the fallback is **re-anchored at the live value on every live answer** (`fb_frames`,
+  `fb_mach`), so the two sources can never diverge by more than one polling interval, and
+  switching between them cannot step the number at all;
+* `Reset()` still restarts at 0, because that is WASAPI's contract and the game asked.
+
+The arithmetic lives in `build/ntdll-unix/audio_clock_guard.h` and
+`tests/host/test-audio-clock-guard.c` asserts it on the host, including the monotonic
+property over 1000 source flips. Mutation-tested: restoring the old expressions fails on the
+first wrap case.
+
+### 26.4 A second, different audio defect this run did show
+
+In gameplay the endpoint genuinely runs short — `device short 1075.0 ms in 215 of 2001
+passes`, `1095.0 ms in 219 of 2000`, with the client writing only **89.7 %** of real time.
+That is missing audio (dropouts/crackle), not a repeated segment, and it is the client not
+keeping up at 17–21 fps in the garage, not the clock. Keep the two apart: `ml1230`'s
+`device short` is the dropout number, `ml1460`/`ml1461` are the rewind numbers.
+
+### 26.5 Why the fix was invisible for two runs: the unix half is a PACKAGE channel
+
+The audio code was rebuilt into `app/Madeira/libntdll_unix.a` and into
+`Madeira.debug.dylib` — and not one `ml1460` line ever appeared. `UnixHalf.install()` had
+loaded
+
+    [unix-half] component half INSTALLED from .../Components/unixhalf-ml2150-poolwin-native-native/files/libntdll_unix.dylib
+
+and when a component provides a half, the linked archive is **not used at all**
+(`componentLoaded = true`). So two "clean" audio runs measured the previous build. This is
+the same trap as the dxmt archive (section 24), one layer up: **the source, the linked
+archive and the loaded image are three different things**, and only the third one runs.
+
+The channel is `tools/wcp/make-native-wcp.sh <name> <libntdll_unix.dylib>` then
+`tools/local/wcp-install-offline.py <pkg> --enable`; the installer disables the previous
+half automatically because both write `files/libntdll_unix.dylib`, and `UnixHalf` picks the
+newest enabled native component. Verified in the log before trusting a run:
+
+    unixhalf-ml1460-clock-native-native/files/libntdll_unix.dylib (with bundled wineserver)
+
+### 26.6 Follow-up on section 25: the start-up claim had no caller at all
+
+The paragraph above says Madeira "must claim its pool inside that window". It was not
+doing so: commit `9b468c77` removed the single call site with the rationale that "the pool
+sizing comes from the launch/game config at Play now". That is true for a **native** install,
+where Play can drive StikDebug and size the pool to the game; it is false inside
+LiveContainer, where Play finds `CS_DEBUGGED` set and no debugger, and the pool's `BRK` is
+never answered — 38.59 s of suspension, then `JIT pool allocation FAILED — not starting
+Wine`.
+
+`claimPoolWhileTraced` survived as a definition with no caller, which reads as working code
+to every reader and every compiler. Restored at app start, dispatched off the main thread,
+and measured on device **twice**:
+
+    [jit-early] debugger is attached at start-up: claiming the JIT pool now, ...
+    [jit-early] pool claimed at start-up: RX=0x148000000 RW=0x7000000000 895MB
+
+`tests/host/check-jit-early-pool-wired.py` pins it (call exists, in `MadeiraApp`, off the
+main thread), mutation-tested by **deleting** the call rather than renaming it — a rename
+keeps the substring, so a text search would still "find" it and the mutation would prove
+nothing.
