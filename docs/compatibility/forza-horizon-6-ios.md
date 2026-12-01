@@ -7229,8 +7229,13 @@ compiled in that window, not how many.
 
 Caveats: the two runs are different sessions of different length (3320 vs 4078 windows), so this
 is not a controlled A/B and the hitch comparison has that noise; only per-window rates are being
-compared. The setting was reverted afterwards to keep the pinned baseline (85 keys + FASTSYNC_SEM)
-intact — it is a documented knob, not an adopted default.
+compared. The setting was reverted afterwards to keep the pinned baseline intact — it is a
+documented knob, not an adopted default.
+
+  7230|**Correction (2026-11-30):** the sentence above used to say the pinned baseline was "85 keys
++ FASTSYNC_SEM". It was not. `env.MADEIRA_FASTSYNC_SEM` was never written into
+`configs/madeira.fh6-verified.cfg` at all, so the reverting described here reverted nothing and
+every run since the measurement paid the full rate. See §31.
 
 ## 22. A boot hang with a live render link: the guest runs for minutes and never presents (2026-11-29)
 
@@ -8012,3 +8017,46 @@ placement (§30.2). What remains is the intraframe handoff chain itself: ~121
 threads, 1.8–12 runnable at a time, ~2.8 cores actually running, GPU idle
 waiting for submissions. The next measurement has to attribute *wait time* to a
 specific lock or handoff, not another global counter.
+
+## 31. `MADEIRA_FASTSYNC_SEM` was "shipped" for a week and was never in the file (2026-11-30)
+
+The −84 % measurement in §18 is real: with `env.MADEIRA_FASTSYNC_SEM = 1`, server
+requests fell 76,036 → 12,243/s, QPC syscalls −76 %, alerts −66 %, 0 faults. What
+was **not** true is that the setting was part of the pinned config. The commit
+that recorded the result described it as shipped; the file never contained the
+key, and the runtime defaults it **off**. Every run since therefore paid the full
+round-trip rate.
+
+Measured on the 2026-11-30 run before the fix:
+
+    38,799 server requests/s, 24,000 QPC syscalls/s
+    ≈ 2,758 server round trips per 71 ms frame
+
+That is the single largest syscall reducer in hand, and it was silently absent.
+This is the same failure class as the destroyed `madeira.cfg` (§11): the artifact
+existed in a commit message and in prose, not in the bytes the device reads.
+
+**How it was caught, and one false lead worth recording.** The device cfg
+read-back had 90 keys including `env.MADEIRA_FASTSYNC_SEM`, while the app's own
+`madeira.cfg:` applied-key dump listed only 89. That looked like the app filtering
+the key, and `WineProcessBridge.m`'s `per_launch[]` does name
+`MADEIRA_FASTSYNC_SEM`, so the suspicion was plausible. It was wrong: the log
+being compared was from a run that **predated the config edit** — the cfg was
+modified at 21:41:06 and committed 21:41:49, but the log covered 21:33:59–21:37:49.
+The parser (`MadeiraConfig.parse`) applies every key with no filter. The defect
+was only ever "the key is not in the file", never "the app drops it".
+
+Two rules follow:
+
+1. A run is not evidence about a change unless the change landed **before** the
+   log's first timestamp. Compare `stat`/commit times against the log window
+   before drawing any conclusion from a key's absence.
+2. "Shipped" means the file's bytes plus the app's applied-key dump agree, not
+   that a commit or a section says so. The pinned config is byte-compared before
+   every run for exactly this reason.
+
+**Known limit, unchanged by the pin.** Fastsync answers single non-alertable
+waits. `SELECT_WAIT_ALL` over semaphores still round-trips (~58 k selects per
+window), and taking those is a `madeira_fastsync` code change, not a switch. So
+the pin removes the measured 84 % of a specific, large component; it does not
+make the remaining syscall traffic disappear.
