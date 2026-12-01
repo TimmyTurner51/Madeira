@@ -8121,3 +8121,79 @@ multiplayer actually joins a session in-game: `authenticated-online` is the
 sign-in layer, not a lobby. The remaining item-2 check is therefore a visual one
 (does Horizon Life connect and show other players), not a network-layer one, and
 the instrument to use is `[sock-tl]`, not `[http]`.
+
+## 33. The syscall census now names the syscalls, and two of them are actionable (2026-11-30)
+
+ml1123 could only print the `dladdr` name, which for an `svc` stub resolves to the
+*preceding exported symbol* — that is why `macx_triggers+0x4` and `removexattr+0xc`
+appeared and were mistaken for calls the title makes (they are kernel entries, §27.3).
+ml2300 fixes this by reading **x16 at the sampled RIP**, which holds the trap/syscall
+number on arm64 Darwin. Negative = Mach trap, positive = BSD syscall.
+
+Rates were decoded against the SDK's own `sys/syscall.h`, not from memory:
+
+| value | name | share of running native samples |
+|---|---|---|
+| `-59` | `swtch_pri` (yield) | **34.3 %** |
+| `328` | `__pthread_kill` | **19.1 %** |
+| `334` | `__semwait_signal` | **16.7 %** |
+| `3` | `read` | **14.7 %** |
+| `516` | `ulock_wake` | 2.0 % |
+| `4` / `5` / `329` | `write` / `open` / `__pthread_sigmask` | 1 % each |
+| >1e6 | garbage x16 (not a syscall; sample missed a stub) | 7.8 % |
+
+Aggregate: 3 bursts, **204** running native samples, one run at the garage.
+
+**Caveat stated up front, because it is the whole risk of this measurement.** The
+sample is 204 and the runtime itself warns that `-59` "may be a thread QUEUED for a
+core, not on one". So the shares are a *lead*, not a budget. Two things are still
+worth acting on, because neither is explained by the profiler:
+
+1. **`__semwait_signal` at 16.7 %** is the kernel side of POSIX `sem_wait` /
+   `pthread_cond_wait` — exactly the wait kind §31 says fastsync cannot take.
+   The pin reduces the *server round trips*; it cannot remove a blocking
+   `semwait` that is already in the kernel. That matches the measured −55 %
+   rather than −84 %.
+2. **`__pthread_kill` at 19.1 % is Wine's APC/wake path, and it is now attributed.**
+   The only `pthread_kill` in our own tree is `server_ios.c`'s start-up watchdog
+   (`pthread_kill(pthread_self(), 0)`, an existence check, twice per thread start
+   — ~242 calls for 121 threads, not 19 % of running time), and the profiler
+   suspends with **`thread_suspend` (Mach)**, not signals. The real source is the
+   wineserver: `wine/server/mach.c:362` declares `extern int __pthread_kill(...)`
+   and `send_thread_signal()` is its only user, reached from
+   `wine/server/thread.c`'s **APC delivery** (`queue_apc`, around lines 1940 and
+   1960) as `send_thread_signal( thread, SIGUSR1 )`.
+
+   That closes the chain the objective asked to attribute. The stack is:
+
+       guest blocking wait  ->  __semwait_signal   (16.7 %)
+       wineserver wake      ->  __pthread_kill     (19.1 %)   [APC/SIGUSR1]
+       wineserver socket    ->  read               (14.7 %)
+
+   ≈ **50 % of running native samples sit in the wait → wake → handoff path**,
+   which is exactly the "intraframe handoff chain" that §30.3 left as the only
+   remaining explanation. Each `send_thread_signal` is itself at least two Mach
+   calls (`mach_port_extract_right` for the thread port, then `__pthread_kill`,
+   then a deallocate), so the census under-counts its true cost by the port
+   lookup it does not show.
+
+   Note also that Wine's iOS path already replaced the *context-capture* use of
+   SIGUSR1 with a synchronous Mach capture (`ios_fill_thread_context`,
+   `thread.c:1141`), so what remains on the signal path is genuinely the APC
+   wake, not a context read.
+
+   **Not yet done:** reducing it. The candidate is to skip the signal when the
+   target is already an alertable waiter (Wine tests `is_in_apc_wait()` for its
+   *search* but still signals), and the measured knobs in hand are the same ones
+   §31 lists — fewer wineserver round trips. That is a `madeira_fastsync` /
+   wineserver change, and it is the next thing to try, not something this
+   session fixed.
+
+### Two measurement traps recorded here so they are not repeated
+
+- **`sys/syscall.h` is the authority.** `334` is `__semwait_signal` and `328` is
+  `__pthread_kill`; guessing "334 looks like semwait" and then quoting a share is
+  how a wrong number enters a doc.
+- **A garbage x16 is expected, and must be bucketed.** 7.8 % of samples landed on
+  a stub-adjacent address where x16 held ordinary data (values ~1e9–1e10). Reading
+  those as "syscall 10028256852" would invent a syscall that does not exist.
