@@ -8227,3 +8227,70 @@ worth acting on, because neither is explained by the profiler:
 - **A garbage x16 is expected, and must be bucketed.** 7.8 % of samples landed on
   a stub-adjacent address where x16 held ordinary data (values ~1e9–1e10). Reading
   those as "syscall 10028256852" would invent a syscall that does not exist.
+
+## 34. The wineserver wake path now derives the thread's Mach port once (2026-11-30, built; not yet measured on device)
+
+Section 33 left this as the highest-value unstarted item. It is now implemented,
+built, packaged and gated; the device run that would price it is still pending.
+
+### What the wake path was paying
+
+`send_thread_signal()` in the wineserver is the APC/alert wake: `thread.c`'s
+`queue_apc()` calls it with `SIGUSR1` on every delivery. Upstream it did **four**
+Mach operations per wake, two of them IPC:
+
+```
+mach_port_extract_right( process_port, thread->unix_tid, ... )   Mach IPC
+__pthread_kill( port, sig )                                      the actual wake
+mach_port_deallocate( mach_task_self(), port )                   Mach IPC
+```
+
+The ml2300 census (§33) could only see the `__pthread_kill` — it reads `x16` at
+the sampled RIP, and `mach_port_extract_right` is a separate call with its own
+samples. So the 19.1 % attributed to this path was a **floor**, not the whole cost.
+
+### The change
+
+`struct thread` gains `ios_send_port`; the right is derived on first use, reused
+for every later wake, and released in `destroy_thread()`. Two Mach operations per
+wake (extract + deallocate) become one, once per thread lifetime.
+
+Correctness notes that matter:
+
+- **Appended at the very end of the `WINE_IOS` block**, per the ml730c ABI note:
+  `libwineserver.a` carries 27 prebuilt objects that read `struct thread` at
+  frozen offsets, so new iOS fields always append. `thread.o` (the only allocator)
+  is rebuilt.
+- **Explicitly initialised.** `mem_alloc()` poisons with `0x55`; leaving the field
+  alone would give every thread a garbage port name. This is the same class of bug
+  as the uninitialised `ios_mach_suspended` that made an entire ml730 run measure
+  nothing.
+- **Cannot go stale onto a recycled tid.** The cached right names *that thread's
+  control port*. If the thread dies the port goes dead and `__pthread_kill` returns
+  `ESRCH`, which the existing path already handles — it now also drops the cached
+  right there, so it is not leaked.
+
+### The trap this cost, recorded so it is not repeated
+
+`wine/server/mach.c` **is not the file that builds.** `build/wineserver/build.sh`
+compiles `build/wineserver/mach_ios.c` *over* it (`"mach_ios:mach_ios.c:mach.o"`).
+An edit to `wine/server/mach.c` therefore compiles, links, packages and changes
+nothing — the same class as the unix-half override trap in §26.5. (By contrast
+`server/thread.c` **is** built from the submodule.)
+
+`tests/host/check-wineserver-sendport-cache.py` gates all of it and asserts the
+build list still points at the fork, so a future switch back to `wine/server/mach.c`
+fails the check instead of silently reverting to three Mach ops per wake. It is
+mutation-tested three ways: unconditional extract, missing initialiser, missing
+release.
+
+### Status
+
+- Built: `libwineserver.a` and the unix half (`10,966,824` bytes) both link clean;
+  `release_thread_send_port` is defined in `mach_ios.o` and referenced by `thread.o`
+  inside the same archive.
+- Packaged: `dist/unixhalf-ml2310-sendport-native.wcp`.
+- **Not measured.** This is a build, not a result. The wcp must be installed and
+  the run compared on `swtch_pri` share / server-request rate / frame rate before
+  the 19.1 % figure is claimed to have moved. Remember §30.2: a change can be real
+  and still not move the frame rate.
