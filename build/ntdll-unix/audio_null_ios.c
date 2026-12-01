@@ -389,6 +389,13 @@ struct ios_stream {
     _Atomic uint32_t pos_backs;    /* times an answer would have gone backwards */
     _Atomic uint32_t pos_back_max; /* worst backward step, in frames */
     _Atomic int32_t pos_src;       /* 0 live, 1 fallback, 2 held at pos_reported */
+    _Atomic int32_t pos_last_src;  /* previous answer's source, to count flips */
+    _Atomic uint32_t pos_flips;    /* times the source changed since the stream opened */
+    /* ml1462: the two orderings that make the mixer play the wrong frames, counted
+     * where they happen (RT-safe, relaxed) instead of inferred. Set by the render
+     * callback, read by the timer loop. */
+    _Atomic uint32_t st_past_wr;   /* passes that found play_pos PAST write_pos */
+    _Atomic uint32_t st_ring_lap;  /* passes where the writer had lapped the reader */
 };
 
 /* ml739: one stream object per client, mirroring Wine's CoreAudio driver.
@@ -783,6 +790,14 @@ static void ios_mix_stream(struct ios_stream *s, float *out, UInt32 nframes,
      * impossible ordering as an empty ring instead; need becomes 0, silence is
      * mixed, and play_pos stands still until the writer is ahead again. */
     avail = ios_frames_ahead(wr, play);
+    /* ml1462: count the orderings that used to be audible, where they happen.
+     * play past write: the old code wrapped and replayed old ring content.
+     * writer lapped the reader: the reader reaches frames the writer has already
+     * overwritten, which is a skip. Both are relaxed adds from the RT thread. */
+    if (wr < play)
+        atomic_fetch_add_explicit(&s->st_past_wr, 1, memory_order_relaxed);
+    else if (avail > cap)
+        atomic_fetch_add_explicit(&s->st_ring_lap, 1, memory_order_relaxed);
 
     /* frames of THIS stream that cover nframes of device time */
     if (s->sample_rate == dev_rate) need = nframes;
@@ -1580,6 +1595,7 @@ static NTSTATUS ios_create_stream(void *args) {
     /* A new stream, or one the game just Reset(): WASAPI restarts the position
      * at 0, and this is the game's own request, so the clock may go back. */
     atomic_store(&s->pos_reported, 0);
+    atomic_store(&s->pos_last_src, -1);   /* first answer is not a flip */
     s->fb_frames = 0;
     s->fb_mach = mach_absolute_time();
 
@@ -1672,6 +1688,7 @@ static NTSTATUS ios_reset(void *args) {
     atomic_store(&s->play_pos, 0);
     /* Reset restarts the position at 0 (WASAPI contract, and the game asked). */
     atomic_store(&s->pos_reported, 0);
+    atomic_store(&s->pos_last_src, -1);   /* first answer is not a flip */
     s->fb_frames = 0;
     s->fb_mach = mach_absolute_time();
     s->pending_frames = 0;
@@ -1815,12 +1832,15 @@ static NTSTATUS ios_timer_loop(void *args) {
             double wrote = (double)(wr - rep_wr) / rate;
             fprintf(stderr, "[ios_audio] ml1230 pacing stream=%p lead %u ms: client wrote %.2f s of audio in %.2f s "
                     "(%.1f%%) over %u wakes; device short %.1f ms in %u of %u passes (largest pass %u frames); "
-                    "ring %llu..%llu frames; worst late wake %.1f ms; clamped %llu samples\n",
+                    "ring %llu..%llu frames; worst late wake %.1f ms; clamped %llu samples; "
+                    "past-write %u, ring-lap %u passes\n",
                     (void *)s, ios_audio_lead_ms(), wrote, secs, secs > 0 ? 100.0 * wrote / secs : 0.0, wakes,
                     (double)(shrt - rep_short) * 1000.0 / rate, scbs - rep_short_cbs, cbs - rep_cbs,
                     atomic_load_explicit(&s->st_cb_max, memory_order_relaxed),
                     (unsigned long long)pad_min, (unsigned long long)pad_max, late_max_ns / 1e6,
-                    (unsigned long long)(clamped - rep_clamped));
+                    (unsigned long long)(clamped - rep_clamped),
+                    atomic_load_explicit(&s->st_past_wr, memory_order_relaxed),
+                    atomic_load_explicit(&s->st_ring_lap, memory_order_relaxed));
             rep_ns = now; rep_wr = wr; rep_short = shrt; rep_cbs = cbs; rep_short_cbs = scbs;
             rep_clamped = clamped; wakes = 0; pad_min = UINT64_MAX; pad_max = 0; late_max_ns = 0;
             /* Clock continuity: an audio engine re-renders when its position
@@ -1835,6 +1855,29 @@ static NTSTATUS ios_timer_loop(void *args) {
                             backs, (double)bmax * 1000.0 / (double)rate, bmax, rate,
                             (unsigned long long)atomic_load_explicit(&s->pos_reported, memory_order_relaxed),
                             (int)atomic_load_explicit(&s->pos_src, memory_order_relaxed) == 0);
+            }
+            /* ml1461: was the two-clock defect real? The old GetPosition answered
+             * from play_pos while live and from elapsed_frames while not. Measure
+             * how far apart the two are, and how often the source switched. A
+             * divergence above the lead is a step the game would have heard if the
+             * source flipped while it lasted; flips > 0 says the switch happens at
+             * all. Reported only when it could matter, so a clean run stays quiet. */
+            {
+                int32_t src_now = atomic_load_explicit(&s->pos_src, memory_order_relaxed);
+                int32_t prev_src = atomic_exchange_explicit(&s->pos_last_src, src_now,
+                                                            memory_order_relaxed);
+                uint32_t flips = 0;
+                int64_t div;
+                if (prev_src >= 0 && prev_src != src_now)
+                    flips = atomic_fetch_add_explicit(&s->pos_flips, 1, memory_order_relaxed) + 1;
+                div = (int64_t)atomic_load_explicit(&s->play_pos, memory_order_relaxed)
+                      - (int64_t)elapsed_frames(s);
+                if (flips || (div < 0 ? -div : div) > (int64_t)(rate / 10))
+                    fprintf(stderr, "[ios_audio] ml1461 clocks: source flips %u (now %s), "
+                            "play_pos minus elapsed_frames %+.1f ms at %u Hz\n",
+                            atomic_load_explicit(&s->pos_flips, memory_order_relaxed),
+                            src_now == 0 ? "live" : src_now == 1 ? "fallback" : "held",
+                            (double)div * 1000.0 / (double)rate, rate);
             }
         }
 
