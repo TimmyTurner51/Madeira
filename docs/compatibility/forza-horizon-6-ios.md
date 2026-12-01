@@ -7940,3 +7940,75 @@ and *may* cost frame rate — not that it is free.
 The visual result at `0` is unverified — the claim is that the lighting inputs
 are restored, not that the paint has been seen to look right. The check is a
 garage screenshot against the §9.71 description.
+
+## 30. The adaptive yield was dead code; fixing it did not move the frame rate (2026-11-30, measured on device)
+
+Two results, and they point in opposite directions: a real bug confirmed and
+fixed, and a refutation of the mechanism it was supposed to fix.
+
+### 30.1 `sched_yield`'s sleep guard could never engage
+
+§28.2 proposed lowering `yield-streak` to make spinner threads sleep 100 us
+instead of yielding. That could not have worked, and the reason is in the guard
+itself:
+
+```c
+if (now - ios_last_yield_ns < 2000000ull) ios_yield_streak++;
+else ios_yield_streak = 0;                     /* reset to ZERO, not "stop counting" */
+if (ios_ysleep && ios_yield_streak > ios_ystreak) usleep( ios_ysleep );
+```
+
+The counter **resets to zero** whenever two consecutive yields are more than
+2 ms apart. §28.2 also established that a yield costs about **2.8 ms off-core** on
+this device. So the next yield is by construction more than 2 ms later, the streak
+goes back to 0, and `streak > threshold` is false — including at
+`yield-streak = 0`, which still needs two yields inside 2 ms. The guard's own
+reset window was defeated by the exact cost it exists to avoid, which is why
+`slept` was 0/s in every run ever recorded.
+
+The fix is `yield-window-us` (default 2000, preserving prior behaviour), and the
+measured proof that it is the window and not the threshold:
+
+| | before | after (`yield-window-us = 50000`, `yield-streak = 8`) |
+|---|---|---|
+| `slept/s` | **0** in every run | **634–9,940** |
+| `streak max` | could not exceed ~1 | **108,795** |
+| window resets | ~one per yield | ~2,000 total |
+
+A streak of 108,795 is not a subtle difference in tuning; it is a guard that was
+unreachable becoming reachable. The counters are `ios_xp_yield_streak_max` and
+`ios_xp_yield_window_reset`, printed in the `[sync-census]` yield field.
+
+### 30.2 It changed nothing about placement or frame rate
+
+The 2026-11-30 run with the guard engaged, against the run measured hours
+earlier on the same config otherwise:
+
+| | baseline | guard engaged |
+|---|---|---|
+| mean fps (all windows) | 37.19 | 37.22 |
+| P-core share of CPU | 47.4 % | 47.5 % |
+| P-core clock (median) | 2.08 GHz | 1.61 GHz |
+| runnable cores (median) | — | 3.2, spiking 7.2 |
+
+**This refutes the middle link of the hypothesis in §29.4 and the `[xp]`
+discussion.** Yielding heavily is *not* what pushes this title's work onto the
+efficiency cores: when 60–95 % of yields became sleeps, the P-core share did not
+move at all. Nor did the frame rate. The E-core share must therefore come from
+something else — most plausibly from non-guest threads (Wine, FEX, the Metal
+driver), which the process-wide `[xp]` split cannot separate from the title's own
+threads.
+
+Keep the fix regardless: it stops ~3,000–4,800 yields/s burning cores to
+accomplish nothing, so it is a heat and power saving even though it is not a frame
+rate one. Recorded as a wash on fps, a win on spin.
+
+### 30.3 Where that leaves the frame-rate question
+
+Ruled out with numbers, on this title: thermal throttling (§29), GPU (14–21 %
+busy), the D3D12 layer (10–15 % of frame), JIT compile volume (§21 and §29.5),
+the sync storm (§18), async submission (§27), and now yield behaviour and core
+placement (§30.2). What remains is the intraframe handoff chain itself: ~121
+threads, 1.8–12 runnable at a time, ~2.8 cores actually running, GPU idle
+waiting for submissions. The next measurement has to attribute *wait time* to a
+specific lock or handoff, not another global counter.
