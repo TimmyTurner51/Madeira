@@ -7832,3 +7832,78 @@ low makes the spin sleep 100 us instead of yielding — which removes it from th
 instead of re-queuing it, and 100 us is shorter than the 2.8 ms the yield costs today. That
 is a config-only experiment against the metric that actually predicts fps (`run`), and it is
 the next measurement.
+
+## 29. `tex-drop-mip` was crushing the lighting maps, and the census says how many (2026-11-30, measured on device)
+
+§9.71 named `tex-drop-mip = 2` as the flat-paint culprit and left the change
+unmeasured. This section is that measurement, and it corrects the size of the
+defect from the estimate above.
+
+**The `tex-drop-mip` census now separates the two halves.** `madeira.cfg` sets
+`tex-drop-mip = 2` with `tex-drop-mip-min = 128`, and the filter has no format
+exemption, so it drops two mip levels from *every* sampled 2D texture at or
+above 128 px — colour and lighting alike. The run of 2026-11-30 printed:
+
+```
+tex-drop-mip = 2 (min dim 128 px), linear/normal maps drop 1 (fewer levels)
+tex-drop-mip: 7835 sampled textures dropped top mip(s), ~7832 MB saved;
+              5052 linear (normal/roughness/metal) maps given a smaller drop;
+              4354 copies into a dropped level were DISCARDED
+```
+
+So **5,052 of 7,835 textures — 64 % — were linear maps**: exactly the packed
+metallic/roughness, normal and detail maps whose high-frequency content *is* the
+lighting response. The majority of what was being reduced to a quarter of its
+linear resolution was not colour at all. That is the measured confirmation of
+§9.71's mechanism, and it is the reason the paint read as matte plastic.
+
+### 29.1 A second, previously invisible defect: copies into a dropped level
+
+`CopyTextureRegion` and the buffer→texture upload path both returned early when
+the destination level was one that had been dropped:
+
+```c
+if (lvl < d->mip_drop) return;                          /* buffer -> texture */
+if (dlvl < d->mip_drop || slvl < s->mip_drop) return;   /* texture -> texture */
+```
+
+Neither counted anything, so a swallowed copy was indistinguishable from a copy
+the title never issued. §9.71 could not therefore rule out a streaming defect.
+It can now: **4,354 copies were discarded in one session.** Whether those are
+the harmless tail of a full-chain upload (levels 0 and 1, which are not
+allocated and not needed) or real streamed updates is the next question, but it
+is now a number instead of a blind spot.
+
+### 29.2 `tex-drop-mip-linear`, and why the knob is a count
+
+A boolean could not express the affordable move. Going from two dropped levels
+to one multiplies a texture's retained bytes by about four (base/12 → base/3),
+and every prior run peaked at 5.94–6.06 GB of a 6.144 GB ceiling — roughly
+100 MB of headroom. So the knob is an integer level count for the linear maps:
+
+| value | meaning |
+|---|---|
+| `-1` | follow `tex-drop-mip` (the old behaviour) |
+| `0` | keep linear maps at full resolution |
+| `n` | drop `n` levels from linear maps |
+
+Colour maps keep the global `tex-drop-mip`.
+
+**Measured cost of the first rung (`tex-drop-mip-linear = 1`).** It did not cost
+memory — it *reduced* it. The run reported `phys 89 -> 4556 MB (peak 4573)`,
+against 5,941–6,059 MB in the runs that motivated the ladder, with **no jetsam**
+and no placement refusals. The peak being ~1.5 GB under the wall is what makes
+the full rung affordable, so `tex-drop-mip-linear = 0` is now set. The earlier
+estimate that a restored mip costs +536 MB (§9.16) was measured on a build
+before §9.67's `NOCOPY=1` changed the budget, and it is pessimistic here.
+
+The thermal state at the time of the run was `Hot`, so its 369 hitches
+(p50 64.5 ms, p99 2003.7 ms) and its frame rates are **void as performance
+numbers**. What survives is the texture census and the footprint, neither of
+which depends on core clocks.
+
+### 29.3 What is not yet established
+
+The visual result at `0` is unverified — the claim is that the lighting inputs
+are restored, not that the paint has been seen to look right. The check is a
+garage screenshot against the §9.71 description, taken on a cooled device.

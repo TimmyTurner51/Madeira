@@ -543,6 +543,27 @@ static volatile LONG64 g_defswap_wired; static volatile LONG g_defswap_nwired, g
 static void mad_dsw_census(void);   /* default-buffer-swap residency census (opt-in) */
 static volatile LONG64 g_reserved_live_bytes; static volatile LONG g_reserved_live_n;   /* d3d12-tiled-resources: reserved resources live */
 static volatile LONG64 g_mip_drop_saved; static volatile LONG g_mip_drop_n;   /* tex-drop-mip: sampled textures shrunk & estimated bytes saved */
+/* tex-drop-mip-linear: kept for the linear (non-sRGB) maps, and why the copy
+ * skips are counted. §9.71 traced the flat, matte car paint to tex-drop-mip = 2
+ * blurring exactly the packed metallic/roughness + normal + flake maps, which are
+ * UNORM (linear) while the colour/albedo maps are _SRGB. Dropping two mip levels
+ * averages roughness and metallic toward their mean, so a paint surface responds
+ * to light like matte plastic. Keeping the linear half at full resolution and
+ * still dropping the sRGB half buys back the lighting response for a fraction of
+ * what restoring everything costs (the §9.16 ladder measured ~+536 MB per mip).
+ * The second counter exists because a copy whose destination level was dropped
+ * is discarded with no trace (the early returns below), and that is
+ * indistinguishable from "the game never uploaded it" — §9.71 could not rule out
+ * a streaming defect for that reason. Counted, not silenced.
+ *
+ * The knob is a COUNT, not a flag: -1 (default) means "same as tex-drop-mip",
+ * 0 keeps the linear maps at full resolution, 1 drops one level from them. That
+ * matters because going 2 -> 1 multiplies those textures' retained bytes by ~4
+ * (base/12 -> base/3), and every run already peaks at 5.94-6.06 GB of a 6.14 GB
+ * ceiling (§18.3). The first rung of §9.71's ladder has to be a partial one. */
+static volatile LONG64 g_mip_drop_linear_saved; static volatile LONG g_mip_drop_linear_n;
+static volatile LONG g_mip_drop_copy_skip;
+static int g_tex_drop_linear = -2;
 /* madeira-bcd metal-gap: what the ml1150 line's Metal total is made of, beyond
  * the ml1057 estimate. Red Dead Redemption 2 (build 467, 13:09) grew Metal's
  * currentAllocatedSize from 2366 to 2931 MB in its last minute while the
@@ -1213,8 +1234,11 @@ static void mad_acct_report(void) {
                   (long)g_defswap_nwired, (long long)(g_defswap_wired >> 20), (long)g_defswap_wire_fail);
     if (g_defswap_n) mad_dsw_census();   /* opt-in, env.MADEIRA_WSEX_MINCORE */
     if (g_mip_drop_n)
-        d3d12_log("[madeira-d3d12] tex-drop-mip: %ld sampled textures dropped top mip(s), ~%lld MB saved\n",
-                  (long)g_mip_drop_n, (long long)(g_mip_drop_saved >> 20));
+        d3d12_log("[madeira-d3d12] tex-drop-mip: %ld sampled textures dropped top mip(s), ~%lld MB saved; "
+                  "%ld linear (normal/roughness/metal) maps given a smaller drop; %ld copies into a dropped level were DISCARDED\n",
+                  (long)g_mip_drop_n, (long long)(g_mip_drop_saved >> 20),
+                  (long)g_mip_drop_linear_n,
+                  (long)g_mip_drop_copy_skip);
     if (g_hp_dev) d3d12_log("[madeira-d3d12] ml1072 texture heaps: %u (%lld MB reserved, %lld MB live in them), %ld textures placed, %ld fallbacks, %u blocks awaiting GPU\n",
                             g_hp_dev->ntheaps, (long long)(g_hp_dev->hp_total_bytes >> 20), (long long)(g_hp_dev->hp_live_bytes >> 20),
                             g_hp_dev->hp_textures, g_hp_dev->hp_fallbacks, g_hp_dev->nhret);
@@ -8792,7 +8816,18 @@ static void exec_draw(struct mad_exec *e, const struct mad_cmd *c) {
     if ((c->kind == MC_DRAW && !c->u.draw.icount) || (c->kind == MC_DRAW_INDEXED && !c->u.drawi.inst)) { InterlockedIncrement(&g_zero_inst); return; }
     if (e->pso && !e->pso->rps && e->pso->lazy) {
         if (!e->pso->tess && mad_pso_async_on() && mad_pso_async_queue(e->pso)) {
-            if (!e->pso->rps) { InterlockedIncrement(&g_pa_skips); MAD_SKIP(e); return; }   /* pso-async: still being built */
+            /* madeira-ml2299: pso-async used to DROP this draw while the background
+             * builder compiled its pipeline ("draws skipped while their pipeline was
+             * being built": 3985 of them on FH6). Dropping geometry is not a
+             * performance trade, it is a correctness bug -- FH6's foliage has many
+             * material variants, so it is the material that is most often dropped,
+             * and it drew BLACK (the pass' clear) while roads, which have few
+             * pipelines and are built early, always appeared. The background builder
+             * stays (it still fills the pipeline for every later frame); only the
+             * FIRST draw that needs it builds it here, once, instead of vanishing.
+             * g_pa_skips now counts only runs where even this could not produce one. */
+            if (!e->pso->rps) mad_pso_realize(e->pso);
+            if (!e->pso->rps) { InterlockedIncrement(&g_pa_skips); MAD_SKIP(e); return; }
         } else mad_pso_realize(e->pso);
     }
     if (!e->pso || (!e->pso->rps && !e->pso->tess)) {   /* ml1086: a tessellation pipeline may have no plain pipeline */
@@ -11154,11 +11189,25 @@ static void mad_perf_present(void) {
                     g_apo_prev.tv = g_tview_made;
                     g_apo_n++;
                     GetLocalTime( &st );
-                    d3d12_log("[perf] ml1406 autopsy #%d %02d:%02d:%02d.%03d: frame %.1fms gpu %.1fms cpu-wait %.1fms"
-                              " | cmd %ld draws %ld cbs %ld | barriers %ld fence w/u %ld/%ld | residency +%ld/-%ld tview %ld\n",
-                              g_apo_n, st.wHour, st.wMinute, st.wSecond, st.wMilliseconds,
-                              dt, g_frame_gpu * 1000, g_frame_wait * 1000,
-                              cmd, dr, cbs, bar, fw, fu, ra, rr, tv);
+                    /* ml2270: every count below is the DIFFERENCE since the previous
+                     * autopsy, and autopsies are rate-limited to one per 10 s, so they
+                     * cover >= 10 s of frames -- not the single frame named at the left.
+                     * The old text said "the frame that tripped the threshold", which
+                     * made a 10 s total read as one frame: FH6's `draws 165164` against
+                     * a ~134-draw frame is how that was caught. Report the span, and the
+                     * per-frame rate beside it, so the number cannot be misread again. */
+                    {
+                        double span_ms = s_last_apo ? (double)(now.QuadPart - s_last_apo) * 1000.0 / (double)fq.QuadPart : 0.0;
+                        double frames = (span_ms > 0.0 && dt > 0.0) ? span_ms / dt : 1.0;
+                        d3d12_log("[perf] ml1406 autopsy #%d %02d:%02d:%02d.%03d: frame %.1fms gpu %.1fms cpu-wait %.1fms"
+                                  " | over %.1fs ~%.0f frames: cmd %ld (%.0f/frame) draws %ld (%.0f/frame) cbs %ld"
+                                  " | barriers %ld fence w/u %ld/%ld | residency +%ld/-%ld tview %ld\n",
+                                  g_apo_n, st.wHour, st.wMinute, st.wSecond, st.wMilliseconds,
+                                  dt, g_frame_gpu * 1000, g_frame_wait * 1000,
+                                  span_ms / 1000.0, frames,
+                                  cmd, (double)cmd / frames, dr, (double)dr / frames, cbs,
+                                  bar, fw, fu, ra, rr, tv);
+                    }
                     s_last_apo = now.QuadPart;
                 }
             }
@@ -12880,10 +12929,34 @@ static int mad_tex_drop_mip_cfg(UINT *min_dim) {
         if (m < 32) m = 32; else if (m > 4096) m = 4096;
         g_tex_drop_min = m;
         g_tex_drop_mip = v;
-        if (v) d3d12_log("[madeira-d3d12] tex-drop-mip = %d (min dim %d px)\n", v, m);
+        g_tex_drop_linear = mad_cfg_int_pe("tex-drop-mip-linear", -1);
+        if (g_tex_drop_linear < -1) g_tex_drop_linear = -1;
+        if (g_tex_drop_linear > 4) g_tex_drop_linear = 4;
+        if (v) d3d12_log("[madeira-d3d12] tex-drop-mip = %d (min dim %d px), linear/normal maps drop %d (%s)\n", v, m,
+                         g_tex_drop_linear < 0 ? v : g_tex_drop_linear,
+                         g_tex_drop_linear < 0 ? "same as colour" : (g_tex_drop_linear ? "fewer levels" : "NONE, full resolution"));
     }
     if (min_dim) *min_dim = (UINT)g_tex_drop_min;
     return g_tex_drop_mip;
+}
+
+/* tex-drop-mip-linear: is this format an _SRGB variant? The colour/albedo maps
+ * are; normal, roughness, metallic, AO and detail maps are linear UNORM. When
+ * tex-drop-mip-linear is set the drop is skipped for the linear ones, because
+ * their high-frequency content IS the lighting response (§9.71). */
+static int mad_fmt_is_srgb(DXGI_FORMAT f) {
+    switch (f) {
+    case DXGI_FORMAT_R8G8B8A8_UNORM_SRGB:
+    case DXGI_FORMAT_B8G8R8A8_UNORM_SRGB:
+    case DXGI_FORMAT_B8G8R8X8_UNORM_SRGB:
+    case DXGI_FORMAT_BC1_UNORM_SRGB:
+    case DXGI_FORMAT_BC2_UNORM_SRGB:
+    case DXGI_FORMAT_BC3_UNORM_SRGB:
+    case DXGI_FORMAT_BC7_UNORM_SRGB:
+        return 1;
+    default:
+        return 0;
+    }
 }
 
 static const D3D12_RESOURCE_DESC *mad_desc_mips(const D3D12_RESOURCE_DESC *in, D3D12_RESOURCE_DESC *tmp) {
@@ -15830,6 +15903,16 @@ static HRESULT mad_create_resource_ex(struct mad_device *d, D3D12_HEAP_TYPE heap
             && ti.sample_count <= 1 && ti.mipmap_level_count >= 2) {
             UINT min_dim = 256;
             int cfg_drop = mad_tex_drop_mip_cfg(&min_dim);
+            /* tex-drop-mip-linear: the linear maps (normal / roughness /
+             * metallic / AO / detail) carry the lighting response §9.71 traced
+             * the flat paint to, so they take a smaller drop than the colour
+             * maps. -1 follows tex-drop-mip, 0 keeps them whole. */
+            if (g_tex_drop_linear >= 0 && !mad_fmt_is_srgb(desc->Format)) {
+                if (cfg_drop > g_tex_drop_linear && ti.mipmap_level_count >= 2
+                    && (ti.width >= min_dim || ti.height >= min_dim))
+                    InterlockedIncrement(&g_mip_drop_linear_n);
+                cfg_drop = g_tex_drop_linear;
+            }
             if (cfg_drop > 0) {
                 UINT fb = 0, blk = 1, w = ti.width, h = ti.height, m = ti.mipmap_level_count, drop = 0;
                 mad_format_info(desc->Format, &fb, &blk);
@@ -21459,7 +21542,7 @@ static void STDMETHODCALLTYPE list_CopyTextureRegion(ID3D12GraphicsCommandList *
         const D3D12_PLACED_SUBRESOURCE_FOOTPRINT *f = &src->PlacedFootprint;
         UINT w, h, dd, lvl, sl, pl;
         mad_subresource_plane(d, dst->SubresourceIndex, &lvl, &sl, &pl);
-        if (lvl < d->mip_drop) return;
+        if (lvl < d->mip_drop) { InterlockedIncrement(&g_mip_drop_copy_skip); return; }
         c = mad_list_push(l, MC_COPY_B2T);
         if (!c) return;
         c->u.bt.level = lvl - d->mip_drop; c->u.bt.slice = sl; c->u.bt.plane = pl;
@@ -21516,7 +21599,7 @@ static void STDMETHODCALLTYPE list_CopyTextureRegion(ID3D12GraphicsCommandList *
         UINT w, h, dd, dlvl, dsl, dpl, slvl, ssl, spl;
         mad_subresource_plane(d, dst->SubresourceIndex, &dlvl, &dsl, &dpl);
         mad_subresource_plane(s, src->SubresourceIndex, &slvl, &ssl, &spl);
-        if (dlvl < d->mip_drop || slvl < s->mip_drop) return;
+        if (dlvl < d->mip_drop || slvl < s->mip_drop) { InterlockedIncrement(&g_mip_drop_copy_skip); return; }
         c = mad_list_push(l, MC_COPY_T2T);
         if (!c) return;
         c->u.tt.dlevel = dlvl - d->mip_drop; c->u.tt.dslice = dsl; c->u.tt.dplane = dpl;
