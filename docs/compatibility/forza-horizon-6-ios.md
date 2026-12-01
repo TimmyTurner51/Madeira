@@ -7698,9 +7698,22 @@ gameplay windows sit below 20 fps. The frame is spent in the title's own executi
 In the same run, 40–70 % of `ml1123` *running* samples land on **syscall stubs** —
 `libsystem_kernel` addresses that `dladdr` resolves to whatever exported symbol precedes
 them (`macx_triggers+0x4`, `removexattr+0xc`, `libsystem_platform<redacted>`), so those
-percentages are kernel entries, not game code. That is where the next measurement belongs.
+percentages are kernel entries, not game code.
 
-One caution on reading these symbols: `macx_triggers` and `removexattr` are **not** calls
-the title makes. `dladdr` has no symbol for an `svc` stub, so it names the nearest
-preceding export. Treat any `+0x4`-style resolution in `libsystem_kernel` as "in a
-syscall", and do not chase the C library function that happens to be printed.
+Two cautions, both of which bit this investigation:
+
+1. `macx_triggers` and `removexattr` are **not** calls the title makes. `dladdr` has no
+   symbol for an `svc` stub, so it names the nearest preceding export. Treat any
+   `+0x4`-style resolution in `libsystem_kernel` as "in a syscall", and do not chase the C
+   library function that happens to be printed. The trap identity is in **`x16`**, and on
+   the one sample that could be named it read `x16=-59` with `lr=cthread_yield` — mach trap
+   59, `swtch_pri`, i.e. `sched_yield()`.
+2. `RUNNING` here is `TH_STATE_RUNNING`, which is **on a core *or* queued for one**
+   (ml1112b). A thread parked in `swtch_pri` is precisely a thread waiting for a core, so
+   the syscall share must **not** be read as CPU burned — the same misreading once made a
+   God of War profile look like "43 % of the CPU inside Sleep".
+
+`ml2300` therefore censuses `x16` over *every* running native sample instead of the first
+24, and prints the queued-thread caveat beside it. That is the next measurement; it sizes
+kernel entries by trap, and the per-thread CPU deltas in `[xp]` decide how much of it is
+real work.
