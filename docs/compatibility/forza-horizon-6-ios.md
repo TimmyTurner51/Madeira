@@ -7639,11 +7639,23 @@ on the calling thread and `list_Reset` has nothing to wait for.
 
 ### 27.1 What the switch actually changes
 
-Both arms were run on the same device, warmed to `thermal-limited=0s`
-(`tools/local/fh6-thermal.py`), with a config diff of **exactly one key** — the live
+Both arms were run on the same device with a config diff of **exactly one key** — the live
 device config was verified byte-identical to the pinned file before the edit
 (`85 keys, 0 differences`), so this is a true single-variable A/B. Gameplay is defined as
 every `ml1108` window below 50 fps, because the menus hold a steady 60.
+
+**Measurement caveat, added after the fact.** The "cooling" between these two arms did not
+cool anything: nothing stopped Forza Horizon 6, and `fh6-thermal.py` reports READY on the
+strength of *charging* having resumed, which a 5 V brick does happily while powering a
+17 fps game. So both arms ran hot. That does not rescue or damage the conclusion — the two
+arms got the same treatment, the difference was not significant, and a hot device would if
+anything make the means *noisier*, not selectively faster in one arm — but **the absolute
+fps figures below are a hot-device baseline and must not be quoted as what this title
+does.** Read the two right-hand columns as a paired comparison on equal footing, and read
+the two millisecond columns, which are process-internal and independent of device
+temperature, as the real result. `tools/local/fh6-cool.py` now exists so the documented
+">=120 s cooling" rule can actually be followed: it releases LiveContainer, verifies the
+pid is gone, and only then waits for charging to resume with nothing running.
 
 | | `async-submit = 1` (pinned) | `async-submit = 0` |
 |---|---|---|
@@ -7717,3 +7729,55 @@ Two cautions, both of which bit this investigation:
 24, and prints the queued-thread caveat beside it. That is the next measurement; it sizes
 kernel entries by trap, and the per-thread CPU deltas in `[xp]` decide how much of it is
 real work.
+
+### 27.4 The cooling rule had no implementation, and the probe now does
+
+The rule this document has relied on — "every A/B needs >=120 s cooling or the result is
+void" — was not implementable with the tools in this tree, and it was not being followed.
+Nothing in `dev-run-fh6.sh` stops the title, and `fh6-thermal.py` decides readiness from
+**charging** having resumed, which its own docstring says plainly. A 5 V brick powers a
+17 fps game and calls that charging, so polling it reported `READY` with Forza Horizon 6
+running in the background. Every "cooled" window before this section was spent with the
+title live at 17 fps.
+
+Measured with the new probe, the real settle time is far longer than 120 s:
+
+    235s charging=0 not-charging-reason=16 charge=33%
+    405s charging=1 not-charging-reason=0  charge=32%
+    READY: title stopped, charging resumed, 32%, 405s cooled
+
+`tools/local/fh6-cool.py` is that probe. Its gate is two conditions in a fixed order, and
+the first is load-bearing: **the title must be gone** (`process-id-for-bundle-id` prints
+nothing when dead — `iosdev see` keeps showing the game's stale overlay text after the
+kill, so OCR cannot be trusted here), and only then does charging resuming mean anything.
+It re-checks the pid every tick, because some LiveContainer builds relaunch and resume
+the last session. Budget ~7 minutes per arm, not 2.
+
+### 27.5 The running-sample census is 80–97 % `swtch_pri`, and that may be our own probe
+
+`ml2300` over every running native sample, four windows in one cold run:
+
+| running native samples | `-59` (`swtch_pri` / `sched_yield`) |
+|---|---|
+| 83 | 69 (83 %) |
+| 160 | 129 (80 %) |
+| 359 | 351 (97 %) |
+| 465 | 437 (93 %) |
+
+`-59` with `lr=cthread_yield` is mach trap 59, `swtch_pri` — `sched_yield()`. At ~437
+sampled yields in a 200-pass burst that is roughly **two threads yielding continuously for
+a full second**.
+
+**But do not treat this as a finding yet.** `ml1123` suspends *every* guest thread 200 times
+per burst, and the burst runs 1 s out of every ~21 s, so ~5 % of wall time has the whole
+process being suspended and resumed. That is exactly how threads get pushed through the
+scheduler and land in `swtch_pri`. Two numbers disagree with the "we spin in yield" reading
+too: the instrumented yield counter is only ~2,000/s (`mad_peek_budget` yields every 64th
+peek, and 2,000 × 64 ≈ 128k peeks/s, which matches the measured 8–17k server polls/s), and
+2,000 trap entries per second cannot occupy two threads continuously.
+
+So the next question is whether the probe is measuring the title or itself:
+`MADEIRA_LEAN_DIAG=1` turns `ios_guest_rip_profile` off entirely (it is **on by default**,
+every burst). If fps rises with it off, the profiler is a real cost and a real win; if the
+yield samples persist, they are the title. Either answer is useful, and either way the
+census numbers above cannot be quoted until that A/B is run.
