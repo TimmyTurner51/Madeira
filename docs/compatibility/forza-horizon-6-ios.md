@@ -7781,3 +7781,54 @@ So the next question is whether the probe is measuring the title or itself:
 every burst). If fps rises with it off, the profiler is a real cost and a real win; if the
 yield samples persist, they are the title. Either answer is useful, and either way the
 census numbers above cannot be quoted until that A/B is run.
+
+## 28. The slow frames are scheduling latency, not work (2026-11-30, measured on device)
+
+Every earlier reading of this title's 17–21 fps asked *how much work* a frame does. It does
+not do more work when it is slow. Using `[xp]`'s `ri_runnable_time` (threads runnable but
+not on a core) beside its CPU time, over 1,753 samples of one cold run:
+
+| | running CPU | runnable, queued |
+|---|---|---|
+| menus, 60 fps (n=33 windows) | **2.82 cores** | 4.44 cores |
+| gameplay, <25 fps (n=59) | **2.99 cores** | **8.22 cores** |
+
+CPU use is flat — 2.82 against 2.99 cores — while the queue nearly doubles. Across all
+windows:
+
+    corr(fps, runnable cores) = -0.604
+    corr(fps, CPU cores)      = -0.129
+
+So **queueing predicts the frame rate and CPU use does not.** The title is not
+throughput-bound; its threads are waiting for cores, and that wait lengthens the chain of
+handoffs inside a frame. This is consistent with the rest of the profile in §27.3: the GPU
+runs 14–21 % busy (it is waiting for submissions, not working), the D3D12 layer is 10–15 %
+of the frame, and 80–97 % of running *native* samples sit in `swtch_pri` (§27.5) — which
+is a thread waiting for a core, not a thread computing.
+
+### 28.1 What this does not yet prove, and why the absolute number is withheld
+
+On a 6-core device (2P + 4E), ~2.99 cores running *while 8.22 cores are queued* does not
+add up on its own: three cores look idle with work waiting for them. Two explanations fit,
+and they have different fixes — the queued threads are high-QoS (iOS schedules
+user-interactive work on P cores, so it queues behind 2 P cores while E idles), or
+`ri_runnable_time` is counting something broader than "waiting for a core".
+
+So quote the **correlation and the spread between 60 fps and 17 fps**, which do not depend
+on the absolute calibration, and treat the 8.22-cores figure as an upper bound until it is
+checked against a second signal (per-thread runnable time, or `thread_info` run states
+sampled independently of the profiler).
+
+### 28.2 The cheapest thing to test next
+
+`sched_yield` is the mechanism both §27.5 and this section point at: 2,900 yields/s with
+`slept 0/s` say the adaptive yield **never engages** on this title, because it needs 256
+back-to-back yields inside a 2 ms window and the streaks never build (2,900/s across the
+process is a fraction of a yield per thread per 2 ms). If each yield costs ~2.8 ms off-core
+(8 cores queued ÷ 2,900 yields/s), a spinning thread then pays 2.8 ms to accomplish nothing.
+
+`yield-streak` is a config key (`madeira.cfg`), currently defaulting to 256, and setting it
+low makes the spin sleep 100 us instead of yielding — which removes it from the run queue
+instead of re-queuing it, and 100 us is shorter than the 2.8 ms the yield costs today. That
+is a config-only experiment against the metric that actually predicts fps (`run`), and it is
+the next measurement.
