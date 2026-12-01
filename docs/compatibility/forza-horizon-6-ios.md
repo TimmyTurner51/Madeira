@@ -8061,6 +8061,27 @@ window), and taking those is a `madeira_fastsync` code change, not a switch. So
 the pin removes the measured 84 % of a specific, large component; it does not
 make the remaining syscall traffic disappear.
 
+**First run with the pin (2026-11-30, 22:02).** The applied-key dump now contains
+`env.MADEIRA_FASTSYNC_SEM=1` — the first run in which it has ever appeared. The
+title reached the garage, `rc=0`, menus at 60.0 Hz.
+
+| | peak req/s | mean req/s | peak QPC/s |
+|---|---|---|---|
+| before the pin (21:33 run) | 38,799 | 26,716 | 24,000 |
+| with the pin (21:57 run) | 17,643 | 12,814 | 16,163 |
+
+Direction reproduced, **magnitude not**: −55 % on the peak rather than the −84 %
+measured in §18. Two honest reasons not to call this a contradiction — the runs
+sample different phases (4 samples vs 2, and both series decline as the title
+settles), and the §18 figure was taken around a different workload point. The
+right reading is "fastsync is now actually engaged and the rate roughly halved",
+and the way to settle the exact factor is a same-phase comparison inside one
+session, not two launches.
+
+Live evidence if it needs re-checking: `grep -a 'env.MADEIRA_FASTSYNC_SEM'
+/tmp/fh6-run.txt` must print `=1`, and the `server requests N/s` series sits in
+the `madeira.cfg` dump block.
+
 ## 32. The title does reach Xbox Live; `[http] = 0` was an instrument gap (2026-11-30)
 
 The standing claim in this record was that the title "makes NO outbound
