@@ -8189,6 +8189,26 @@ worth acting on, because neither is explained by the profiler:
    wineserver change, and it is the next thing to try, not something this
    session fixed.
 
+   **The concrete shape of that change.** `send_thread_signal` is four Mach
+   operations per wake and none of them is cached:
+
+       get_process_port()            field read, cheap
+       mach_port_extract_right()     Mach IPC, per call, never cached
+       __pthread_kill()              the syscall the census sees
+       mach_port_deallocate()        Mach IPC, per call
+
+   `mach_port_extract_right( process_port, thread->unix_tid, ... )` appears at
+   four sites in `mach.c` (184, 270, 374, and `thread.c:332`) and always re-derives
+   the thread's send right. Caching that right on `struct thread` and releasing it
+   in the thread's destructor removes two Mach calls from every wake. Because the
+   census attributes 19.1 % to `__pthread_kill` *alone*, and cannot see the extract
+   that precedes it, the true share of this path is higher than 19.1 %.
+
+   Cost of doing it: the wineserver is bundled into `libntdll_unix.dylib`
+   (commit `8866611b`), so this needs a full Wine unix-half build and a new
+   `unixhalf-*` package — not a config switch. It is the highest-value remaining
+   item for FPS, and it is deliberately not started here rather than half-built.
+
 ### Two measurement traps recorded here so they are not repeated
 
 - **`sys/syscall.h` is the authority.** `334` is `__semwait_signal` and `328` is
