@@ -7627,3 +7627,80 @@ and measured on device **twice**:
 main thread), mutation-tested by **deleting** the call rather than renaming it — a rename
 keeps the substring, so a text search would still "find" it and the mutation would prove
 nothing.
+
+## 27. `async-submit` moves the D3D12 caller cost, it does not remove it (2026-11-30, measured on device)
+
+`async-submit = 1` had been in `configs/madeira.fh6-verified.cfg` since the baseline was
+pinned, with no measurement behind it, and the first gameplay window made it look like a
+net loss: `[perf] ml1120` reported `worker busy 15.4 ms ... list Reset waits 11.3 ms (4.0)`
+— i.e. the game thread appeared to spend ~80 % of the worker's busy time *waiting* in
+`list_Reset`. The proposed fix was `async-submit = 0`, so that `mad_ecl_run` replays inline
+on the calling thread and `list_Reset` has nothing to wait for.
+
+### 27.1 What the switch actually changes
+
+Both arms were run on the same device, warmed to `thermal-limited=0s`
+(`tools/local/fh6-thermal.py`), with a config diff of **exactly one key** — the live
+device config was verified byte-identical to the pinned file before the edit
+(`85 keys, 0 differences`), so this is a true single-variable A/B. Gameplay is defined as
+every `ml1108` window below 50 fps, because the menus hold a steady 60.
+
+| | `async-submit = 1` (pinned) | `async-submit = 0` |
+|---|---|---|
+| gameplay windows | 51 | 42 |
+| mean | 21.36 fps | 22.99 fps |
+| median | 19.0 fps | 19.6 fps |
+| p25 / p75 | 16.1 / 28.7 | 16.3 / 29.9 |
+| share below 20 fps | 57 % | 50 % |
+| `ml1119` ExecuteCommandLists | **0.40 ms** of a 52.4 ms frame | **7.49 ms** of a 52.3 ms frame |
+| `ml1119` Present | 0.04 ms | 0.63 ms |
+| `ml1120` list Reset wait | **5.17 ms** (of 9.57 ms worker busy) | 0 (no worker) |
+| D3D12 on the critical path | **5.57 ms = 10.6 %** | 7.49 ms = 14.3 % |
+
+The mechanism is confirmed in both directions: the switch moves ~7 ms/frame of
+`ExecuteCommandLists` replay off the game thread. With `async-submit = 0` that work is
+done inline and the caller-thread line grows from 0.40 ms to 7.49 ms. With
+`async-submit = 1` the caller line collapses but `list_Reset` takes its place — 5.17 ms
+against a 9.57 ms worker. So the honest critical-path cost of the layer is
+**~5.6–7.5 ms, 10–15 % of the frame**, and the setting decides only which of two numbers
+that cost is filed under.
+
+The earlier 11–14 ms Reset wait that motivated the experiment came from a different,
+much slower session (7.8 fps, a 128 ms frame). Quote the wait as a *share of its own
+run's frame*, never as an absolute: it is 5.17 ms here and 11.3 ms there.
+
+### 27.2 But the frame does not get faster
+
+The 7.6 % mean difference is **noise**: a 20,000-sample permutation test on the difference
+of means gives `p ~ 0.39`, and dropping the slowest 10 % of each arm reverses the ordering
+of the medians (19.28/18.6 for `async-submit = 1` against 20.44/18.0 for `0`). This title
+varies by that much between runs, so no fps claim can be made from it.
+
+The reason the two arms tie is the same number that motivated the experiment. `async-submit`
+removes the replay from the game thread, and `list_Reset` then puts the game thread to sleep
+for as long as the worker needs to finish replaying the list the game is about to reuse — the
+game closes, submits, and immediately Resets. **The offload and the wait are the same
+duration by construction**, so the setting redistributes work between two threads without
+shortening the critical path. Async's 1.9 ms advantage (5.57 against 7.49 ms) is real but is
+a third of the run-to-run spread, which is why it does not show up in fps.
+
+Decision: **`async-submit = 1` stays** (it is neither a regression nor a win, so the pinned
+baseline is unchanged), and the Reset wait is no longer a lead. Do not re-litigate this
+without a new mechanism.
+
+### 27.3 The number this experiment did establish
+
+The **entire D3D12 layer is 10–15 % of the frame** — 5.6 to 7.5 ms of 52 ms — no matter
+which way `async-submit` is set. So the remaining 85 % is not in the layer and not in async
+submission, and it is not the GPU either: `gpu_busy` runs at 14–21 % of wall while 57 % of
+gameplay windows sit below 20 fps. The frame is spent in the title's own execution.
+
+In the same run, 40–70 % of `ml1123` *running* samples land on **syscall stubs** —
+`libsystem_kernel` addresses that `dladdr` resolves to whatever exported symbol precedes
+them (`macx_triggers+0x4`, `removexattr+0xc`, `libsystem_platform<redacted>`), so those
+percentages are kernel entries, not game code. That is where the next measurement belongs.
+
+One caution on reading these symbols: `macx_triggers` and `removexattr` are **not** calls
+the title makes. `dladdr` has no symbol for an `svc` stub, so it names the nearest
+preceding export. Treat any `+0x4`-style resolution in `libsystem_kernel` as "in a
+syscall", and do not chase the C library function that happens to be printed.
