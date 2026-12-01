@@ -8177,6 +8177,16 @@ worth acting on, because neither is explained by the profiler:
    then a deallocate), so the census under-counts its true cost by the port
    lookup it does not show.
 
+   **Important for reading the number:** the wineserver is linked into the same
+   image as the rest of the unix half (`libwineserver.a`, commit `8866611b`), so
+   the server runs **in-process** and its threads are inside this census. The
+   census is process-wide and does not print per-thread roles, so a share of the
+   19.1 % is the *server's* threads doing this work on the title's behalf, not
+   the title's own threads calling `pthread_kill`. That does not weaken the
+   finding — it identifies the cost as handoff work and puts the fix on the
+   server side — but nobody should read `__pthread_kill 19 %` as "the game calls
+   pthread_kill", because it cannot: it is a Windows PE with no such import.
+
    Note also that Wine's iOS path already replaced the *context-capture* use of
    SIGUSR1 with a synchronous Mach capture (`ios_fill_thread_context`,
    `thread.c:1141`), so what remains on the signal path is genuinely the APC
