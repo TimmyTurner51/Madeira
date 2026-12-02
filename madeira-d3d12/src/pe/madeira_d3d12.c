@@ -15893,14 +15893,17 @@ static HRESULT mad_create_resource_ex(struct mad_device *d, D3D12_HEAP_TYPE heap
          * this, with the game's own description in the log. */
         if ((!ti.width || !ti.height) && mad_zero_extent_guard()) { free(r); mad_refuse_log(desc, heap_type, "zero-size texture (Metal aborts the process on it)"); return E_INVALIDARG; }
         /* tex-drop-mip (opt-in, default 0): drop top mip level(s) on committed / reserved read-only
-         * sampled 2D textures to cut wired Metal GPU footprint on memory-constrained iOS devices.
+         * sampled 2D textures with deep mip chains (>= 5 mips) to cut wired Metal GPU
+         * footprint on memory-constrained iOS devices.
+         * Never drop mips on short 2-4 mip atlases/heightmaps/foliage sheets: dropping mip 0
+         * on those discards the only populated CopyTextureRegion upload and renders black.
          * r->desc stays unchanged so GetDesc / GetCopyableFootprints match the game's staging buffers;
          * CopyTextureRegion skips dropped levels and shifts Metal level by mip_drop, and SRVs shift
          * MostDetailedMip / ResourceMinLODClamp by mip_drop. */
         if (!ph && heap_type == D3D12_HEAP_TYPE_DEFAULT && desc->Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D
             && !is_depth
             && !(desc->Flags & (D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET | D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL | D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS))
-            && ti.sample_count <= 1 && ti.mipmap_level_count >= 2) {
+            && ti.sample_count <= 1 && ti.mipmap_level_count >= 5) {
             UINT min_dim = 256;
             int cfg_drop = mad_tex_drop_mip_cfg(&min_dim);
             /* tex-drop-mip-linear: the linear maps (normal / roughness /

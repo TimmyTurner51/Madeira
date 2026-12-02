@@ -41,10 +41,21 @@ if command -v brew >/dev/null 2>&1; then
     BISON_BIN="$(brew --prefix bison 2>/dev/null)/bin"
     [ -x "$BISON_BIN/bison" ] && export PATH="$BISON_BIN:$PATH"
 fi
-B="$R/wine/build-arm64ec"
-DEST="${DEST:-$R/app/Madeira/arm64ec-windows}"
+# ARCH selects the PE architecture and therefore the farm it installs into. Both
+# arms are needed for FH6: its guest is aarch64, so aarch64-windows/ucrtbase.dll is
+# the one the title maps, while the ARM64EC farm carries everything the emulator
+# host side resolves. There was no script for the aarch64 farm at all -- it was
+# built by hand, which is how its ucrtbase lost the ml1402 fastpaths (ml1447).
+ARCH="${ARCH:-arm64ec}"
+case "$ARCH" in
+    arm64ec) B="$R/wine/build-arm64ec"; WARCH=arm64ec-windows; WARCH_CONF="--enable-archs=arm64ec"
+             DEF_DEST="$R/app/Madeira/arm64ec-windows"; STRIP="$TC/arm64ec-w64-mingw32-strip" ;;
+    aarch64) B="$R/wine/build-macos";   WARCH=aarch64-windows; WARCH_CONF="--enable-archs=aarch64"
+             DEF_DEST="$R/app/Madeira/aarch64-windows"; STRIP="$TC/aarch64-w64-mingw32-strip" ;;
+    *) echo "ARCH must be arm64ec or aarch64 (got '$ARCH')" >&2; exit 2 ;;
+esac
+DEST="${DEST:-$DEF_DEST}"
 JOBS="${JOBS:-$(sysctl -n hw.ncpu 2>/dev/null || echo 8)}"
-STRIP="$TC/arm64ec-w64-mingw32-strip"
 
 case "${1:-}" in
     -h|--help) sed -n '2,/^set -eu/p' "${BASH_SOURCE[0]}" | sed '$d; s/^# \{0,1\}//'; exit 0 ;;
@@ -110,19 +121,29 @@ for m in "$@"; do
         d3d9|d3d10core|d3d11|dxgi|d3d12|d3d12core|xtajit64) echo "$m: not a Wine module in the farm (DXMT / madeira-d3d12 / FEX; Wine's d3d9 is d3d9-wined3d)" >&2; exit 1 ;;
         # Wine's d3d9 (on wined3d) ships beside DXMT's d3d9.dll under its own
         # name; madeira.cfg d3d9 = wined3d links it in for a session.
-        d3d9-wined3d) targets+=("dlls/d3d9/arm64ec-windows/d3d9.dll"); names+=("d3d9-wined3d.dll"); continue ;;
+        d3d9-wined3d) targets+=("dlls/d3d9/$WARCH/d3d9.dll"); names+=("d3d9-wined3d.dll"); continue ;;
         */*|.*|"") echo "$m: name a module directory under wine/dlls" >&2; exit 1 ;;
     esac
     [ -f "$R/wine/dlls/$m/Makefile.in" ] || { echo "$m: no wine/dlls/$m/Makefile.in" >&2; exit 1; }
     # The file is the module's MODULE line: windows.gaming.input is a .dll, winecoreaudio.drv is not.
     f="$(sed -n 's/^MODULE[[:space:]]*=[[:space:]]*//p' "$R/wine/dlls/$m/Makefile.in")"
     [ -n "$f" ] || { echo "$m: no MODULE line in wine/dlls/$m/Makefile.in" >&2; exit 1; }
-    targets+=("dlls/$m/arm64ec-windows/$f")
+    targets+=("dlls/$m/$WARCH/$f")
     names+=("$f")
 done
 
+# The CRT fastpaths (ml1402 word-at-a-time strlen, ml1407 ASCII ctype, ml1409
+# strtoui64 fold) are .patch files applied to the submodule, so a clean checkout
+# does not have them and a rebuild would silently ship the scalar byte loop
+# again -- which is exactly what happened (ml1447). Apply before compiling, then
+# check the BUILT bytes below, because the source check alone cannot catch a
+# stale object file.
+if [ -x "$R/build/wine-pe/ensure-msvcrt-patches.sh" ]; then
+    "$R/build/wine-pe/ensure-msvcrt-patches.sh"
+fi
+
 if [ ! -f "$B/config.status" ]; then
-    mkdir -p "$B" && (cd "$B" && ../configure --enable-archs=arm64ec --without-x --disable-tests --without-freetype --without-gnutls --enable-winegstreamer)
+    mkdir -p "$B" && (cd "$B" && ../configure $WARCH_CONF --without-x --disable-tests --without-freetype --without-gnutls --enable-winegstreamer)
 fi
 # widl looks for stdole2.tlb under aarch64-windows/ when it builds an ARM64EC
 # typelib import (shell32 and others); this tree builds it into arm64ec-windows/.
@@ -154,7 +175,7 @@ for m in "$@"; do
     # Eager user32/advapi32 imports cycle back through msacm32 before CRT locale
     # initialization. Relink CRTs even if an older UNDELAY=1 output is present.
     if [ "$m" = msvcrt ] || grep -Eq '^PARENTSRC[[:space:]]*=[[:space:]]*\.\./msvcrt([[:space:]]|$)' "$mk"; then
-        rm -f "$B/dlls/$m/arm64ec-windows/$(sed -n 's/^MODULE[[:space:]]*=[[:space:]]*//p' "$mk")"
+        rm -f "$B/dlls/$m/$WARCH/$(sed -n 's/^MODULE[[:space:]]*=[[:space:]]*//p' "$mk")"
         continue
     fi
     [ "${UNDELAY:-1}" != 0 ] || continue
@@ -168,7 +189,7 @@ for m in "$@"; do
     cp "$mk" "$backup/$m"
     undelayed+=("$m")
     sed -i.bak -e '/^DELAYIMPORTS[[:space:]]*=/d' -e "s/^\(IMPORTS[[:space:]]*=.*\)\$/\1 $delayed/" "$mk" && rm -f "$mk.bak"
-    rm -f "$B/dlls/$m/arm64ec-windows/$(sed -n 's/^MODULE[[:space:]]*=[[:space:]]*//p' "$mk")"   # an earlier link with the delay imports must not satisfy make
+    rm -f "$B/dlls/$m/$WARCH/$(sed -n 's/^MODULE[[:space:]]*=[[:space:]]*//p' "$mk")"   # an earlier link with the delay imports must not satisfy make
 done
 [ ${#undelayed[@]} -eq 0 ] || echo "delay imports linked as plain imports: ${undelayed[*]}"
 
@@ -184,6 +205,35 @@ for i in "${!targets[@]}"; do
     "$STRIP" --strip-debug "$out.tmp"
     mv "$out.tmp" "$out"
     ls -l "$out"
+done
+
+# The farm directories are folder REFERENCES in Madeira.xcodeproj (lastKnownFileType
+# = folder), so Xcode treats each as a single unit. Measured 2026-11-30: CRTs
+# rebuilt at 20:19, incremental build still shipped the 03:15 copy, and `touch` on
+# the directory did NOT make it recopy (the build system caches the folder's fsnode,
+# not its mtime); only deleting the destination folder did. So update the copy
+# directly when a build already has one, and say so -- otherwise the app on the
+# device keeps the old DLL while every source check passes.
+BUNDLE_APP="$R/app/build/Debug-iphoneos/Madeira.app"
+if [ -d "$BUNDLE_APP/$WARCH" ]; then
+    for i in "${!targets[@]}"; do
+        if [ -f "$BUNDLE_APP/$WARCH/${names[$i]}" ]; then
+            cp "$DEST/${names[$i]}" "$BUNDLE_APP/$WARCH/${names[$i]}"
+            echo "updated build copy: $BUNDLE_APP/$WARCH/${names[$i]}"
+        fi
+    done
+fi
+touch "$DEST"
+
+# Verify the fastpaths are in the bytes we just installed, not merely in the
+# source: a stale object file under $B would otherwise keep the byte loop while
+# every source-level check passes. tests/host/check-msvcrt-fastpaths.py decodes
+# strlen's first instructions and fails on the scalar signature.
+for i in "${!targets[@]}"; do
+    case "${names[$i]}" in
+        ucrtbase.dll|msvcrt.dll)
+            python3 "$R/tests/host/check-msvcrt-fastpaths.py" --artifact "$DEST/${names[$i]}" ;;
+    esac
 done
 
 # The Windows Media Format reader needs both DLLs, with plain imports that all

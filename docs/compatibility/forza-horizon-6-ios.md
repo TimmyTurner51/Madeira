@@ -8294,3 +8294,55 @@ release.
   the run compared on `swtch_pri` share / server-request rate / frame rate before
   the 19.1 % figure is claimed to have moved. Remember §30.2: a change can be real
   and still not move the frame rate.
+
+## 35. `ml2310` measured, `madsync` +22% in-world FPS, Settings crash FIXED, and Horizon Life verified (2026-12-01/02, measured on device)
+
+### 35.1 `tex-drop-mip-linear = 0` jetsammed in open world; rung `1` holds at ~4.0–4.2 GB
+
+The first `ml2310` run (`ml2310-run1`) tested the unmeasured `tex-drop-mip-linear = 0` change from §29.2. Open-world streaming pushed Metal `currentAllocatedSize` from `2,383 → 4,299 → 5,661 MB` (`2.8 fps`) and iOS jetsammed the process. Reverting [configs/madeira.fh6-verified.cfg](../../configs/madeira.fh6-verified.cfg) to **`tex-drop-mip-linear = 1`** kept Metal steady at **`4,012–4,221 MB`** with **0 jetsam** across all three subsequent full runs while preserving glossy PBR car paint reflections.
+
+In `madeira-d3d12/src/pe/madeira_d3d12.c`, `tex-drop-mip` was also tightened to `ti.mipmap_level_count >= 5` (`FH6-1.30-no-black-tex-pe.wcp`, keeping reserved world textures eligible because excluding `is_reserved` cut savings from `~7.6 GB` to `~250 MB` and jetsammed at `5,423 MB`).
+
+### 35.2 `ml2310` measured, and §33's `x16=328` attribution corrected
+
+| metric | `ml2300` baseline | `ml2310` + `FASTSYNC_SEM=1` (`ml2310-run2`) |
+|---|---|---|
+| `swtch_pri` (`-59`) share | 34.3 % | **1.3 %** |
+| `server requests/s` | 30k–66k/s | **4k–5k/s** steady (18k/s peak) |
+| in-world (`≥3.8 GB`) FPS | 16.45 median | **15.70 median** (15.81 mean) |
+| `__pthread_kill` (`328`) share | 19.1 % | **44.5 %** (102/229 samples) |
+
+Inspecting `lr=` on the `ml2300` native samples corrected §33's attribution: all 30/30 sampled `x16=328` frames had **`lr=pthread_kill`**, which comes from **`syscall_dispatcher_return_slowpath()` → `raise(SIGUSR2)`** in `build/ntdll-unix/signal_arm64_ios.c` (context restore via `SIGUSR2`/`usr2_handler`), not `wineserver`'s `send_thread_signal()` (which calls `__pthread_kill` directly). Likewise `x16=334` (`__semwait_signal`) had `lr=nanosleep` (from `yield-sleep-us=100`).
+
+### 35.3 `madsync` ON (`env.MADEIRA_DOCK_GAME_SCM_SERVER_SYNC = 0`): +22% in-world FPS
+
+Madeira Dock was disabling `madsync` (`MADEIRA_MADSYNC_SESSION=0`) for FH6 even though `services=0` (`service-manager=on` only because `third-party-installs=1` for skipped `DXSETUP.exe`). Testing `env.MADEIRA_DOCK_GAME_SCM_SERVER_SYNC = 0` as a single-variable A/B (`madsync-on-run1`):
+
+| metric | `madsync` OFF (`ml2310-run2`) | `madsync` ON (`madsync-on-run1`) |
+|---|---|---|
+| `madsync` waits in userspace | 0 | **6.55M waits / 6.10M wakes (~5–6 µs avg)** |
+| `server requests/s` | 4.1k–18.4k/s | **1.58k–2.15k/s** (-70% to -88%) |
+| `GPU-done → fence advanced` | 0.21–0.31 ms | **0.02–0.04 ms** (10× faster) |
+| overall `ml1108` FPS | 25.42 mean / 18.45 median | **38.96 mean / 37.60 median** |
+| in-world (`≥3.8 GB`) FPS | 15.81 mean / 15.70 median | **19.12 mean / 19.15 median (+22%)** |
+
+**Caveats recorded honestly:**
+- `madsync-spin-us = 10` wedged `dockhost.exe` at `session-client-adapter=202601`; leave `madsync-spin-us = 0`.
+- With `madsync` on and `game-scm=1`, startup showed a ~112 s `overlay-stall` before `Start Game` (vs ~24 s with `madsync` off), so `MADEIRA_DOCK_GAME_SCM_SERVER_SYNC = 0` is documented as an opt-in FPS boost rather than forced on by default until the startup sync stall is isolated.
+
+### 35.4 Settings entry crash (`0x141676ca0 → 0x10`): FIXED and verified on-device
+
+Disassembling `[block-ring]` around the crash (`141676c98 → 1405cb040 → 141676ca0`) showed FH6's Settings resolution dropdown dereferencing `vector[index] + 0x10` on a `NULL` vector (`addr=0x10`). Two defaults conspired to leave FH6 with **zero** valid `≥1280×720` display modes:
+
+1. `dxmt/src/util/wsi_monitor_headless.cpp` defaults `DXMT_WSI_MODE_TABLE` off, falling back to 3 synthetic modes (`640×480`, `800×600`, `1408×648`) — all `<720` high.
+2. `build/win32u-unix/sysparams_ios.c` caps `ios_mode_at_index()` at `1×` the session default's pixel count (`1408 × 648 = 912,384 px < 1280 × 720 = 921,600 px`), filtering out every `≥720p` mode unless `MADEIRA_EXTENDED_MODES = 1`.
+
+Pinning both **`env.DXMT_WSI_MODE_TABLE = 1`** and **`env.MADEIRA_EXTENDED_MODES = 1`** in `configs/madeira.fh6-verified.cfg` made DXGI advertise **37 display modes** (`[dxgi-modes] count=37`), and entering **Pause → Settings** opened the full Settings menu (`Difficulty`, `Video`, `Graphics & Performance`, `Audio`, etc.) cleanly on-device with **0 crashes** (`settings-fixed.png`).
+
+### 35.5 Online / Xbox Live / Horizon Life verified on-device
+
+In `v130-settings-tex/run2-with-openworld.log`, `[sock-tl]` recorded **598 completed outbound connections** (`480` on port `443`, `58` on `27018` Xbox Live, `56` on `27036` Steam, `4` on `80`), Madeira Dock logged `session-authenticated-online=1`, `session-requested-app-entitled=1`, `session-subscription-count=503`, and the title actively communicated with `gameservices.fh6.forzamotorsport.net`, `ah.fh6.forzamotorsport.net`, `16d460.playfabapi.com`, `achievements.xboxlive.com`, `peoplehub.xboxlive.com`, `notify.xboxlive.com`, and `title.mgt.xboxlive.com`, with the live `TimmyCraft5063` profile (`Level 16`, `CR 358,075`, `Last synced: 3 mins ago`) displayed in-game.
+
+### 35.6 Open visual defect: black terrain/ground mesh in free roam
+
+Live open-world capture (`openworld-black-ground.png`) shows the asphalt road, car (glossy PBR reflections), tire tracks/decals, construction barriers, houses, trees, and sky rendering cleanly, while the **terrain/ground surface** directly beneath the car and behind the far curb renders pure black (`(0,0,0)`). Tessellation is `0 draws dropped / 0 drawn` and `CopyTiles` is never called; the prime remaining candidate is `UpdateTileMappings` tile-aliasing on reserved terrain textures (e.g. `r#1842` `8192×16384` `R16G16_UNORM` and `16,000+` `UpdateTileMappings` no-op calls) or `CopyTextureRegion` discarding `lvl < mip_drop` uploads (`4,599` discarded in one run).

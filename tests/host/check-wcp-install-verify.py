@@ -73,7 +73,7 @@ def run(svc, payload):
         f.write(payload)
         path = f.name
     try:
-        return asyncio.get_event_loop().run_until_complete(
+        return asyncio.run(
             mod.push(svc, path, "/remote/file"))
     finally:
         Path(path).unlink()
@@ -132,7 +132,7 @@ try:
     with tempfile.NamedTemporaryFile(delete=False) as f:
         f.write(payload)
         p = f.name
-    asyncio.get_event_loop().run_until_complete(ns["push"](svc, p, "/remote/file"))
+    asyncio.run(ns["push"](svc, p, "/remote/file"))
     Path(p).unlink()
     check(True, "MUTATION: with the hash check removed a corrupted write is accepted "
                 "(so case 2 really rests on the hash, not on the size check)")
