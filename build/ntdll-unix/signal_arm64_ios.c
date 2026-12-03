@@ -9257,6 +9257,10 @@ NTSTATUS signal_set_full_context( CONTEXT *context )
                 void *jit_emu = emu ? ios_jit_translate_addr( emu ) : NULL;
                 frame->pc = (ULONG_PTR)(jit_emu ? jit_emu : emu);
             }
+            /* KiUserEmulationDispatcher reads CONTEXT from SP and does not
+             * consume x16/x17; fixup lets __wine_syscall_dispatcher_return
+             * take the userspace ret-x16 fastpath instead of raise(SIGUSR2). */
+            syscall_frame_fixup_for_fastpath( frame );
         }
     }
     return status;

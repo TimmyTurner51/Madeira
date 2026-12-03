@@ -8346,3 +8346,27 @@ In `v130-settings-tex/run2-with-openworld.log`, `[sock-tl]` recorded **598 compl
 ### 35.6 Open visual defect: black terrain/ground mesh in free roam
 
 Live open-world capture (`openworld-black-ground.png`) shows the asphalt road, car (glossy PBR reflections), tire tracks/decals, construction barriers, houses, trees, and sky rendering cleanly, while the **terrain/ground surface** directly beneath the car and behind the far curb renders pure black (`(0,0,0)`). Tessellation is `0 draws dropped / 0 drawn` and `CopyTiles` is never called; the prime remaining candidate is `UpdateTileMappings` tile-aliasing on reserved terrain textures (e.g. `r#1842` `8192×16384` `R16G16_UNORM` and `16,000+` `UpdateTileMappings` no-op calls) or `CopyTextureRegion` discarding `lvl < mip_drop` uploads (`4,599` discarded in one run).
+
+---
+
+## 36. Black Terrain Root Cause (`R32G32_UINT → BC1` T2T Bridge), Settings Submenus, & `KiUserEmulationDispatcher` Fastpath (2026-12-02)
+
+### 36.1 Settings Video & Graphics & Performance submenus verified on-device
+
+With `env.DXMT_WSI_MODE_TABLE = 1` + `env.MADEIRA_EXTENDED_MODES = 1` active, both **Settings → Video** (`1280 × 720`, `60 FPS`, `Full Screen: On`, `TAA: On`, `AMD FSR 3.1.5 AA: Off`) and **Settings → Graphics & Performance** (`Car LOD: Low`, `Environment Texture Quality: Low`, `Environment Geometry Quality: Very Low`, `Benchmark mode`) opened and navigated cleanly at 60 FPS on-device with zero crashes (`.device-runs/v131-diag/settings-video-inside.png`, `settings-gfx-inside.png`).
+
+### 36.2 Black terrain root cause: Metal forbids uncompressed ↔ BC `copyFromTexture:toTexture:`
+
+Instrumented runs (`v131-diag`..`v135-bc-bridge`) ruled out `tex-drop-mip` B2T (`only-dropped = 0`), `BC6H` T2T (`r#12449` `1024×1024 BC6H_UF16` GI atlas fixed by excluding `BC6H` and `DepthOrArraySize > 1` from `tex-drop-mip`), `barrier-render`, and placed-heap aliasing (`0` hits), and pinpointed ForzaTech's terrain clipmap virtual textures (`4096×4096×6`, `mips=2`, `BC1_UNORM_SRGB` / `BC1_UNORM`):
+
+- ForzaTech's terrain tile-bake compute shader compresses terrain albedo/normal/roughness tiles into **`DXGI_FORMAT_R32G32_UINT`** (`fmt=17`, 64 bits/texel = 1 BC1 4×4 block, `blk=1`) and copies them via **`CopyTextureRegion` (T2T)** into the `4096×4096×6` **`BC1_UNORM_SRGB` / `BC1_UNORM`** (`fmt=72`/`71`, `blk=4`) clipmaps.
+- Metal forbids direct `MTLBlitCommandEncoder.copyFromTexture:toTexture:` between uncompressed and block-compressed pixel format classes, leaving the terrain clipmaps unpopulated (`(0,0,0)` black).
+- **Fix (`madeira-d3d12/src/pe/madeira_d3d12.c`, `exec_copy_bc_bridge`, packaged in `FH6-1.36-terrain-bc-bridge-pe.wcp`):** When `MC_COPY_T2T` sees `sblk != dblk` with matching bytes-per-block (`sb == db`), bridge on the GPU through `dev->ds_scratch` (`WMTBlitCommandCopyFromTextureToBuffer` → `exec_end`/`exec_begin_blit` → `WMTBlitCommandCopyFromBufferToTexture` with block-scaled destination dimensions).
+- **Verified on-device (`v136-final/madeira-log.txt`):** `[madeira-d3d12] t2t-bc-bridge` fired directly on `r#5449`/`r#5459`/`r#5466` (`R32G32_UINT`) → `r#4558` (`BC1_UNORM_SRGB`), `r#4566` (`BC1_UNORM`), `r#4574` (`BC1_UNORM`), with **39,896 Metal command buffers retired and `0 ENDED IN ERROR`**.
+
+### 36.3 `KiUserEmulationDispatcher` userspace fastpath (`SIGUSR2` 44.5% → 0%)
+
+In `build/ntdll-unix/signal_arm64_ios.c`, `signal_set_full_context()` bounced guest-RIP resumes through `KiUserEmulationDispatcher` without calling `syscall_frame_fixup_for_fastpath(frame)`. Because `restore_flags` had `CONTEXT_INTEGER` set and `frame->x[16] != frame->pc`, `__wine_syscall_dispatcher_return` took `syscall_dispatcher_return_slowpath()` (`raise(SIGUSR2)`) on every bounce — accounting for **44.5% of running native samples** in `ml2310-run2.log`.
+
+- **Fix (`FH6-1.36-fastpath-ntdll-native.wcp`):** Call `syscall_frame_fixup_for_fastpath(frame)` after redirecting `frame->pc` to `KiUserEmulationDispatcher` (matching `init_syscall_frame`, `call_user_exception_dispatcher`, and `call_user_apc_dispatcher`).
+- **Verified on-device (`v132-combined` & `v132-cooled`):** `syscall_dispatcher_return_slowpath` dropped to **8 total calls** across the entire run, and `x16=328` (`__pthread_kill`) dropped from **44.5% → 0%** of running native samples. Note: in-world FPS on the thermally saturated (`TEMP: Hot`, `Pclk = 1.31 GHz`, `BAT 20–25%`) device ranged 12–18.4 fps; `madsync` + `MADEIRA_DOCK_GAME_SCM=0` still saw Wine auto-spawn `services.exe` on first RPC (causing a ~130s boot stall), so `configs/madeira.fh6-verified.cfg` remains the fast-boot default.
