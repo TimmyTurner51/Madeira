@@ -76,6 +76,18 @@ else
     echo "== --no-launch: using whatever session is already on the device"
 fi
 
+# The last phys= in the log, in MB. Using "any phys>=3800 in the file" would fire on a
+# value from earlier in the same log and call the world reached when it was not.
+#
+# Defined HERE, above its first use: it used to sit next to the Enter loop, below the
+# state check that already called it, so every call printed "last_phys: command not found"
+# and the world test silently always failed. The harness then spun for its full timeout on
+# a title that was in the world the whole time -- a bash function must be defined before
+# the line that runs it.
+last_phys() {
+    LC_ALL=C grep -aoE 'phys=[0-9]+ MB' "$1" 2>/dev/null | tail -1 | grep -oE '[0-9]+'
+}
+
 # ── 2. wait for the title's front end, then advance with hardware keys ───────────────────
 # Recognised by OCR text, not a timer: a blind Enter sent earlier lands on the publisher
 # splash and is swallowed.
@@ -116,12 +128,6 @@ if [ -z "$state" ]; then
     printf '%s\n' "$seen" | head -12 >&2
     exit 2
 fi
-
-# The last phys= in the log, in MB. Using "any phys>=3800 in the file" would fire on a
-# value from earlier in the same log and call the world reached when it was not.
-last_phys() {
-    LC_ALL=C grep -aoE 'phys=[0-9]+ MB' "$1" 2>/dev/null | tail -1 | grep -oE '[0-9]+'
-}
 
 # Up to three Enters: the first clears FH6's gateway ("Start Game"), the next reaches the
 # profile menu ("Continue"), then the world loads.
