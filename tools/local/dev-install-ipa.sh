@@ -54,7 +54,16 @@ IOSDEV_PMD3="${IOSDEV_PMD3:-$HOME/.local/bin/pymobiledevice3}"
 preflight() {
     local pmd3="${IOSDEV_PMD3:-$HOME/.local/bin/pymobiledevice3}"
     local json
-    json="$("$pmd3" usbmux list 2>/dev/null)"
+    # IOSDEV_PMD3 may name the executable OR the venv interpreter, and both are
+    # legitimate in this tree (tools/local/fh6-steam-overlay.sh exports the
+    # interpreter). Running an interpreter without -m pymobiledevice3 fails with
+    # "can't open file 'usbmux'", which reads exactly like an empty device list --
+    # the same broken-tool-reads-as-broken-device bug lc-control.sh had to fix.
+    if [ -n "${pmd3##*/python*}" ]; then
+        json="$("$pmd3" usbmux list 2>/dev/null)"
+    else
+        json="$("$pmd3" -m pymobiledevice3 usbmux list 2>/dev/null)"
+    fi
     # Parse rather than pattern-match: an unset path or a transient error makes
     # `usbmux list` print [] or nothing, and a grep for a key would then be false
     # both ways (an unbound variable with `set -u` aborted even when a phone WAS
@@ -183,7 +192,35 @@ iosdev tap-text "Install IPA File" >/dev/null 2>&1
 sleep 5
 
 # Locate the file's label, then tap its icon (the label itself is inert).
-line=$(iosdev see 2>/dev/null | grep -E "  ${IPA_NAME}\$" | head -1)
+# The label WRAPS when the name is long: a 16-character name comes back as
+# "Madeira-" then "crtfast.ipa" on the next line, and a match against one line
+# fails while the name is plainly on screen (measured 2026-11-30). So join runs
+# of consecutive lines at the same x, compare with the whitespace removed, and
+# keep the FIRST line's y for the icon: the icon sits above the whole label, and
+# tapping between the wrapped lines is a tap on the label, which does nothing.
+line=$(iosdev see 2>/dev/null | IPA_NAME="$IPA_NAME" python3 -c '
+import os, re, sys
+want = re.sub(r"\s+", "", os.environ["IPA_NAME"])
+rows = []
+for ln in sys.stdin:
+    m = re.match(r"\s*(\d+),\s*(\d+)\s+\[\s*\d+x\s*\d+\]\s+(.*)$", ln)
+    if not m:
+        continue
+    rows.append((int(m.group(1)), int(m.group(2)), m.group(3).strip()))
+for i in range(len(rows)):
+    x0, y0, _ = rows[i]
+    joined = ""
+    for j in range(i, min(i + 4, len(rows))):
+        x, y, text = rows[j]
+        if x != x0:
+            break
+        joined += re.sub(r"\s+", "", text)
+        if joined == want:
+            print(x0, y0)
+            sys.exit(0)
+        if not want.startswith(joined):
+            break
+' 2>/dev/null | head -1)
 if [ -z "$line" ]; then
     echo "ABORT: '$IPA_NAME' not visible in the file picker." >&2
     iosdev see 2>/dev/null | head -14 >&2

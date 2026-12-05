@@ -34,11 +34,22 @@ for dll in "$@"; do
     [ -f "$dll" ] || { echo "missing $dll" >&2; exit 1; }
     base="$(basename "$dll")"
     # The `.` and `${}` in the target are resolved by the bridge, not the shell.
+    #
+    # Target ${sysarm64ec}, not ${system32}. This is the difference between a
+    # package that works and one that is silently inert: ${system32} names the
+    # prefix's own system32 directory, but an x86-64 guest running under FEX in
+    # an aarch64 session resolves its imports through sysx64, and ${sysarm64ec}
+    # is the token that follows the architecture farm to wherever the guest will
+    # actually look (sysx64 in an aarch64 session, system32 in an ARM64EC one).
+    # Three comctl32 packages built with ${system32} were installed, enabled and
+    # never loaded; the same DLL under ${sysarm64ec} loaded on the first try
+    # (proved by SizeOfImage in the JIT pool). See
+    # docs/compatibility/forza-horizon-6-ios.md sec.16.
     cp "$dll" "$WORK/files/lib/wine/arm64ec-windows/$base"
     FILES="$FILES${FILES:+,}
     {
       \"source\": \"files/lib/wine/arm64ec-windows/$base\",
-      \"target\": \"\${system32}/$base\"
+      \"target\": \"\${sysarm64ec}/$base\"
     }"
 done
 
@@ -47,7 +58,7 @@ cat > "$WORK/profile.json" <<EOF
   "type": "Wine",
   "versionName": "$VERSION",
   "versionCode": 1,
-  "description": "Wine PE builtins for Madeira, linked over the app bundle's copies in drive_c/windows/system32 for the session that has this package enabled.",
+  "description": "Wine PE builtins for Madeira, linked over the app bundle's copies in the architecture farm the guest resolves through (\${sysarm64ec}) for the session that has this package enabled.",
   "files": [$FILES]
 }
 EOF

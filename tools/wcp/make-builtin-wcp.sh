@@ -26,13 +26,24 @@ mkdir -p "$OUT"
 WORK="$(mktemp -d)"
 trap 'rm -rf "$WORK"' EXIT
 
-mkdir -p "$WORK/files/lib/wine/arm64ec-windows"
-
 FILES=""
 for dll in "$@"; do
     [ -f "$dll" ] || { echo "missing $dll" >&2; exit 1; }
     base="$(basename "$dll")"
-    cp "$dll" "$WORK/files/lib/wine/arm64ec-windows/$base"
+    # The arch folder is taken from the DLL's own path, never assumed. This used to be
+    # hardcoded to arm64ec-windows, and that silently made every override inert for a
+    # title that maps the aarch64 build: FH6's guest maps aarch64-windows/comctl32.dll
+    # (SizeOfImage 0x160000; the arm64ec one is 0x180000), so a package staged into
+    # arm64ec-windows was never the image that ran. `wine/build-macos` produces
+    # aarch64-windows, `wine/build-arm64ec` produces arm64ec-windows, `build-i386`
+    # i386-windows -- pass the built file and the path says which.
+    arch="$(basename "$(dirname "$dll")")"
+    case "$arch" in
+        arm64ec-windows|aarch64-windows|i386-windows) ;;
+        *) arch="arm64ec-windows" ;;
+    esac
+    mkdir -p "$WORK/files/lib/wine/$arch"
+    cp "$dll" "$WORK/files/lib/wine/$arch/$base"
     # Strip debug sections. A Wine-Builtin override is only a minimal delta from the
     # shipped DLL when its section table matches it: the build tree emits 14 sections
     # (six .debug_*), the shipped copy has 8. Shipping the unstripped file crashes the
@@ -42,14 +53,14 @@ for dll in "$@"; do
     STRIP="$(command -v llvm-strip || true)"
     [ -n "$STRIP" ] || STRIP="$ROOT/toolchains/llvm-mingw-20260421-ucrt-macos-universal/bin/llvm-strip"
     if [ -x "$STRIP" ]; then
-        "$STRIP" --strip-debug "$WORK/files/lib/wine/arm64ec-windows/$base" || {
+        "$STRIP" --strip-debug "$WORK/files/lib/wine/$arch/$base" || {
             echo "strip failed on $base" >&2; exit 1; }
     else
         echo "WARNING: no llvm-strip found; $base keeps its debug sections and may crash the guest" >&2
     fi
     FILES="$FILES${FILES:+,}
     {
-      \"source\": \"files/lib/wine/arm64ec-windows/$base\",
+      \"source\": \"files/lib/wine/$arch/$base\",
       \"target\": \"\${system32}/$base\"
     }"
 done
