@@ -8595,3 +8595,42 @@ charge cap (`charge=80%`, `not-charging-reason=16777472` unchanged for 54 s) tha
 arrives, so it reports "never settled" even though the title is stopped and the phone is cooling.
 The `Pclk` gate above is the load-bearing one; treat the cooler as "stop the title and idle" rather
 than a readiness oracle.
+
+### 39.5 The harness ran end to end, and the device was still throttled 20+ minutes later
+
+First full unattended pass (`fh6-play.sh --settle 40`) after the `last_phys` fix:
+
+```
+== launching (no taps on the game page)         (StikDebug handoff then timed out; relaunched with dev-run-madeira.sh)
+[00:54:02.278] [dock-steam-run] starting app 2483190, which the last run's game asked for
+== checking the title's state
+  • Start Game                                  <-- front end recognised
+   after Enter 1: phys=1348 MB
+   after Enter 2: phys=1666 MB
+   after Enter 3: phys=2324 MB
+== waiting for the world to load (phys >= 3800 MB)
+   in-world at t+20s (phys 4620 MB)
+IN-WORLD windows 7 of 25
+  fps      mean 19.67  median 20.2  range 14.7-24.5
+  gpu busy median 32% of wall  (max 36% -> CPU-bound)
+  phys     peak 4703 MB
+  P-core clock median 1.31 GHz over 128 samples after the world began
+  THROTTLED ...
+```
+
+The launch, front-end detection, key advance, world detection, settle and gate all work with no human
+in the loop. **19.67 fps is still not quotable**: `Pclk` median **1.31 GHz** again, i.e. the clock
+floor, after the title had been stopped and the device left at ~600 mW idle for **20+ minutes**
+(`00:42` stop → `00:59` world).
+
+Two things learned that change the measurement rule:
+
+- **`thermal-limited` is a cumulative counter, not a state.** Sampled every 45 s while idle it
+  advanced 40–60 s per sample (`2551 → 2971`), i.e. roughly wall-clock, so it never "clears" and
+  cannot be used as a recovery signal. Power did drop as expected (`3356 → ~600 mW`), so the device
+  was cooling; the clock simply had not recovered.
+- **~7 min per arm is not enough after sustained play.** The documented budget (§30, §38) comes from
+  a single stop-and-wait; this run shows the floor persisting past 20 min of idle after a long
+  in-world session. Until a `--cool` arm actually reports a clock above the floor, treat every
+  in-world fps in the 15–21 band as **possibly throttled** and check `Pclk` before quoting it —
+  the gate in §39.3 now does that automatically.
