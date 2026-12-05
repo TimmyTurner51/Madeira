@@ -8441,3 +8441,82 @@ scale is not "fixed" again. The real blocker is §37.1, not the arithmetic.
   `springboard orientation` = `3`, library rendered.
 - `springboard orientation` (pymobiledevice3) is the reliable, non-OCR way to know the frame the UI is
   in; use it instead of inferring orientation from screenshot dimensions.
+
+## 38. The launch is unattended now, and §37's premise was one layer too deep (2026-12-04, verified on device)
+
+§37 concluded that `Play` cannot be tapped and that a **rebuild** would be needed to add a
+persisted launch. The second half was wrong: the app already ships a persisted launcher
+(`NextSteamApp`), and it works from outside the app. What blocked it was not the app, and not
+the sheet — it was **cfprefsd**.
+
+### 38.1 Three channels on the game page, measured separately
+
+Same launch, same app, one page:
+
+| channel | action | result |
+|---|---|---|
+| touch (HID) | `Play`, `Done`, the OCR box centre, an 8-point grid, and 7 backdrop points across the whole screen | nothing — the page does not even scroll |
+| touch (HID) | swipe **inside** the page content (`600,400 → 600,120`) | **does not scroll**: touch is not merely mis-addressed, it does not arrive |
+| hardware key | `escape` | **dismisses the page** |
+| hardware key | `tab`×4 then `enter` | nothing (focus needs Full Keyboard Access) |
+| touch (HID) | the library tile behind it, LiveContainer `Run`, Settings rows | all navigate |
+
+So the §37 finding is precise: the presented page receives **keys and not touches**. `escape`
+dismissing it is the useful part — it proves the page is alive and only touch is dropped — but
+it is not a launch route, because keys cannot reach `Play` without Full Keyboard Access.
+
+### 38.2 `NextSteamApp` starts a Steam app on the next run — no tap, no rebuild
+
+`SavesAndShortcuts.swift` already has the mechanism, added for the case where one game asks
+Steam to start another: `madeira.nextSteamApp` = `{app: <Steam App ID>, at: <epoch>}`, consumed
+at start by `launchPendingShortcut()` (`ContentView.swift`), which calls `launchLibraryEntry` —
+the same function `Play` calls. It expires after 30 minutes.
+
+Forza Horizon 6 is Steam app **2483190** (`steam-install-targets` and
+`madeira.recommended.applied` both name `…/steamapps/common/forzahorizon6`, and tapping the
+tile logs `[steam-branch] app=2483190`).
+
+Writing that key into the guest's `Library/Preferences/com.willfaust.madeora.plist` and
+relaunching **did nothing at all**, and this is the finding worth keeping:
+
+- the key was **gone** from the plist again afterwards, and
+- the app logged **no** `[dock-steam-run]` line — not even the "not in the library" error that
+  `take()` produces when the ID does not match an entry.
+
+That is not the app rejecting the request. **cfprefsd holds the container's preferences in
+memory and flushes its own copy back over the file**, so the app never saw the key. It is a
+silent overwrite with no error on either side — the same shape as the `lc-control.sh` failure
+(`a9618486`), where a broken tool and a dead app were indistinguishable.
+
+Restarting cfprefsd so it re-reads the plist is the whole fix:
+
+```
+push the plist  ->  iosdev kill-bundle cfprefsd  ->  relaunch Madeira
+[23:34:35.345] [INFO] [dock-steam-run] starting app 2483190, which the last run's game asked for
+```
+
+**Measured A/B on device, one variable:**
+- push + relaunch (cfprefsd left alone): key gone, no start line, nothing launched
+- push + `kill cfprefsd` + relaunch: `[dock-steam-run] starting app 2483190`, title live
+  (`presents=199` and rising, `ml1140 frames 199: p50 32.2 ms p99 51.5 ms`, splash rendering)
+
+### 38.3 The tool, and the gate that makes it honest
+
+`tools/local/fh6-auto-launch.sh [--app ID] [--wait S] [--no-restart]` does the whole sequence:
+stop LiveContainer → pull the current preferences → inject the key (and read it back) → push →
+pull again to confirm the **device** has it → restart cfprefsd (and abort if nothing was
+killed) → `dev-run-madeira.sh` → wait for the `[dock-steam-run] starting app <ID>` line.
+
+It exits 0 **only** on that log line. A tap returning 0 is not evidence of a launch, which is
+the error this project has made before. The library tile tap, the JIT sheet
+("Enable and Run Script") and the app start are the only touches left, and all three are
+measured to work.
+
+Two details a future reader will need:
+- The preferences are **pulled and edited**, never synthesised, so settings the run depends on
+  (the config keys, the installed-device id) are preserved.
+- cfprefsd must be restarted **before** the app starts. Order matters: restart it after, and the
+  app has already flushed its cached copy over the write.
+
+This closes the launch half of §37 without the rebuild §37 asked for. The FPS work in §27–§36 is
+unchanged and unblocked.
