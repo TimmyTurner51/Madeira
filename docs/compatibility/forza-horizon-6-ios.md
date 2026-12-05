@@ -8520,3 +8520,78 @@ Two details a future reader will need:
 
 This closes the launch half of §37 without the rebuild §37 asked for. The FPS work in §27–§36 is
 unchanged and unblocked.
+
+## 39. The title can be driven into the world with hardware keys, and the harness now refuses throttled numbers (2026-12-05, measured on device)
+
+Goal 1's remaining questions all need the title **driving**, not sitting in a menu, and getting
+there used to be a human pressing Continue. It is now unattended, and the measurement it produces
+is gated.
+
+### 39.1 Keys reach the game; touch still does not
+
+`escape` on the live title changed **63.2%** of the frame (1,999,546 of 3,162,132 sampled pixels,
+full-frame bbox), so hardware keys are delivered to the game window. This is the counterpart to
+§37/§38: the app's own sheets drop touches, and the title's window drops them too, but keys work
+throughout.
+
+The boot sequence, by OCR:
+
+| screen | OCR text | how to pass it |
+|---|---|---|
+| FH6 gateway | `FORZA HORIZON`, `Start Game`, `Accessibility/settings` | one `enter` |
+| profile menu | `Welcome, TimmyCraft5063`, `Continue`, `Options`, `Sign Out`, `Exit` | one `enter` |
+| world | driving HUD only (`Total Skill Points Earned`, `phys` past 3800 MB) | done |
+
+**Marker trap, which cost two runs:** the first screen is `Start Game`, not `Continue`/`Welcome,`.
+Waiting only for the profile-menu text timed out on a healthy title idling at 60 fps. And a session
+already pushed into the world shows **neither** string — only the HUD — so "front-end text" cannot
+be the only accepted starting state. Both false negatives were indistinguishable in the log from a
+title that never booted, which is the same failure shape as `lc-control.sh` (§30's list).
+
+### 39.2 `tools/local/fh6-play.sh`: launch → drive → measure → judge the measurement
+
+```
+tools/local/fh6-play.sh [--cool] [--no-launch] [--settle S] [--max-in-world S]
+  exit 0 valid in-world measurement   exit 2 never reached the world
+  exit 3 reached the world but THROTTLED (or clock unverifiable)   exit 4 no perf windows
+```
+
+It launches through `fh6-auto-launch.sh` (§38, no taps), waits for the gateway by OCR, sends up to
+three `enter` keys, then polls `phys` until the world is resident. In-world is `phys >= 3800 MB`,
+the same threshold §35.2 uses for its "in-world (>=3.8 GB)" column; menus sit at 1.3–2.6 GB.
+
+Two practical notes, both learned by hanging:
+- Poll OCR **first**: it costs ~1.5 s and settles "am I on a menu" without touching the log.
+- A long in-world session's log reached **21 MB**, and one AFC pull of it costs **~13 s**. Polling
+  that every 10 s makes the harness look hung. It now polls at 15–20 s and only pulls when OCR
+  cannot answer.
+
+### 39.3 The gate: the clock the windows ran at decides whether the number exists
+
+The analyzer prints fps, GPU share, phys peak, and **the P-core clock median over the samples after
+the first in-world window**, then refuses to call a throttled arm a result. Run on the 21 MB log of
+a session that had been in-world for a while:
+
+```
+IN-WORLD windows 281 of 366
+  fps      mean 15.41  median 15.5  range 5.6-20.7
+  gpu busy median 35% of wall  (max 81% -> CPU-bound)
+  phys     peak 5445 MB
+  P-core clock median 1.31 GHz over 5323 samples after the world began
+  THROTTLED: 1.31 GHz is at the clock floor. This is NOT a baseline
+```
+
+**Do not quote 15.41 fps as in-world performance.** `Pclk` pinned at exactly **1.31 GHz** (the same
+floor §36 records) with `[thermal] fair -> serious` in the same run. The valid number is whatever the
+next `--cool` arm reports at ~4 GHz; the throttle floor is not comparable to §35's 19.12 fps.
+
+The earlier manual pass on the same title, before it throttled, showed the same split §35 described:
+menus `p50 16.7 ms` (60.0 fps) against in-world `10.2–21.1 fps` with `gpu_busy` 39–80%.
+
+### 39.4 Why the cooling step alone is not enough
+
+`fh6-cool.py` gates readiness on **charging having resumed**, and on a device sitting at its 80%
+charge cap (`charge=80%`, `not-charging-reason=16777472` unchanged for 54 s) that signal never
+arrives, so it reports "never settled" even though the title is stopped and the phone is cooling.
+The `Pclk` gate above is the load-bearing one; treat the cooler as "stop the title and idle" rather
+than a readiness oracle.
