@@ -8082,6 +8082,21 @@ Live evidence if it needs re-checking: `grep -a 'env.MADEIRA_FASTSYNC_SEM'
 /tmp/fh6-run.txt` must print `=1`, and the `server requests N/s` series sits in
 the `madeira.cfg` dump block.
 
+**What the pin is, by hash (2026-12-03).** The count in older prose — "85 keys" —
+is stale, and a count was never a good check anyway because adding a knob changes
+it. `configs/madeira.fh6-verified.cfg` is now:
+
+    92 distinct keys (no duplicate key lines)
+    sha256 e9bc1b5d22fd7549f57f7c44c5e2888c66b37e5822ea7a1eed2ca292582eb034
+    5535 bytes
+
+Pulled the guest copy back off the device (`iosdev app-get
+Documents/Data/Application/EDAFB512-…/Documents/madeira.cfg`) and it matches that
+hash exactly, 5535 bytes, printed mtime 12/2/26 22:10 — the same minute as the
+host file. So the config the title is actually reading is the pinned baseline, not
+a copy that drifted on the device. Compare the **hash**, not the key count, before
+trusting a run.
+
 ## 32. The title does reach Xbox Live; `[http] = 0` was an instrument gap (2026-11-30)
 
 The standing claim in this record was that the title "makes NO outbound
@@ -8370,3 +8385,59 @@ In `build/ntdll-unix/signal_arm64_ios.c`, `signal_set_full_context()` bounced gu
 
 - **Fix (`FH6-1.36-fastpath-ntdll-native.wcp`):** Call `syscall_frame_fixup_for_fastpath(frame)` after redirecting `frame->pc` to `KiUserEmulationDispatcher` (matching `init_syscall_frame`, `call_user_exception_dispatcher`, and `call_user_apc_dispatcher`).
 - **Verified on-device (`v132-combined` & `v132-cooled`):** `syscall_dispatcher_return_slowpath` dropped to **8 total calls** across the entire run, and `x16=328` (`__pthread_kill`) dropped from **44.5% → 0%** of running native samples. Note: in-world FPS on the thermally saturated (`TEMP: Hot`, `Pclk = 1.31 GHz`, `BAT 20–25%`) device ranged 12–18.4 fps; `madsync` + `MADEIRA_DOCK_GAME_SCM=0` still saw Wine auto-spawn `services.exe` on first RPC (causing a ~130s boot stall), so `configs/madeira.fh6-verified.cfg` remains the fast-boot default.
+
+## 37. The unattended launch blocker is the game-details sheet, not the tap coordinates (2026-12-04, measured on device)
+
+Every FH6 measurement in this document needs the title running, and `tools/local/dev-run-fh6.sh`
+launches it by OCR-tapping the library. This session set out to re-run it and instead isolated why
+that path keeps failing, with a clean control.
+
+### 37.1 The contrast: the same HID tap works on the library and is inert on the game page
+
+On the same launch, same process, same coordinate space:
+
+| target | action | result |
+|---|---|---|
+| `FORZA` library tile, `tap 276 550` | opens Forza's page **and logs `[steam-branch] app=2483190 branches=1 private=0`** | works |
+| `Play` button on that page, `tap 433 426` (the OCR box centre) | no screen change, **no log line at all** | inert |
+| 8-point grid around it — `(380,400) (430,400) (480,400) (380,440) (480,440) (330,425) (530,425) (433,470)` | no screen change on any of them | inert |
+| `Done` on that page | no screen change | inert |
+| LiveContainer `Run` row, Settings `Family` row (portrait screens) | both navigate | works |
+
+The app was **not** hung: the tile tap produced a log line at `23:23:23.525`, and the log had already
+shown normal `[steam-library]`/`[steam-cloud]` activity on that launch. The distinguishing factor is
+that the game page is a **presented sheet**. This is the same class of defect the code already works
+around: `MadeiraApp.swift`'s URL handler notes `madeira://wcp` exists "so a component can be installed
+without the Files sheet, which iOS 26/27 sometimes stops delivering taps to." A sheet presented by the
+app itself behaves the same way — HID taps do not reach it.
+
+Consequence: **`Play` cannot be tapped by `iosdev` on iOS 26/27.** A run script that assumes it can
+will report a launch it never performed. Any future unattended launch must avoid the sheet — the tap-free
+paths already in the tree are `madeira://play?exe=…` (`ShortcutRouter` → `pendingExe`) and the
+Home Screen shortcut in `SavesAndShortcuts.swift`.
+
+### 37.2 Do NOT "fix" the landscape coordinate scale — identity is the verified-correct mapping
+
+While chasing the above, `iosdev.py`'s `ocr()` was suspected because in landscape it scales the
+800-wide OCR image by the portrait `SCREEN_W/800`, so printed coordinates come out in a `1206×555`
+frame rather than the real `2622×1206` shot — and `tap()` divides by the portrait `SCREEN_W/H`. The
+tempting repair (scale by the shot's real width, and rotate landscape coordinates back into portrait
+space) is a **regression**: the identity mapping is what the measurement above proves. `tap 276 550`
+taken straight from `see`'s printed centre hit the `FORZA` tile and opened its page. So `see` and
+`tap` are already mutually consistent, and both rotated variants tried here (`ccw`, `cw`) failed to
+land on the same tile.
+
+`ocr()` now takes `IOSDEV_ROT` (`none` default; `cw`/`ccw` opt-in) purely so the alternative can be
+re-tested rather than re-derived. The comment in the source records the tile-tap evidence so the
+scale is not "fixed" again. The real blocker is §37.1, not the arithmetic.
+
+### 37.3 What was confirmed working on this launch
+
+- The FH6 guest is intact: `Documents/Data/Application/EDAFB512-48D7-4839-98DA-E66816D6174E/Documents`
+  still holds `Applications/com.willfaust.madeora.app/{arm64ec-windows,aarch64-windows}` and the
+  `Components/` farm.
+- Madeira launches unattended to its library in landscape: LiveContainer `Run` → the StikDebug
+  "Enable JIT?" sheet → `Enable and Run Script` (tappable, because it is a **system** sheet) → app up,
+  `springboard orientation` = `3`, library rendered.
+- `springboard orientation` (pymobiledevice3) is the reliable, non-OCR way to know the frame the UI is
+  in; use it instead of inferring orientation from screenshot dimensions.
