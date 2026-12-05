@@ -8634,3 +8634,46 @@ Two things learned that change the measurement rule:
   in-world session. Until a `--cool` arm actually reports a clock above the floor, treat every
   in-world fps in the 15–21 band as **possibly throttled** and check `Pclk` before quoting it —
   the gate in §39.3 now does that automatically.
+
+### 39.6 The device could not cool, because it was plugged in and iOS had suspended charging
+
+The 20-min idle in §39.5 was read as "cooling that was too slow". It was not cooling at all. The
+battery JSON says why:
+
+    ExternalConnected            True      a cable is attached
+    ExternalChargeCapable        True      the charger could charge it
+    IsCharging                   0         iOS refuses
+    FullyCharged                 0         and it is not full -- 80 %
+    SystemPowerIn                4746 mW   ~4.7 W arriving on the cable
+    TimeChargingThermallyLimited 3725 s, climbing 1:1 with wall clock
+
+`IsCharging 0` is ambiguous and every reading of it here was wrong: it is not "unplugged", and it is
+not "battery full". With a cable attached, a capable charger and a battery that is *not* full, it
+means **iOS has suspended charging for heat**. The 4.7 W on the cable is being dissipated in the
+phone instead of stored, so the phone is a small heater while it "idles". It cannot cool in that
+state however long it waits — which is the whole of §39.5.
+
+`tools/local/fh6-thermal.py` now prints a verdict and refuses to call that state ready:
+
+    CHARGING           cable, iOS accepting charge (cool enough)
+    DERATED-HOT        cable, charge suspended for heat    <- unplug to cool
+    FULL               cable, battery full
+    ON-BATTERY         no cable
+    PLUGGED-NO-CHARGE  cable that cannot supply charge current
+
+`verdict()` carries a `--self-test` over all five, mutation-tested by making the hot case fall
+through to CHARGING (3 cases then fail). The practical rule: **unplug before any cooldown arm.**
+An idle arm on the charger measures nothing.
+
+#### 39.6.1 `thermal-limited` is a charge counter, and §29.3 called it the throttle signal
+
+The key behind that number is `TimeChargingThermallyLimited`. It counts seconds iOS has spent
+*derating charge*, not seconds the CPU ran below its clock. §29.3 said "the actual throttle signal is
+`thermal-limited` seconds in the power telemetry"; that is wrong, and it is wrong in the direction
+that matters — a device can hold that counter flat while the SoC is throttled, and can advance it
+while the SoC is doing nothing at all, which is exactly what is measured above.
+
+The battery JSON exposes no SoC thermal-pressure key at all (§ the comment in `fh6-thermal.py`).
+So the SoC signal stays what §39.3 uses: **`Pclk` in the app's `[xp]` line**, read from a run.
+Charging state is a *precondition* check (is the phone being heated by its charger), not a
+substitute for it.

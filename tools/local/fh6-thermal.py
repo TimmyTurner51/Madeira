@@ -91,7 +91,84 @@ def read_state():
         "charging": pick("IsCharging"),
         "limit_s": pick("TimeChargingThermallyLimited"),
         "power_mw": pick("SystemPowerIn"),
+        "plugged": pick("ExternalConnected"),
+        "charge_capable": pick("ExternalChargeCapable"),
+        "full": pick("FullyCharged"),
     }
+
+
+def verdict(st):
+    """Classify the power state. The three cases below are the whole point.
+
+    `IsCharging 0` is ambiguous on its own and reading it as "unplugged" or as
+    "battery is full" is how a cooldown gets run on a phone that is being heated
+    by its own charger. Measured 2026-12-05 01:02, after ~40 min of play:
+
+        ExternalConnected       True     <- a cable is attached
+        ExternalChargeCapable   True     <- the charger could charge it
+        IsCharging              0        <- but iOS refuses
+        FullyCharged            0        <- and it is NOT full (80 %)
+        TimeChargingThermallyLimited 3725 s and climbing 1:1 with wall clock
+
+    That combination means iOS has SUSPENDED CHARGING FOR HEAT, so the ~4.7 W
+    arriving on the cable is being dissipated in the phone, not stored. It will
+    not cool in that state no matter how long it idles -- which is why 20 min of
+    "idle" never recovered the P-core clock. Unplug it to cool it.
+
+    Note what this counter is NOT: `TimeChargingThermallyLimited` is the time iOS
+    has spent derating CHARGE, not a measure of CPU/SoC throttling. An earlier
+    entry in docs/compatibility/forza-horizon-6-ios.md sec.29.3 called it "the
+    actual throttle signal"; it is not, and the battery JSON still exposes no
+    thermal-pressure key. The SoC signal remains Pclk in the app's [xp] line.
+    """
+    plugged = st.get("plugged") is True
+    capable = st.get("charge_capable") is True
+    charging = st.get("charging") in (1, True)
+    full = st.get("full") in (1, True)
+    if not plugged:
+        return "ON-BATTERY"
+    if charging:
+        return "CHARGING"
+    if full:
+        return "FULL"
+    if capable:
+        return "DERATED-HOT"
+    return "PLUGGED-NO-CHARGE"
+
+
+def self_test():
+    """verdict() must not confuse the five power states. The middle one is the trap."""
+    base = {"temp": 30, "charge": 80, "limit_s": 3746, "power_mw": 4700}
+    cases = [
+        ("cable, charging normally", dict(base, plugged=True, charge_capable=True,
+                                          charging=1, full=0), "CHARGING"),
+        ("cable, charge suspended for heat", dict(base, plugged=True,
+                                                  charge_capable=True, charging=0,
+                                                  full=0), "DERATED-HOT"),
+        ("cable, battery full", dict(base, plugged=True, charge_capable=True,
+                                     charging=0, full=1), "FULL"),
+        ("no cable", dict(base, plugged=False, charge_capable=False,
+                          charging=0, full=0), "ON-BATTERY"),
+        ("cable that cannot charge", dict(base, plugged=True,
+                                          charge_capable=False, charging=0,
+                                          full=0), "PLUGGED-NO-CHARGE"),
+    ]
+    bad = 0
+    for label, st, want in cases:
+        got = verdict(st)
+        if got != want:
+            print(f"self-test FAIL {label}: expected {want}, got {got}")
+            bad += 1
+    # The regression that cost a day: a hot, cable-attached phone must never be
+    # READY. `limit_s` being non-zero is not what decides that, `IsCharging` is.
+    hot = dict(base, plugged=True, charge_capable=True, charging=0, full=0)
+    if verdict(hot) != "DERATED-HOT":
+        print("self-test FAIL: hot cabled phone not reported as DERATED-HOT")
+        bad += 1
+    if bad:
+        return 1
+    print(f"self-test ok: {len(cases) + 1} case(s)")
+    return 0
 
 
 def main():
@@ -100,7 +177,11 @@ def main():
     ap.add_argument("--ticks", type=int, default=0, help="0 = until cool")
     ap.add_argument("--charge", type=int, default=COOL_CHARGE,
                     help=f"ready at or above this charge percent (default {COOL_CHARGE})")
+    ap.add_argument("--self-test", action="store_true",
+                    help="check verdict() on the five power states and exit")
     a = ap.parse_args()
+    if a.self_test:
+        return self_test()
 
     cooled = 0
     tick = 0
@@ -112,19 +193,29 @@ def main():
         else:
             t, c, ch = st["temp"], st["charge"], st["charging"]
             pw, lim = st["power_mw"], st["limit_s"]
+            v = verdict(st)
             print(f"{stamp} skin={t}C charge={c}% charging={ch} "
-                  f"power={pw}mW thermal-limited={lim}s", flush=True)
-            # Cool = iOS resumed charging and is not derating it.
-            cool = (ch in (1, True)) and not (isinstance(lim, int) and lim > 0)
+                  f"power={pw}mW {v} charge-thermal-limit={lim}s", flush=True)
+            # Ready = the phone is not currently being heated by its own charger.
+            #
+            # The old rule was `charging and lim == 0`. It could not fire: at the
+            # 80 % cap with optimized charging, IsCharging is 0 by design, and
+            # `lim` is a cumulative counter that only ever grows once the phone
+            # has been hot, so it never returns to 0. That made a permanently
+            # "not ready" state indistinguishable from genuinely-hot.
+            derated = v == "DERATED-HOT"
             charged = (isinstance(c, int) and c >= a.charge)
+            if derated:
+                print(f"{stamp}  NOT COOLING: charging is suspended for heat "
+                      f"with a cable attached -- unplug it to cool", flush=True)
             if isinstance(t, int) and t >= SKIN_TEMP_HOT:
                 print(f"{stamp}  note: battery skin {t}C is warm "
                       f"(advisory only, not a throttle signal)", flush=True)
-            if cool and charged:
+            if not derated and charged:
                 cooled += 1
                 if cooled >= 2:
-                    print(f"{stamp} READY: charging resumed, {c}%, "
-                          f"no thermal limit, power {pw} mW", flush=True)
+                    print(f"{stamp} READY: no charge derate ({v}), {c} %, "
+                          f"power {pw} mW", flush=True)
                     return 0
             else:
                 cooled = 0
